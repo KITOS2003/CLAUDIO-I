@@ -771,6 +771,18 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 numberSlider("Wave speed##lens", &shape->wave_speed, 0.1 * outside, 5.0 * outside, 0.001 * outside, 10.0 * outside, "%.4g", ImGuiSliderFlags_Logarithmic);
                 if (numberSlider("Refractive index", &index, 0.5, 3.0, 0.1, 1000.0, "%.4g")) shape->wave_speed = outside / index;
                 ImGui::SetItemTooltip("Wave speed outside divided by the one inside");
+                numberSlider("Slope ratio", &shape->slope_ratio, 0.1, 10.0, 0.01, 100.0, "%.4g", ImGuiSliderFlags_Logarithmic);
+                ImGui::SetItemTooltip("How much steeper the wave is just inside of the boundary than just outside.\nWith sound it is the density, relative to the one outside");
+                // They use the current index, changing it later does not change the slope
+                index = outside / shape->wave_speed;
+                if (ImGui::Button("Continuous")) shape->slope_ratio = 1.0;
+                ImGui::SetItemTooltip("Slope ratio of 1: a membrane, or light with its electric field out of the plane");
+                ImGui::SameLine();
+                if (ImGui::Button("Magnetic")) shape->slope_ratio = fmin(fmax(index * index, 0.01), 100.0);
+                ImGui::SetItemTooltip("The square of the index: light with its magnetic field out of the plane.\nThere is no reflection at Brewster's angle");
+                ImGui::SameLine();
+                if (ImGui::Button("Matched")) shape->slope_ratio = fmin(fmax(index, 0.01), 100.0);
+                ImGui::SetItemTooltip("The same as the index: waves that reach the lens head-on are not reflected");
             } else if (boundaryCombo("Boundary", scene, &common_condition, false)) {
                 setCondition(scene, shape_bit, common_condition);
             }

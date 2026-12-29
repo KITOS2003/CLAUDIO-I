@@ -57,7 +57,7 @@ static void testInput(Interface* i, GLFWwindow*) {
     if (f == 144) s->damping = 0.5; CHORD(147, ImGuiKey_Q, false)
     if (f == 151) { expect(!i->should_quit && ImGui::IsPopupOpen("Unsaved changes", ImGuiPopupFlags_AnyPopup), "quitting with changes asks first"); }
     TAP(152, ImGuiKey_Escape) if (f == 156) expect(!i->should_quit && i->pending_action == FILE_ACTION_NONE && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup), "Esc cancels");
-    CHORD(157, ImGuiKey_O, false) if (f == 161) { expect(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup) && i->files->count == 6, "open dialog lists the scenes"); } TAP(162, ImGuiKey_Escape)
+    CHORD(157, ImGuiKey_O, false) if (f == 161) { expect(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup) && i->files->count == 7, "open dialog lists the scenes"); } TAP(162, ImGuiKey_Escape)
     if (f == 166) { memcpy(i->saved_scene, s, sizeof(Scene)); } TAP(167, ImGuiKey_N) if (f == 171) expect(strstr(i->path, "/scenes/") != nullptr, "N opens the next scene");
     if (f == 172) { i->settings.grid_size = 256; i->cells_per_vertex = 2; i->should_restart = true; } if (f == 176) expect(i->status.cells_per_side == 512, "the resolution can change while running");
     CHORD(178, ImGuiKey_N, false) if (f == 182) expect(s->shape_count == 0 && !i->path[0] && i->status.is_valid && i->is_editing, "new scene");
@@ -421,5 +421,8 @@ static void testInput11(Interface* i) {
     CHORD(95, ImGuiKey_D, false) if (f == 99) expect(s->shape_count == 2 && s->shapes[1].wave_speed == s->shapes[0].wave_speed && s->shapes[1].form == FORM_BICONVEX, "its copy has the same speed"); CHORD(100, ImGuiKey_Z, false)
     if (f == 104) { s->shape_count = s->curve_count = 0; sceneAddRectangle(s, SHAPE_OBSTACLE, 1, {{0, 0}, 0.4, 0.3, 0}); }
     RIGHTCLICK(107, 0.1, 0.1) CLICKMENU(115, 6) if (f == 123) expect(s->shapes[0].type == SHAPE_LENS && s->shapes[0].form == FORM_RECTANGLE && s->shapes[0].wave_speed > 0 && i->status.is_valid && !i->status.error[0], "the menu turns a rectangle into a lens");
-    RIGHTCLICK(124, 0.1, 0.1) CLICKMENU(132, 6) if (f == 140) { expect(s->shapes[0].type == SHAPE_OBSTACLE && s->shapes[0].wave_speed == 0 && sceneValidate(s, error, sizeof(error)), "and back"); printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
+    RIGHTCLICK(124, 0.1, 0.1) CLICKMENU(132, 6) if (f == 140) { expect(s->shapes[0].type == SHAPE_OBSTACLE && s->shapes[0].wave_speed == 0 && sceneValidate(s, error, sizeof(error)), "and back"); s->shape_count = s->curve_count = 0; sceneAddBiconvex(s, SHAPE_LENS, 1, {{0, 0}, 0.8, 0.4, 0}); }
+    // the jump of the slope
+    TYPE(143, 3, "3") if (f == 156) expect(is_lens && s->shapes[0].slope_ratio == 3.0 && i->status.is_valid && !i->status.error[0], "the slope ratio can be typed");
+    CHORD(157, ImGuiKey_D, false) if (f == 161) { expect(s->shape_count == 2 && s->shapes[1].slope_ratio == 3.0, "its copy has the same slope ratio"); printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
 }

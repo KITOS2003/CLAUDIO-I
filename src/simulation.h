@@ -6,14 +6,20 @@
 
 #include <stdint.h>
 
-// Solves u_tt = c^2 laplacian(u) - damping * u_t with the cut cell method.
+// Solves density * u_tt = div(stiffness * grad(u)) - damping * density * u_t with the
+// cut cell method. c^2 = stiffness / density, and both are constant in each medium.
 //
-// c changes inside of the lenses. Dividing by c^2, a lens is a place with other mass
-// and the same forces, so u and its slope are continuous through its boundary. It
-// needs no condition there: the fluxes between cells don't change, and the mass of
+// In the boundary of a lens u and stiffness * du/dn are continuous. Normally only the
+// density changes, so the slope is continuous too. It needs no condition there: the fluxes between cells don't change, and the mass of
 // the cells it crosses comes from the exact part of them at each side. With the
 // speed of the center of each cell instead, the boundary would be a staircase and
 // the error of first order.
+//
+// If the stiffness changes too, u has a kink in the boundary, and the difference
+// between two centers at different sides is not the slope of any of them. The fluxes
+// are computed in the squares between four centers. In the ones that the boundary
+// crosses they also depend on the diagonal differences, and are exact for any function
+// that is linear at each side with the right kink (see computeKinkedSquare).
 //
 // The balance of every cell reads  mass * u_tt = -K u + sources, where K only
 // contains fluxes between neighbors and through the boundary. K is symmetric and
@@ -40,6 +46,7 @@ struct IrregularCell {
     int cell;
     int first_source, source_count;
     Real neighbor_coefficients[4];   // indexed by DomainEdge
+    Real corner_coefficients[4];     // lower left, lower right, upper left and upper right. Zero except where the slope jumps
     Real diagonal;                   // sum of all fluxes that leave the cell
     Real damping;
 };
@@ -73,6 +80,7 @@ struct Simulation {
     double damping;
     double regular_coefficient; // outside of the lenses
     bool is_periodic[2];
+    bool has_slope_jumps; // some corner coefficients are not zero
 
     // Only change the speed, the result is the same
     bool uses_avx2;

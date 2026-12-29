@@ -22,10 +22,15 @@ struct LineTransition {
     bool enters_solid;
 };
 
-// From this position the fluid has this density, 0 where there is no fluid. The
-// density is 1 / speed^2, relative to the one outside of the lenses.
-struct DensityChange {
-    double position, density;
+// 0 where there is no fluid, 1 outside of the lenses. The square of the wave speed,
+// relative to the one outside, is stiffness / density.
+struct Material {
+    double density, stiffness;
+};
+
+struct MaterialChange { // it is this one from the position on
+    double position;
+    Material material;
 };
 
 struct EdgeBuckets {
@@ -33,20 +38,20 @@ struct EdgeBuckets {
     int cells_per_side;
     int contour_count;
     bool has_containers;
-    double* lens_densities; // of each contour, 0 if it is not a lens. Null without lenses
+    Material* lens_materials; // of each contour, zeros if it is not a lens. Null without lenses
     int* bucket_start[2]; // edges touching each column [0] or row [1] of cells
     int* bucket_edges[2];
 };
 
 const int MAX_LINE_TRANSITIONS = 1024;
-const int MAX_DENSITY_CHANGES = MAX_LINE_TRANSITIONS + 1; // and the start of the line
+const int MAX_MATERIAL_CHANGES = MAX_LINE_TRANSITIONS + 1; // and the start of the line
 
 // Intersects the boundary with the line where coordinate fixed_axis is equal to
 // fixed_position. The line starts, at minus infinity, in *starts_solid. Returns
 // the number of transitions, or -1 if there are too many. Lenses are not in the
-// transitions, only in the changes of density. Those are not written if they are null.
+// transitions, only in the changes of material. Those are not written if they are null.
 static int intersectLine(const EdgeBuckets* buckets, int fixed_axis, double fixed_position, LineTransition* transitions, bool* starts_solid,
-                         DensityChange* density_changes = nullptr, int* density_change_count = nullptr) {
+                         MaterialChange* material_changes = nullptr, int* material_change_count = nullptr) {
     struct LineCrossing {
         double position;
         int contour, boundary_condition, winding;
@@ -62,7 +67,7 @@ static int intersectLine(const EdgeBuckets* buckets, int fixed_axis, double fixe
         const FlatEdge* edge = &buckets->edges[buckets->bucket_edges[fixed_axis][i]];
         double start = edge->start[fixed_axis], end = edge->end[fixed_axis];
         if ((start <= fixed_position) == (end <= fixed_position)) continue;
-        if (edge->shape_type == SHAPE_LENS && !density_changes) continue;
+        if (edge->shape_type == SHAPE_LENS && !material_changes) continue;
         if (crossing_count == MAX_LINE_TRANSITIONS) return -1;
         double t = (fixed_position - start) / (end - start);
         LineCrossing crossing;
@@ -85,9 +90,10 @@ static int intersectLine(const EdgeBuckets* buckets, int fixed_axis, double fixe
     *starts_solid = is_solid;
 
     int lens = -1; // contour of the last one that contains the position
-    if (density_changes) {
-        density_changes[0] = {-INFINITY, is_solid ? 0.0 : 1.0};
-        *density_change_count = 1;
+    const Material outside = {1.0, 1.0};
+    if (material_changes) {
+        material_changes[0] = {-INFINITY, is_solid ? Material{} : outside};
+        *material_change_count = 1;
     }
 
     int transition_count = 0;
@@ -96,8 +102,8 @@ static int intersectLine(const EdgeBuckets* buckets, int fixed_axis, double fixe
         if (crossing->shape_type == SHAPE_LENS) {
             windings[crossing->contour] += crossing->winding;
             if (windings[crossing->contour] != 0) lens = crossing->contour > lens ? crossing->contour : lens;
-            while (lens >= 0 && (buckets->lens_densities[lens] == 0.0 || windings[lens] == 0)) lens--;
-            if (!is_solid) density_changes[(*density_change_count)++] = {crossing->position, lens >= 0 ? buckets->lens_densities[lens] : 1.0};
+            while (lens >= 0 && (buckets->lens_materials[lens].density == 0.0 || windings[lens] == 0)) lens--;
+            if (!is_solid) material_changes[(*material_change_count)++] = {crossing->position, lens >= 0 ? buckets->lens_materials[lens] : outside};
             continue;
         }
         int* inside_count = crossing->shape_type == SHAPE_CONTAINER ? &containers_inside : &obstacles_inside;
@@ -108,7 +114,7 @@ static int intersectLine(const EdgeBuckets* buckets, int fixed_axis, double fixe
         is_solid = obstacles_inside > 0 || (has_containers && containers_inside == 0);
         if (was_solid == is_solid) continue;
         transitions[transition_count++] = {crossing->position, crossing->boundary_condition, is_solid};
-        if (density_changes) density_changes[(*density_change_count)++] = {crossing->position, is_solid ? 0.0 : lens >= 0 ? buckets->lens_densities[lens] : 1.0};
+        if (material_changes) material_changes[(*material_change_count)++] = {crossing->position, is_solid ? Material{} : lens >= 0 ? buckets->lens_materials[lens] : outside};
     }
     return transition_count;
 }
@@ -135,12 +141,17 @@ static void addLineCoverage(const LineTransition* transitions, int transition_co
     }
 }
 
-// Adds weight * (integral of the density) of every cell along a line to values.
-static void addLineMass(const DensityChange* changes, int change_count, int cells_per_side, double weight, double* values) {
+// Adds weight * (integral of the density) of every cell along a line to masses, and the
+// same with the stiffness if stiffnesses is not null.
+static void addLineMaterials(const MaterialChange* changes, int change_count, int cells_per_side, double weight, double* masses, double* stiffnesses) {
     for (int i = 0; i < change_count; i++) {
         const double start = fmax(changes[i].position, 0.0), end = i + 1 < change_count ? fmin(changes[i + 1].position, cells_per_side) : cells_per_side;
-        if (changes[i].density == 0.0 || start >= end) continue;
-        for (int j = (int)start; j < cells_per_side && j < end; j++) values[j] += weight * changes[i].density * (fmin(end, j + 1) - fmax(start, j));
+        if (changes[i].material.density == 0.0 || start >= end) continue;
+        for (int j = (int)start; j < cells_per_side && j < end; j++) {
+            const double length = fmin(end, j + 1) - fmax(start, j);
+            masses[j] += weight * changes[i].material.density * length;
+            if (stiffnesses) stiffnesses[j] += weight * changes[i].material.stiffness * length;
+        }
     }
 }
 
@@ -149,6 +160,7 @@ struct TraceTask {
     const EdgeBuckets* buckets;
     double* line_volumes; // cells_per_side for each thread
     double* line_masses;  // the same, null without lenses
+    double* line_stiffnesses; // null if the slope is continuous
     int max_fragment_count;
     int next_row, next_line[2];
     bool has_failed;
@@ -171,6 +183,7 @@ static void traceTask(ThreadPool* pool, int thread_index, int, void* data) {
     const int stride = cells->stride;
     double* line_volumes = task->line_volumes + (size_t)thread_index * n;
     double* line_masses = task->line_masses ? task->line_masses + (size_t)thread_index * n : nullptr;
+    double* line_stiffnesses = task->line_stiffnesses ? task->line_stiffnesses + (size_t)thread_index * n : nullptr;
 
     {
         int first_row, last_row;
@@ -178,6 +191,7 @@ static void traceTask(ThreadPool* pool, int thread_index, int, void* data) {
             const size_t first = (size_t)first_row * stride, count = (size_t)(last_row - first_row) * stride;
             memset(cells->volume + first, 0, count * sizeof(double));
             if (line_masses) memset(cells->mass + first, 0, count * sizeof(double));
+            if (line_stiffnesses) memset(cells->stiffness + first, 0, count * sizeof(double));
             memset(cells->center_is_solid + first, 0, count);
             for (int axis = 0; axis < 2; axis++) {
                 memset(cells->aperture[axis] + first, 0, count * sizeof(double));
@@ -188,8 +202,8 @@ static void traceTask(ThreadPool* pool, int thread_index, int, void* data) {
     }
 
     LineTransition transitions[MAX_LINE_TRANSITIONS];
-    DensityChange density_changes[MAX_DENSITY_CHANGES];
-    int density_change_count = 0;
+    MaterialChange material_changes[MAX_MATERIAL_CHANGES];
+    int material_change_count = 0;
     bool starts_solid;
     for (int fixed_axis = 0; fixed_axis < 2; fixed_axis++) {
         threadPoolBarrier(pool);
@@ -211,8 +225,8 @@ static void traceTask(ThreadPool* pool, int thread_index, int, void* data) {
 
                 // Centers
                 {
-                    count = intersectLine(buckets, fixed_axis, line + 0.5, transitions, &starts_solid);
-                    if (count < 0) count = failTrace(task);
+                    count = intersectLine(buckets, fixed_axis, line + 0.5, transitions, &starts_solid, line_stiffnesses ? material_changes : nullptr, &material_change_count);
+                    if (count < 0) count = material_change_count = failTrace(task);
                     int next = 0;
                     bool is_solid = starts_solid;
                     for (int i = 0; i < n; i++) {
@@ -233,16 +247,47 @@ static void traceTask(ThreadPool* pool, int thread_index, int, void* data) {
                     }
                 }
 
+                // Stiffness between the centers. The first and last segments are the same one,
+                // from the last center to the first through a periodic edge
+                for (int i = 0, first_change = 0; i <= n && line_stiffnesses; i++) {
+                    const bool is_wrapped = i == 0 || i == n;
+                    const double starts[2] = {is_wrapped ? n - 0.5 : i - 0.5, 0.0}, ends[2] = {is_wrapped ? (double)n : i + 0.5, 0.5};
+                    SegmentStiffness segment = {};
+                    double fluid_length = 0.0;
+                    for (int part = 0; part < (is_wrapped ? 2 : 1); part++) {
+                        if (is_wrapped) first_change = 0;
+                        while (first_change + 1 < material_change_count && material_changes[first_change + 1].position <= starts[part]) first_change++;
+                        for (int j = first_change; j < material_change_count && material_changes[j].position < ends[part]; j++) {
+                            const double start = fmax(material_changes[j].position, starts[part]);
+                            const double end = j + 1 < material_change_count ? fmin(material_changes[j + 1].position, ends[part]) : ends[part];
+                            const double stiffness = material_changes[j].material.stiffness, length = end - start;
+                            if (stiffness == 0.0 || length <= 0.0) continue;
+                            segment.upper_share += stiffness * length * segment.inverse_mean + 0.5 * length * length;
+                            segment.inverse_mean += length / stiffness;
+                            segment.mean += stiffness * length;
+                            fluid_length += length;
+                        }
+                        if (is_wrapped) first_change = 0;
+                    }
+                    if (fluid_length > 0.0) {
+                        segment.upper_share /= segment.inverse_mean;
+                        segment.inverse_mean /= fluid_length;
+                        segment.mean /= fluid_length;
+                    }
+                    cells->segment_stiffness[moving_axis][line_start + i * moving_stride] = segment;
+                }
+
                 // Volumes and boundary fragments. The volumes are copied because the
                 // cells of vertical lines are far from each other in memory.
                 const int sample_count = 32;
                 for (int i = 0; i < n; i++) line_volumes[i] = cells->volume[line_start + i * moving_stride];
                 for (int i = 0; i < n && line_masses; i++) line_masses[i] = cells->mass[line_start + i * moving_stride];
+                for (int i = 0; i < n && line_stiffnesses; i++) line_stiffnesses[i] = cells->stiffness[line_start + i * moving_stride];
                 for (int sample = 0; sample < sample_count; sample++) {
                     double fixed_offset = (sample + 0.5) / sample_count;
-                    count = intersectLine(buckets, fixed_axis, line + fixed_offset, transitions, &starts_solid, line_masses ? density_changes : nullptr, &density_change_count);
-                    if (count < 0) count = density_change_count = failTrace(task);
-                    if (line_masses) addLineMass(density_changes, density_change_count, n, 0.5 / sample_count, line_masses);
+                    count = intersectLine(buckets, fixed_axis, line + fixed_offset, transitions, &starts_solid, line_masses ? material_changes : nullptr, &material_change_count);
+                    if (count < 0) count = material_change_count = failTrace(task);
+                    if (line_masses) addLineMaterials(material_changes, material_change_count, n, 0.5 / sample_count, line_masses, line_stiffnesses);
                     addLineCoverage(transitions, count, starts_solid, n, 0.5 / sample_count, line_volumes, 1);
 
                     for (int i = 0; i < count; i++) {
@@ -286,6 +331,7 @@ static void traceTask(ThreadPool* pool, int thread_index, int, void* data) {
                 }
                 for (int i = 0; i < n; i++) cells->volume[line_start + i * moving_stride] = line_volumes[i];
                 for (int i = 0; i < n && line_masses; i++) cells->mass[line_start + i * moving_stride] = line_masses[i];
+                for (int i = 0; i < n && line_stiffnesses; i++) cells->stiffness[line_start + i * moving_stride] = line_stiffnesses[i];
             }
         }
     }
@@ -311,15 +357,20 @@ bool cutCellsCompute(CutCells* cells, MemoryArena* arena, ThreadPool* pool, int 
     buckets.cells_per_side = n;
     cells->mass = cells->volume;
     {
-        bool has_lenses = false;
+        bool has_lenses = false, has_slope_jumps = false;
         int contour_count = 0;
         for (int i = 0; i < scene->shape_count; i++) {
             has_lenses = has_lenses || scene->shapes[i].type == SHAPE_LENS;
+            has_slope_jumps = has_slope_jumps || (scene->shapes[i].type == SHAPE_LENS && scene->shapes[i].slope_ratio != 1.0);
             contour_count += (int)scene->shapes[i].repeater.count;
         }
         if (has_lenses) {
             cells->mass = memoryArenaPushArrayUncleared<double>(arena, cell_count);
-            buckets.lens_densities = memoryArenaPushArray<double>(arena, contour_count);
+            buckets.lens_materials = memoryArenaPushArray<Material>(arena, contour_count);
+        }
+        if (has_slope_jumps) {
+            cells->stiffness = memoryArenaPushArrayUncleared<double>(arena, cell_count);
+            for (SegmentStiffness*& segments : cells->segment_stiffness) segments = memoryArenaPushArrayUncleared<SegmentStiffness>(arena, cell_count);
         }
     }
 
@@ -405,7 +456,10 @@ bool cutCellsCompute(CutCells* cells, MemoryArena* arena, ThreadPool* pool, int 
             }
             edge_count += contour_edge_count;
         }
-        for (int copy = 0; copy < copy_count && shape->type == SHAPE_LENS; copy++) buckets.lens_densities[buckets.contour_count + copy] = sceneLensDensity(scene, shape_index);
+        for (int copy = 0; copy < copy_count && shape->type == SHAPE_LENS; copy++) {
+            const double stiffness = 1.0 / shape->slope_ratio;
+            buckets.lens_materials[buckets.contour_count + copy] = {stiffness * sceneLensDensity(scene, shape_index), stiffness};
+        }
         buckets.contour_count += copy_count;
     }
     buckets.edges = edges;
@@ -436,12 +490,13 @@ bool cutCellsCompute(CutCells* cells, MemoryArena* arena, ThreadPool* pool, int 
         buckets.bucket_edges[axis] = bucket_edges;
     }
 
-    if (memoryArenaAvailable(arena) < 2 * (size_t)thread_count * n * sizeof(double) + 256) return false;
+    if (memoryArenaAvailable(arena) < 3 * (size_t)thread_count * n * sizeof(double) + 256) return false;
     TraceTask task = {};
     task.cells = cells;
     task.buckets = &buckets;
     task.line_volumes = memoryArenaPushArray<double>(arena, (size_t)thread_count * n);
-    if (buckets.lens_densities) task.line_masses = memoryArenaPushArray<double>(arena, (size_t)thread_count * n);
+    if (buckets.lens_materials) task.line_masses = memoryArenaPushArray<double>(arena, (size_t)thread_count * n);
+    if (cells->stiffness) task.line_stiffnesses = memoryArenaPushArray<double>(arena, (size_t)thread_count * n);
 
     // It is not known how many fragments there will be: use the rest of the arena
     // and return what is left

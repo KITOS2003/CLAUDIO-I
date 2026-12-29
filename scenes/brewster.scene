@@ -1,0 +1,18 @@
+# Light with its magnetic field out of the plane, reaching glass of index 1.5 at Brewster's
+# angle: nothing is reflected. Change "slope" to 1, or the angle, and there is a reflection.
+wave_speed 1
+damping 0
+
+boundary absorbing   absorbing
+boundary oscillating dirichlet 0 0.4 50 0
+
+edges oscillating absorbing absorbing absorbing
+
+# The angle between the ray and the normal of the glass is atan(1.5)
+shape lens
+    speed 0.6666666666666666
+    slope 2.25
+    line absorbing 1.5 -0.05 1.5 3
+    line absorbing 1.5 3 -3.8 3
+    line absorbing -3.8 3 0.775 -0.05
+    line absorbing 0.775 -0.05 1.5 -0.05

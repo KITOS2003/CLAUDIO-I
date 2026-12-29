@@ -13,6 +13,7 @@
 //   repeat <copies> <step_x> <step_y>                    of the previous pulse or shape
 //   rotated <degrees>                                    of the previous shape, for the editor. The curves already are
 //   speed <value>                                        of the waves inside of the previous lens
+//   slope <ratio>                                        inside divided by outside, in the boundary of the previous lens
 //   shape obstacle|container|lens [rectangle|circle|mirror|biconvex]   followed by its curves:
 //     line      <boundary> <x0> <y0> <x1> <y1>
 //     quadratic <boundary> <x0> <y0> ... <x2> <y2>       Bezier control points
@@ -28,7 +29,7 @@
 // "mirror", a symmetric parabola with positive curvature and the three lines of its back.
 // With "biconvex", two equal circular arcs.
 // The boundaries of the curves of a lens are not used. Without "speed", it is the
-// one outside divided by 1.5. Where lenses overlap only the last one counts.
+// one outside divided by 1.5, and without "slope" the slope is continuous. Where lenses overlap only the last one counts.
 
 const int MAX_PATH_LENGTH = 1024;
 const int MAX_LISTED_SCENES = 256;

@@ -155,6 +155,10 @@ bool sceneValidate(const Scene* scene, char* error, size_t error_size) {
             snprintf(error, error_size, "the wave speed of lens %d must be between 0.001 and 10 times the one outside", i + 1);
             return false;
         }
+        if (shape->type == SHAPE_LENS && !(shape->slope_ratio >= 0.01 && shape->slope_ratio <= 100.0)) {
+            snprintf(error, error_size, "the slope ratio of lens %d must be between 0.01 and 100", i + 1);
+            return false;
+        }
         const Vector2 last_copy = {(double)(shape->repeater.count - 1) * shape->repeater.step.x, (double)(shape->repeater.count - 1) * shape->repeater.step.y};
         if (shape->form == FORM_RECTANGLE) {
             const Curve* sides = &scene->curves[shape->first_curve];
@@ -233,7 +237,7 @@ int sceneAddBoundaryCondition(Scene* scene, BoundaryCondition condition) {
 
 void sceneBeginShape(Scene* scene, ShapeType type) {
     if (scene->shape_count == MAX_SHAPES) fatalError("the scene has too many shapes");
-    scene->shapes[scene->shape_count++] = {type, scene->curve_count, 0, FORM_FREE, {{0.0, 0.0}, 1}, 0.0, type == SHAPE_LENS ? scene->wave_speed / 1.5 : 0.0};
+    scene->shapes[scene->shape_count++] = {type, scene->curve_count, 0, FORM_FREE, {{0.0, 0.0}, 1}, 0.0, type == SHAPE_LENS ? scene->wave_speed / 1.5 : 0.0, type == SHAPE_LENS ? 1.0 : 0.0};
 }
 
 void sceneSetShapeType(Scene* scene, int shape_index, ShapeType type) {
@@ -241,6 +245,7 @@ void sceneSetShapeType(Scene* scene, int shape_index, ShapeType type) {
     if (type == shape->type) return;
     shape->type = type;
     shape->wave_speed = type == SHAPE_LENS ? scene->wave_speed / 1.5 : 0.0;
+    shape->slope_ratio = type == SHAPE_LENS ? 1.0 : 0.0;
 }
 
 void sceneAddCurve(Scene* scene, int boundary_condition, Curve curve) {
@@ -621,6 +626,7 @@ void sceneCopyItems(Scene* copy, const Scene* scene, SceneItems items) {
         copy->shapes[copy->shape_count - 1].repeater = shape->repeater;
         copy->shapes[copy->shape_count - 1].rotation = shape->rotation;
         copy->shapes[copy->shape_count - 1].wave_speed = shape->wave_speed;
+        copy->shapes[copy->shape_count - 1].slope_ratio = shape->slope_ratio;
         for (int j = 0; j < shape->curve_count; j++) {
             const Curve* curve = &scene->curves[shape->first_curve + j];
             sceneAddCurve(copy, curve->boundary_condition, *curve);
@@ -674,6 +680,7 @@ bool scenePasteItems(Scene* scene, const Scene* copy, Vector2 offset, SceneItems
         scene->shapes[scene->shape_count - 1].repeater = shape->repeater;
         scene->shapes[scene->shape_count - 1].rotation = shape->rotation;
         scene->shapes[scene->shape_count - 1].wave_speed = shape->wave_speed;
+        scene->shapes[scene->shape_count - 1].slope_ratio = shape->slope_ratio;
         for (int j = 0; j < shape->curve_count; j++) {
             const Curve* curve = &copy->curves[shape->first_curve + j];
             sceneAddCurve(scene, conditions[curve->boundary_condition], *curve);

@@ -94,7 +94,7 @@ bool sceneFileLoad(Scene* scene, const char* path, MemoryArena* scratch, char* e
             first_number = 2;
             max_numbers = format->parameter_count + (format->has_range ? 2 : 0);
             min_numbers = format->range_is_optional ? format->parameter_count : max_numbers;
-        } else if (strcmp(keyword, "wave_speed") == 0 || strcmp(keyword, "damping") == 0 || strcmp(keyword, "rotated") == 0 || strcmp(keyword, "speed") == 0) {
+        } else if (strcmp(keyword, "wave_speed") == 0 || strcmp(keyword, "damping") == 0 || strcmp(keyword, "rotated") == 0 || strcmp(keyword, "speed") == 0 || strcmp(keyword, "slope") == 0) {
             first_number = 1;
             min_numbers = max_numbers = 1;
         } else if (strcmp(keyword, "repeat") == 0) {
@@ -166,6 +166,9 @@ bool sceneFileLoad(Scene* scene, const char* path, MemoryArena* scratch, char* e
         } else if (strcmp(keyword, "speed") == 0) {
             if (loaded->shape_count == 0 || loaded->shapes[loaded->shape_count - 1].type != SHAPE_LENS) snprintf(message, sizeof(message), "'speed' must come after a lens");
             else loaded->shapes[loaded->shape_count - 1].wave_speed = numbers[0];
+        } else if (strcmp(keyword, "slope") == 0) {
+            if (loaded->shape_count == 0 || loaded->shapes[loaded->shape_count - 1].type != SHAPE_LENS) snprintf(message, sizeof(message), "'slope' must come after a lens");
+            else loaded->shapes[loaded->shape_count - 1].slope_ratio = numbers[0];
         } else if (strcmp(keyword, "rotated") == 0) {
             if (loaded->shape_count == 0) snprintf(message, sizeof(message), "'rotated' must come after a shape");
             else loaded->shapes[loaded->shape_count - 1].rotation = numbers[0];
@@ -302,6 +305,11 @@ bool sceneFileSave(const Scene* scene, const char* path, char* error, size_t err
             fputs("    speed", file);
             writeNumber(file, shape->wave_speed);
             fputc('\n', file);
+            if (shape->slope_ratio != 1.0) {
+                fputs("    slope", file);
+                writeNumber(file, shape->slope_ratio);
+                fputc('\n', file);
+            }
         }
         if (shape->repeater.count > 1) {
             fprintf(file, "    repeat %d", (int)shape->repeater.count);

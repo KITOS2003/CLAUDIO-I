@@ -123,8 +123,21 @@ Eleventh round, done: lenses
 - Lenses are filled by `fillPath`, with the same rule of the inside as the simulation. The concave
   fill of ImGui was wrong for contours that are counterclockwise or cross themselves
 - `scenes/lens.scene` is an example
-- Not done: other physics where the slope jumps (as sound between two densities), and changing
-  the speed of several lenses at once
+- Not done: changing the speed of several lenses at once
+
+Twelfth round, in the branch `lens-slope-jump`: lenses where the slope jumps
+
+- `slope_ratio` of `Shape` (`slope` in the files, "Slope ratio" in the panel): slope inside divided
+  by outside. 1 is what lenses were before, and gives the same results bit by bit. The square of
+  the index is light with its magnetic field out of the plane, the density is sound. The buttons
+  "Continuous", "Magnetic" and "Matched" (no reflection head-on) set it once from the current index
+- Second order also in the maximum error, checked with exact modes with ratios from 0.01 to 100.
+  The matrix is symmetric and positive, so the energy can't grow. See `computeKinkedSquare`: cells
+  next to the boundary also have forces with their diagonal neighbors (`corner_coefficients`)
+- Tried and rejected: averaging the stiffness as a tensor (the usual subpixel smoothing). It is
+  first order with big jumps: at 256 cells, 7 times more error with a ratio of 10 and 100 with 0.1
+- Less exact only in the few cells where the boundary of a lens touches a wall or an edge of the domain
+- `scenes/brewster.scene` is an example: no reflection at Brewster's angle
 
 ## Speed
 
@@ -158,7 +171,7 @@ Results must be identical with any number of threads; the tests check it.
 
 ## Check scripts, in `tools`
 
-- `editor_checks.sh`: the editor with scripted mouse and keyboard, 238 checks
+- `editor_checks.sh`: the editor with scripted mouse and keyboard, 240 checks
 - `screenshot.sh NAME [options]`: image of the window with the interface
 - `frame_times.sh [COMMIT]`: time of each part of a frame at 1024 and 2048, 2D and 3D
 - `compare_images.sh COMMIT`: same moments drawn by a commit and by the current source

@@ -67,6 +67,11 @@ struct Shape {
     Repeater repeater;
     double rotation; // how much it has been rotated, in degrees. Only for free forms that are not a whole ellipse, the others have their own
     double wave_speed; // only for lenses, 0 in the others
+    // Of a lens, 0 in the others: slope of u in the normal direction of its boundary, inside divided
+    // by outside. 1 is a membrane with other mass, or light with its electric field out of the
+    // plane. The square of the refractive index is light with its magnetic field out of the plane.
+    // With sound it is the density, relative to the one outside.
+    double slope_ratio;
 };
 
 struct Rectangle {
@@ -140,7 +145,7 @@ bool sceneValidate(const Scene* scene, char* error, size_t error_size);
 // Returns the index of the new condition. Without a name it gets a default one.
 int sceneAddBoundaryCondition(Scene* scene, BoundaryCondition condition);
 void sceneBeginShape(Scene* scene, ShapeType type); // adds curves to the last shape
-void sceneSetShapeType(Scene* scene, int shape_index, ShapeType type); // new lenses start with a refractive index of 1.5
+void sceneSetShapeType(Scene* scene, int shape_index, ShapeType type); // new lenses start with a refractive index of 1.5 and a continuous slope
 void sceneAddCurve(Scene* scene, int boundary_condition, Curve curve);
 void sceneAddEllipse(Scene* scene, ShapeType type, int boundary_condition, Vector2 center, double radius_x, double radius_y, double rotation);
 void sceneAddCircle(Scene* scene, ShapeType type, int boundary_condition, Vector2 center, double radius);

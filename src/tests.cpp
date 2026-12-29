@@ -89,11 +89,25 @@ static double lensMode(double x, double y, double t, double lens_radius, double 
 
 static const double LENS_RADIUS = 0.4127, SLAB_START = 0.1371;
 
-static void createLensScene(Scene* scene, double lens_speed) {
+// The same with a jump of the slope, and with the shape cos(order * angle). The slope along
+// the boundary is not zero, unlike in the axisymmetric ones.
+static double kinkedLensMode(double x, double y, double t, int order, double lens_speed, double slope_ratio, double frequency) {
+    const double r = hypot(x - DISC_X, y - DISC_Y), angle = atan2(y - DISC_Y, x - DISC_X), k = frequency / lens_speed;
+    const double shape = cos(order * angle) * cos(frequency * t);
+    if (r <= LENS_RADIUS) return jn(order, k * r) * shape;
+    const double z = frequency * LENS_RADIUS, value = jn(order, k * LENS_RADIUS);
+    const double slope = 0.5 * k * (jn(order - 1, k * LENS_RADIUS) - jn(order + 1, k * LENS_RADIUS)) / slope_ratio;
+    const double slope_j = 0.5 * frequency * (jn(order - 1, z) - jn(order + 1, z)), slope_y = 0.5 * frequency * (yn(order - 1, z) - yn(order + 1, z));
+    const double a = 0.5 * M_PI * LENS_RADIUS * (value * slope_y - slope * yn(order, z)), b = 0.5 * M_PI * LENS_RADIUS * (slope * jn(order, z) - value * slope_j);
+    return (a * jn(order, frequency * r) + b * yn(order, frequency * r)) * shape;
+}
+
+static void createLensScene(Scene* scene, double lens_speed, double slope_ratio = 1.0) {
     emptyScene(scene, {BOUNDARY_NEUMANN});
     sceneAddEllipse(scene, SHAPE_CONTAINER, 0, {DISC_X, DISC_Y}, DISC_RADIUS, DISC_RADIUS, 17.0);
     sceneAddEllipse(scene, SHAPE_LENS, 0, {DISC_X, DISC_Y}, LENS_RADIUS, LENS_RADIUS, 5.0);
     scene->shapes[1].wave_speed = lens_speed;
+    scene->shapes[1].slope_ratio = slope_ratio;
 }
 
 static const ExactSolution EXACT_SOLUTIONS[] = {
@@ -147,6 +161,40 @@ static const ExactSolution EXACT_SOLUTIONS[] = {
      [](double x, double, double t) {
          const double frequency = 2.0 * M_PI, z = frequency * (x - SLAB_START);
          return x > SLAB_START ? sin(frequency * t - 2.0 * z) : sin(frequency * t) * cos(z) - 2.0 * cos(frequency * t) * sin(z);
+     }},
+    {"light in a disc, magnetic field out", 1.0,
+     [](Scene* scene) { createLensScene(scene, 1.0 / 1.5, 2.25); },
+     [](double x, double y, double t) { return kinkedLensMode(x, y, t, 2, 1.0 / 1.5, 2.25, 7.464858096413637); }},
+    {"slope 2.25 times smaller inside", 1.0,
+     [](Scene* scene) { createLensScene(scene, 1.0 / 1.5, 1.0 / 2.25); },
+     [](double x, double y, double t) { return kinkedLensMode(x, y, t, 2, 1.0 / 1.5, 1.0 / 2.25, 6.502654998491514); }},
+    {"fast lens with a slope jump", 1.0,
+     [](Scene* scene) { createLensScene(scene, 2.0, 1.0 / 0.3); },
+     [](double x, double y, double t) { return kinkedLensMode(x, y, t, 3, 2.0, 1.0 / 0.3, 11.9053464181376); }},
+    {"same speed, slope 10 times bigger", 1.0,
+     [](Scene* scene) { createLensScene(scene, 1.0, 10.0); },
+     [](double x, double y, double t) { return kinkedLensMode(x, y, t, 1, 1.0, 10.0, 8.753397265669884); }},
+    {"same speed, slope 10 times smaller", 1.0,
+     [](Scene* scene) { createLensScene(scene, 1.0, 0.1); },
+     [](double x, double y, double t) { return kinkedLensMode(x, y, t, 1, 1.0, 0.1, 5.616128843233928); }},
+    {"index 3, slope 100 times bigger", 1.0,
+     [](Scene* scene) { createLensScene(scene, 1.0 / 3.0, 100.0); },
+     [](double x, double y, double t) { return kinkedLensMode(x, y, t, 1, 1.0 / 3.0, 100.0, 5.659087542873291); }},
+    {"same speed, slope 100 times smaller", 1.0,
+     [](Scene* scene) { createLensScene(scene, 1.0, 0.01); },
+     [](double x, double y, double t) { return kinkedLensMode(x, y, t, 1, 1.0, 0.01, 4.9081235314068605); }},
+    {"slow slab without reflection", 1.0, // the density and the speed compensate each other
+     [](Scene* scene) {
+         emptyScene(scene, {BOUNDARY_PERIODIC});
+         scene->edge_conditions[EDGE_LEFT] = sceneAddBoundaryCondition(scene, {BOUNDARY_DIRICHLET, 0.0, 1.0, 2.0 * M_PI, 0.0});
+         scene->edge_conditions[EDGE_RIGHT] = sceneAddBoundaryCondition(scene, {BOUNDARY_ABSORBING});
+         sceneAddRectangle(scene, SHAPE_LENS, 1, {{SLAB_START + 1.0, 0.0}, 2.0, 3.0, 0.0});
+         scene->shapes[0].wave_speed = 0.5;
+         scene->shapes[0].slope_ratio = 2.0;
+     },
+     [](double x, double, double t) {
+         const double before = fmin(x, SLAB_START) + 1.0, inside = fmax(x - SLAB_START, 0.0);
+         return sin(2.0 * M_PI * (t - before - 2.0 * inside));
      }},
 };
 
@@ -256,6 +304,8 @@ int main() {
             {"edges a a a a\n", "no boundary called 'a'"},
             {"boundary a neumann\nedges a a a\n", "'edges' needs 4 values, but there are 3"},
             {"wave_speed 1\nboundary a neumann\nedges a a a a\nshape obstacle\nspeed 2\n", "after a lens"},
+            {"wave_speed 1\nboundary a neumann\nedges a a a a\nshape obstacle\nslope 2\n", "after a lens"},
+            {"wave_speed 1\nboundary a neumann\nedges a a a a\nshape lens\nslope 0\nellipse a 0 0 1 1 0\n", "slope ratio"},
             {"wave_speed fast\n", "'fast' is not a number"},
             {"wave_speed nan\n", "'nan' is not a number"},
             {"wave_speed -1\nboundary a neumann\nedges a a a a", "wave speed must be"},
@@ -297,7 +347,7 @@ int main() {
         printf("\nthreads (%d cores)\n", core_count);
         char directory[MAX_PATH_LENGTH], path[MAX_PATH_LENGTH + 80];
         sceneDirectoryPath(directory, sizeof(directory));
-        const char* const names[] = {"obstacles", "ellipse", "periodic", "lens"};
+        const char* const names[] = {"obstacles", "ellipse", "periodic", "lens", "brewster"};
         const int sizes[] = {8, 17, 48, 100};
         const int thread_counts[] = {1, 2, 3, 7, 8, 16, MAX_THREADS};
         for (const char* name : names) {
@@ -398,7 +448,7 @@ int main() {
         printf("\nstability with random obstacles, %d steps\n", stability_step_count);
         uint32_t random_state = 12345;
         const BoundaryType types[] = {BOUNDARY_DIRICHLET, BOUNDARY_NEUMANN, BOUNDARY_ABSORBING};
-        for (int test = 0; test < 12; test++) {
+        for (int test = 0; test < 24; test++) {
             arena.used = arena_start;
             double random[64];
             for (double& value : random) {
@@ -411,13 +461,21 @@ int main() {
             for (int i = 0; i < 6; i++) {
                 const double* r = random + 6 * i;
                 // The first tests use a single type, the last ones mix them
-                int condition = sceneAddBoundaryCondition(scene, {types[test < 6 ? test % 2 : i % 3]});
+                int condition = sceneAddBoundaryCondition(scene, {types[test % 12 < 6 ? test % 2 : i % 3]});
                 sceneAddEllipse(scene, SHAPE_OBSTACLE, condition, {2.0 * r[0] - 1.0, 2.0 * r[1] - 1.0}, 0.05 + 0.3 * r[2], 0.05 + 0.3 * r[3], 180.0 * r[4]);
+            }
+            // Many small ones, some thinner than a cell
+            for (int i = 0; i < 20 && test >= 12; i++) {
+                const double* q = random + i;
+                sceneAddEllipse(scene, SHAPE_LENS, 1, {2.0 * q[0] - 1.0, 2.0 * q[7] - 1.0}, 0.2 * q[13], 0.02 + 0.1 * q[20], 180.0 * q[27]);
+                scene->shapes[scene->shape_count - 1].slope_ratio = pow(100.0, 2.0 * q[31] - 1.0);
             }
             // Fast and slow lenses, one over the other, that go out of the domain
             for (int i = 0; i < 2 && test % 2 == 1; i++) {
                 sceneAddEllipse(scene, SHAPE_LENS, 1, {0.7 * i, 0.3 * i}, 0.6, 0.5, 20.0);
                 scene->shapes[scene->shape_count - 1].wave_speed = i == 0 ? 2.5 : 0.4;
+                // The second half of the tests is the same with slope jumps, up to the biggest ones
+                if (test >= 12) scene->shapes[scene->shape_count - 1].slope_ratio = pow(test < 18 ? 4.0 : 100.0, i == 0 ? 1.0 : -1.0);
             }
             if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, 48, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
 
@@ -434,6 +492,7 @@ int main() {
                 simulation->fields.displacement[cell] = random_state / 4294967296.0 - 0.5;
             }
             double* asymmetry = memoryArenaPushArray<double>(&arena, 4 * (size_t)stride * stride);
+            double* corner_asymmetry = memoryArenaPushArray<double>(&arena, 4 * (size_t)stride * stride);
             for (int moment = 0; moment < 2; moment++) {
                 Real* u = simulation->fields.displacement;
                 const Real* v = simulation->fields.velocity;
@@ -443,6 +502,12 @@ int main() {
                     u[i * stride + n + 1] = u[i * stride + 1];
                     u[i] = u[n * stride + i];
                     u[(n + 1) * stride + i] = u[stride + i];
+                }
+                if (simulation->is_periodic[0]) {
+                    u[0] = u[n * stride + n];
+                    u[n + 1] = u[n * stride + 1];
+                    u[(n + 1) * stride] = u[stride + n];
+                    u[(n + 1) * stride + n + 1] = u[stride + 1];
                 }
                 for (int i = 0; i < simulation->regular_run_count; i++) {
                     for (int j = 0; j < simulation->regular_runs[i].cell_count; j++) {
@@ -457,16 +522,25 @@ int main() {
                     int cell = irregular->cell;
                     const Real* c = irregular->neighbor_coefficients;
                     double force = c[0] * u[cell - 1] + c[1] * u[cell + 1] + c[2] * u[cell - stride] + c[3] * u[cell + stride] - irregular->diagonal * u[cell];
+                    const Real* corners = irregular->corner_coefficients;
+                    force += corners[0] * u[cell - stride - 1] + corners[1] * u[cell - stride + 1] + corners[2] * u[cell + stride - 1] + corners[3] * u[cell + stride + 1];
                     energies[moment] += 0.5 * simulation->mass[cell] * (v[cell] * v[cell] - u[cell] * force);
-                    for (int side = 0; side < 4; side++) asymmetry[4 * cell + side] = c[side] * simulation->mass[cell];
+                    for (int side = 0; side < 4; side++) {
+                        asymmetry[4 * cell + side] = c[side] * simulation->mass[cell];
+                        corner_asymmetry[4 * cell + side] = corners[side] * simulation->mass[cell];
+                    }
                 }
                 if (moment == 0) simulationAdvance(simulation, pool, core_count, simulation->time_step, stability_step_count, INFINITY);
             }
+            // Relative to the coefficients, that are rounded to Real and can be much bigger than the regular one
+            auto measureAsymmetry = [&](double a, double b) { max_asymmetry = fmax(max_asymmetry, fabs(a - b) / fmax(regular, fmax(fabs(a), fabs(b)))); };
             for (int row = 1; row <= simulation->cells_per_side; row++) {
                 for (int column = 1; column <= simulation->cells_per_side; column++) {
                     int cell = row * stride + column;
-                    if (column > 1) max_asymmetry = fmax(max_asymmetry, fabs(asymmetry[4 * cell] - asymmetry[4 * (cell - 1) + 1]) / regular);
-                    if (row > 1) max_asymmetry = fmax(max_asymmetry, fabs(asymmetry[4 * cell + 2] - asymmetry[4 * (cell - stride) + 3]) / regular);
+                    if (column > 1) measureAsymmetry(asymmetry[4 * cell], asymmetry[4 * (cell - 1) + 1]);
+                    if (row > 1) measureAsymmetry(asymmetry[4 * cell + 2], asymmetry[4 * (cell - stride) + 3]);
+                    if (row > 1 && column > 1) measureAsymmetry(corner_asymmetry[4 * cell], corner_asymmetry[4 * (cell - stride - 1) + 3]);
+                    if (row > 1 && column < stride - 2) measureAsymmetry(corner_asymmetry[4 * cell + 1], corner_asymmetry[4 * (cell - stride + 1) + 2]);
                 }
             }
             double relative_time_step = simulation->time_step / simulation->cell_size;
@@ -577,9 +651,10 @@ int main() {
         const Biconvex biconvex = sceneGetBiconvex(scene, 0);
         check(fabs(biconvex.height - 0.4) + fabs(biconvex.thickness - 0.1) + fabs(biconvex.rotation - 130.0) + fabs(biconvex.center.x - 0.1) < 1e-9, "a biconvex shape has changed its form");
         scene->shapes[0].wave_speed = 0.37;
+        scene->shapes[0].slope_ratio = 2.3;
         bool is_equal = sceneFileSave(scene, path, error, sizeof(error)) && sceneFileLoad(&scene[1], path, &arena, error, sizeof(error));
         remove(path);
-        is_equal = is_equal && scene[1].shapes[0].type == SHAPE_LENS && scene[1].shapes[0].form == FORM_BICONVEX && scene[1].shapes[0].wave_speed == 0.37 && memcmp(scene->curves[0].parameters, scene[1].curves[0].parameters, sizeof(Curve::parameters)) == 0;
+        is_equal = is_equal && scene[1].shapes[0].type == SHAPE_LENS && scene[1].shapes[0].form == FORM_BICONVEX && scene[1].shapes[0].wave_speed == 0.37 && scene[1].shapes[0].slope_ratio == 2.3 && memcmp(scene->curves[0].parameters, scene[1].curves[0].parameters, sizeof(Curve::parameters)) == 0;
         check(is_equal, "a lens is not read as it was written");
         // The focus of a whole circle is known: radius * index / (2 * (index - 1))
         sceneSetBiconvex(scene, 0, {{0.0, 0.0}, 0.6, 0.6, 0.0});
@@ -595,7 +670,7 @@ int main() {
         for (int i = 0; i < 4; i++) {
             for (int j = 0; j <= 10; j++) max_error = fmax(max_error, fabs(hypot(curveEvaluate(&scene->curves[i], 0.1 * j).x, curveEvaluate(&scene->curves[i], 0.1 * j).y) - 0.3));
         }
-        check(scene->shapes[0].curve_count == 4 && scene->shapes[0].wave_speed == 0.0 && max_error < 1e-4 && sceneValidate(scene, error, sizeof(error)), "a free lens is not almost the same");
+        check(scene->shapes[0].curve_count == 4 && scene->shapes[0].wave_speed == 0.0 && scene->shapes[0].slope_ratio == 0.0 && max_error < 1e-4 && sceneValidate(scene, error, sizeof(error)), "a free lens is not almost the same");
     }
 
     // The material of a concave lens is only inside of it, in any direction of its contour

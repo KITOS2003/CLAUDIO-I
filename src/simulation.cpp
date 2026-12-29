@@ -22,7 +22,9 @@ enum CellState {
 
 struct CellFluxes {
     double neighbors[4]; // indexed by DomainEdge
+    double corners[4];   // see IrregularCell
     double diagonal;
+    double negative_sum; // of the negative ones of neighbors and corners, without sign
     double absorption;
     double absorbed_mass;
     bool is_fixed; // has a Dirichlet boundary
@@ -53,7 +55,84 @@ size_t simulationArenaSize(int cells_per_side, int max_thread_count) {
 
 size_t simulationScratchSize(int cells_per_side) {
     size_t cells = (size_t)(cells_per_side + 2) * (cells_per_side + 2);
-    return cells * 176 + 64 * 1024 * 1024;
+    return cells * 232 + 64 * 1024 * 1024;
+}
+
+// Forces between the centers of four neighboring cells where the boundary of a lens
+// crosses the square between them. Corners go in this order: lower left, lower right,
+// upper left, upper right. The force on corner i is the sum of stiffness[i][j] * u[j].
+//
+// The functions that are linear at each side, continuous and with a continuous flux
+// are combinations of a constant, the distance along the boundary, and the potential of
+// a unit flux across it. Being f_i the exact fluxes of the last two that belong to each
+// corner, and d_i their values there, the matrix is
+//
+//     f (d^T f)^-1 f^T + s s^T
+//
+// where s is orthogonal to the constant and to d. Applied to d it gives exactly f, and
+// it is positive if d^T f is symmetric and positive. The flux through an edge of the
+// square can be divided between its two corners in any way, as long as the square at the
+// other side does the same. upper_share is the only division that makes d^T f symmetric
+// with a boundary in any direction. In a single medium this is the regular discretization.
+//
+// Returns false if the matrix would not be positive, that can only happen where the
+// boundary is not almost straight inside of the square.
+static bool computeKinkedSquare(double stiffness[4][4], const SegmentStiffness* bottom, const SegmentStiffness* top, const SegmentStiffness* left, const SegmentStiffness* right) {
+    Vector2 normal = {right->mean - left->mean, top->mean - bottom->mean};
+    const double norm = hypot(normal.x, normal.y);
+    if (norm > 1e-9 * (bottom->mean + top->mean)) normal = {normal.x / norm, normal.y / norm};
+    else normal = {1.0, 0.0};
+    const Vector2 tangent = {-normal.y, normal.x};
+
+    double values[2][4], fluxes[2][4]; // d and f: along the boundary, and across it
+    {
+        // The differences along the four edges must add up to zero. With a curved
+        // boundary they don't exactly, and the error is divided between them.
+        double differences[4] = {normal.x * bottom->inverse_mean, normal.x * top->inverse_mean, normal.y * left->inverse_mean, normal.y * right->inverse_mean};
+        const double error = 0.25 * (differences[0] + differences[3] - differences[1] - differences[2]);
+        const double across[4] = {0.0, differences[0] - error, differences[2] + error, differences[0] + differences[3] - 2.0 * error};
+        for (int i = 0; i < 4; i++) {
+            const double x = i % 2 ? 0.5 : -0.5, y = i / 2 ? 0.5 : -0.5;
+            values[0][i] = tangent.x * x + tangent.y * y;
+            values[1][i] = across[i] - 0.25 * (across[1] + across[2] + across[3]);
+            fluxes[1][i] = normal.x * x + normal.y * y;
+        }
+        fluxes[0][0] = -tangent.y * (bottom->mean - bottom->upper_share) - tangent.x * (left->mean - left->upper_share);
+        fluxes[0][1] = -tangent.y * bottom->upper_share + tangent.x * (right->mean - right->upper_share);
+        fluxes[0][2] = tangent.y * (top->mean - top->upper_share) - tangent.x * left->upper_share;
+        fluxes[0][3] = tangent.y * top->upper_share + tangent.x * right->upper_share;
+    }
+
+    double products[2][2] = {};
+    for (int i = 0; i < 2; i++) {
+        for (int j = 0; j < 2; j++) {
+            for (int k = 0; k < 4; k++) products[i][j] += values[i][k] * fluxes[j][k];
+        }
+    }
+    const double mixed = 0.5 * (products[0][1] + products[1][0]);
+    const double determinant = products[0][0] * products[1][1] - mixed * mixed;
+    const double mean = 0.25 * (bottom->mean + top->mean + left->mean + right->mean);
+    const double inverse_mean = 0.25 * (bottom->inverse_mean + top->inverse_mean + left->inverse_mean + right->inverse_mean);
+    if (!(products[0][0] > 0.0 && determinant > 1e-3 * mean * inverse_mean)) return false;
+
+    double orthogonal[4], square_sum = 0.0;
+    for (int i = 0; i < 4; i++) {
+        // Cross product of the constant and the values, in four dimensions
+        const int a = (i + 1) % 4, b = (i + 2) % 4, c = (i + 3) % 4;
+        const double *p = values[0], *q = values[1];
+        orthogonal[i] = (i % 2 ? -1.0 : 1.0) * (p[a] * q[b] - p[b] * q[a] + p[b] * q[c] - p[c] * q[b] + p[c] * q[a] - p[a] * q[c]);
+        square_sum += orthogonal[i] * orthogonal[i];
+    }
+    if (!(square_sum > 1e-6 * inverse_mean * inverse_mean)) return false;
+    const double orthogonal_factor = 2.0 / (inverse_mean * square_sum);
+    for (int i = 0; i < 4; i++) {
+        for (int j = 0; j < 4; j++) {
+            const double along = fluxes[0][i] * fluxes[0][j], across = fluxes[1][i] * fluxes[1][j];
+            const double both = fluxes[0][i] * fluxes[1][j] + fluxes[1][i] * fluxes[0][j];
+            stiffness[i][j] = (products[1][1] * along + products[0][0] * across - mixed * both) / determinant + orthogonal_factor * orthogonal[i] * orthogonal[j];
+        }
+    }
+    return true;
 }
 
 // Fluxes through the faces and the boundary of a cell, in units where the
@@ -77,6 +156,42 @@ static void computeCellFluxes(CellFluxes* fluxes, const Scene* scene, const CutC
     BoundaryPiece pieces[8];
     int piece_count = 0;
     const double density = cells->mass[cell] / cells->volume[cell];
+    const double stiffness = cells->stiffness ? cells->stiffness[cell] / cells->volume[cell] : 1.0;
+
+    // Squares between the center of this cell and its neighbors, in the order of the
+    // corners. The boundary of a lens is only treated exactly far from the walls, the
+    // few cells where both meet have a bigger error.
+    bool is_kinked[4] = {};
+    for (int corner = 0; corner < 4 && cells->stiffness; corner++) {
+        int columns[2] = {column - 1 + corner % 2, column + corner % 2}, rows[2] = {row - 1 + corner / 2, row + corner / 2};
+        bool is_inside = true;
+        for (int i = 0; i < 2; i++) {
+            const bool is_out[2] = {columns[i] < 0 || columns[i] >= n, rows[i] < 0 || rows[i] >= n};
+            is_inside = is_inside && !(is_out[0] && scene->boundary_conditions[scene->edge_conditions[EDGE_LEFT]].type != BOUNDARY_PERIODIC)
+                && !(is_out[1] && scene->boundary_conditions[scene->edge_conditions[EDGE_BOTTOM]].type != BOUNDARY_PERIODIC);
+            columns[i] = (columns[i] + n) % n;
+            rows[i] = (rows[i] + n) % n;
+        }
+        int square[4];
+        for (int i = 0; i < 4 && is_inside; i++) {
+            square[i] = (rows[i / 2] + 1) * stride + columns[i % 2] + 1;
+            is_inside = states[square[i]] == CELL_FLUID && cells->volume[square[i]] > 1.0 - 1e-9;
+        }
+        if (!is_inside) continue;
+        const SegmentStiffness* segments[4] = {&cells->segment_stiffness[0][square[1]], &cells->segment_stiffness[0][square[3]],
+                                               &cells->segment_stiffness[1][square[2]], &cells->segment_stiffness[1][square[3]]};
+        bool is_uniform = true;
+        for (const SegmentStiffness* segment : segments) {
+            is_uniform = is_uniform && fabs(segment->mean * segment->inverse_mean - 1.0) < 1e-9 && fabs(segment->mean / segments[0]->mean - 1.0) < 1e-9;
+        }
+        double square_stiffness[4][4];
+        if (is_uniform || !computeKinkedSquare(square_stiffness, segments[0], segments[1], segments[2], segments[3])) continue;
+        is_kinked[corner] = true;
+        const int own = 3 - corner;
+        fluxes->neighbors[corner % 2] -= square_stiffness[own][own ^ 1];
+        fluxes->neighbors[2 + corner / 2] -= square_stiffness[own][own ^ 2];
+        fluxes->corners[corner] = -square_stiffness[own][own ^ 3];
+    }
 
     for (int side = 0; side < 4; side++) {
         double aperture = apertures[side];
@@ -90,8 +205,16 @@ static void computeCellFluxes(CellFluxes* fluxes, const Scene* scene, const CutC
         int neighbor = cell + neighbor_offsets[side];
         if (is_domain_edge[side]) neighbor -= neighbor_offsets[side] * n;
         if (states[neighbor] == CELL_FLUID) {
-            fluxes->neighbors[side] = aperture;
-            fluxes->diagonal += aperture;
+            double flux = aperture;
+            if (cells->stiffness) {
+                // Half of the face is in each square. This is exact if the lens is parallel to it
+                const int first_corner = side < 2 ? side : 2 * (side - 2), second_corner = side < 2 ? side + 2 : first_corner + 1;
+                const SegmentStiffness* segment = &cells->segment_stiffness[side / 2][side % 2 ? neighbor : cell];
+                const double neighbor_stiffness = cells->stiffness[neighbor] / cells->volume[neighbor];
+                flux *= segment->inverse_mean > 0.0 ? 1.0 / segment->inverse_mean : 0.5 * (stiffness + neighbor_stiffness);
+                flux *= 0.5 * (!is_kinked[first_corner] + !is_kinked[second_corner]);
+            }
+            fluxes->neighbors[side] += flux;
             continue;
         }
 
@@ -107,6 +230,11 @@ static void computeCellFluxes(CellFluxes* fluxes, const Scene* scene, const CutC
         }
         if (condition < 0 || scene->boundary_conditions[condition].type != BOUNDARY_DIRICHLET) condition = main_conditions[neighbor];
         pieces[piece_count++] = {condition, aperture, distance};
+    }
+
+    for (int i = 0; i < 4; i++) {
+        fluxes->diagonal += fluxes->neighbors[i] + fluxes->corners[i];
+        fluxes->negative_sum += fmax(-fluxes->neighbors[i], 0.0) + fmax(-fluxes->corners[i], 0.0);
     }
 
     // Boundary inside of the cell. The apertures give its exact normal vector,
@@ -159,15 +287,15 @@ static void computeCellFluxes(CellFluxes* fluxes, const Scene* scene, const CutC
         if (condition->type == BOUNDARY_DIRICHLET) {
             // Very small distances only pin the cell to the value of the boundary
             double distance = piece->distance > 1e-3 ? piece->distance : 1e-3;
-            coefficient = piece->length / distance;
+            coefficient = stiffness * piece->length / distance;
             fluxes->diagonal += coefficient;
             fluxes->is_fixed = true;
         } else if (condition->type == BOUNDARY_NEUMANN) {
-            coefficient = piece->length * 2.0 / n; // the value is a slope, measured in the units of the domain
+            coefficient = stiffness * piece->length * 2.0 / n; // the value is a slope, measured in the units of the domain
         } else if (condition->type == BOUNDARY_ABSORBING) {
             // The flux is proportional to the velocity in the boundary, which is
             // v - distance / c * u_tt. The second term acts as a negative mass.
-            fluxes->absorption += piece->length * sqrt(density);
+            fluxes->absorption += piece->length * sqrt(stiffness * density);
             fluxes->absorbed_mass += piece->length * piece->distance * density;
         }
         bool is_homogeneous = condition->offset == 0.0 && condition->amplitude == 0.0;
@@ -187,7 +315,7 @@ struct PrepareTask {
     int* main_conditions;
     uint8_t* is_irregular;
     uint8_t* media; // index of the density of regular cells
-    double densities[MAX_SHAPES + 1]; // different ones, first the one outside of the lenses
+    double densities[MAX_SHAPES + 1]; // different ones, divided by the stiffness, first the one outside of the lenses
     int density_count;
     double min_density;
     double* spare_mass; // only in cells with fluid
@@ -274,16 +402,18 @@ static void prepareTask(ThreadPool* pool, int thread_index, int, void* data) {
                 if (states[cell] != CELL_FLUID) continue;
                 computeCellFluxes(&fluxes, scene, cells, states, main_conditions, column, row);
                 // The time step is already limited by the fastest medium
-                double min_mass = fmax(fluxes.diagonal * task->min_density / MAX_STIFFNESS_RATIO, fluxes.absorption * sqrt(task->min_density) / MAX_ABSORPTION_RATIO);
+                double min_mass = fmax((fluxes.diagonal + fluxes.negative_sum) * task->min_density / MAX_STIFFNESS_RATIO, fluxes.absorption * sqrt(task->min_density) / MAX_ABSORPTION_RATIO);
                 mass[cell] = cells->mass[cell] - fluxes.absorbed_mass;
                 if (fluxes.is_fixed) mass[cell] = fmax(mass[cell], min_mass);
                 spare_mass[cell] = mass[cell] - min_mass;
                 if (spare_mass[cell] < 0.0) task->row_lacks_mass[row] = true;
                 int medium = 0;
-                while (medium < task->density_count && fabs(mass[cell] / task->densities[medium] - 1.0) >= 1e-9) medium++;
+                const double stiffness = cells->stiffness ? cells->stiffness[cell] / cells->volume[cell] : 1.0;
+                while (medium < task->density_count && fabs(mass[cell] / (stiffness * task->densities[medium]) - 1.0) >= 1e-9) medium++;
                 task->media[cell] = (uint8_t)medium;
                 bool is_regular = medium < task->density_count && fluxes.absorption == 0.0 && !fluxes.is_fixed && fluxes.source_count == 0;
-                for (double neighbor : fluxes.neighbors) is_regular = is_regular && fabs(neighbor - 1.0) < 1e-9;
+                for (double neighbor : fluxes.neighbors) is_regular = is_regular && fabs(neighbor / stiffness - 1.0) < 1e-9;
+                for (double corner : fluxes.corners) is_regular = is_regular && corner == 0.0;
                 is_irregular[cell] = !is_regular;
             }
         }
@@ -414,7 +544,8 @@ static void prepareTask(ThreadPool* pool, int thread_index, int, void* data) {
                 irregular->damping = damping;
                 for (int i = 0; i < 4; i++) {
                     irregular->neighbor_coefficients[i] = fluxes.neighbors[i] * factor;
-                    row_sum += fluxes.neighbors[i] * factor;
+                    irregular->corner_coefficients[i] = fluxes.corners[i] * factor;
+                    row_sum += (fabs(fluxes.neighbors[i]) + fabs(fluxes.corners[i])) * factor;
                 }
                 for (int i = 0; i < fluxes.source_count; i++) {
                     simulation->sources[source_index++] = {fluxes.sources[i].boundary_condition, fluxes.sources[i].coefficient * factor};
@@ -481,6 +612,7 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
         scratch->used = scratch_start;
         return false;
     }
+    simulation->has_slope_jumps = cells->stiffness != nullptr;
     // Clean the geometry
     {
         for (int axis = 0; axis < 2; axis++) {
@@ -741,6 +873,12 @@ static inline __attribute__((always_inline)) void computeStageRow(const StepCont
         Real acceleration = coefficients[EDGE_LEFT] * u[i - 1] + coefficients[EDGE_RIGHT] * u[i + 1]
             + coefficients[EDGE_BOTTOM] * below[i] + coefficients[EDGE_TOP] * above[i]
             - irregular->diagonal * u[i] - irregular->damping * v[i];
+        if (simulation->has_slope_jumps) {
+            // The rows of other threads don't have a copy of the other periodic edge
+            const int before = i == 1 && simulation->is_periodic[0] ? n : i - 1, after = i == n && simulation->is_periodic[0] ? 1 : i + 1;
+            const Real* corners = irregular->corner_coefficients;
+            acceleration += corners[0] * below[before] + corners[1] * below[after] + corners[2] * above[before] + corners[3] * above[after];
+        }
         for (int k = 0; k < irregular->source_count; k++) {
             const BoundarySource* source = &simulation->sources[irregular->first_source + k];
             acceleration += source->coefficient * context->boundary_values[stage][source->boundary_condition];
