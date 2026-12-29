@@ -1,0 +1,449 @@
+// Compares the simulation with exact solutions of the wave equation. Doubling
+// the resolution must divide the error by about 4.
+
+#include "base.h"
+#include "cut_cells.h"
+#include "memory_arena.h"
+#include "scene.h"
+#include "scene_file.h"
+#include "simulation.h"
+#include "thread_pool.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+// Unity build
+#include "base.cpp"
+#include "cut_cells.cpp"
+#include "memory_arena.cpp"
+#include "scene.cpp"
+#include "scene_file.cpp"
+#include "simulation.cpp"
+#include "thread_pool.cpp"
+
+struct ExactSolution {
+    const char* name;
+    double end_time;
+    void (*createScene)(Scene* scene);
+    double (*evaluate)(double x, double y, double t);
+};
+
+static const double DISC_X = 0.0137, DISC_Y = -0.0211, DISC_RADIUS = 0.7313;
+static const double SQUARE_ANGLE = 0.41, SQUARE_SIDE = 1.1;
+static const double WAVE_FREQUENCY = 3.0 * M_PI;
+
+static Scene* emptyScene(Scene* scene, BoundaryCondition edges) {
+    *scene = {};
+    scene->wave_speed = 1.0;
+    int condition = sceneAddBoundaryCondition(scene, edges);
+    for (int& edge : scene->edge_conditions) edge = condition;
+    return scene;
+}
+
+static void addTiltedSquare(Scene* scene, int condition) {
+    double c = cos(SQUARE_ANGLE), s = sin(SQUARE_ANGLE), half = 0.5 * SQUARE_SIDE;
+    Vector2 corners[4];
+    for (int i = 0; i < 4; i++) {
+        double x = (i == 0 || i == 3) ? -half : half, y = i < 2 ? -half : half;
+        corners[i] = {x * c - y * s, x * s + y * c};
+    }
+    sceneBeginShape(scene, SHAPE_CONTAINER);
+    for (int i = 0; i < 4; i++) {
+        Vector2 a = corners[i], b = corners[(i + 1) % 4];
+        // A Bezier curve with its control points in a line, but not evenly spaced
+        Vector2 p1 = {a.x + 0.2 * (b.x - a.x), a.y + 0.2 * (b.y - a.y)}, p2 = {a.x + 0.5 * (b.x - a.x), a.y + 0.5 * (b.y - a.y)};
+        sceneAddCurve(scene, condition, curveCubicBezier(a, p1, p2, b));
+    }
+}
+
+static double squareMode(double x, double y, double t, bool is_fixed) {
+    double c = cos(SQUARE_ANGLE), s = sin(SQUARE_ANGLE);
+    double a = (x * c + y * s) / SQUARE_SIDE + 0.5, b = (-x * s + y * c) / SQUARE_SIDE + 0.5;
+    double mode = is_fixed ? sin(M_PI * a) * sin(2.0 * M_PI * b) : cos(M_PI * a) * cos(2.0 * M_PI * b);
+    return mode * cos(sqrt(5.0) * M_PI / SQUARE_SIDE * t);
+}
+
+static double discMode(double x, double y, double t, double root) {
+    double k = root / DISC_RADIUS;
+    return j0(k * hypot(x - DISC_X, y - DISC_Y)) * cos(k * t);
+}
+
+static double travellingWave(double x, double t) {
+    return sin(WAVE_FREQUENCY * (t - x - 1.0));
+}
+
+static const ExactSolution EXACT_SOLUTIONS[] = {
+    {"disc, Dirichlet", 1.0,
+     [](Scene* scene) { sceneAddEllipse(emptyScene(scene, {BOUNDARY_DIRICHLET}), SHAPE_CONTAINER, 0, {DISC_X, DISC_Y}, DISC_RADIUS, DISC_RADIUS, 17.0); },
+     [](double x, double y, double t) { return discMode(x, y, t, 5.520078110286311); }},
+    {"disc, Neumann", 1.0,
+     [](Scene* scene) { sceneAddEllipse(emptyScene(scene, {BOUNDARY_NEUMANN}), SHAPE_CONTAINER, 0, {DISC_X, DISC_Y}, DISC_RADIUS, DISC_RADIUS, 17.0); },
+     [](double x, double y, double t) { return discMode(x, y, t, 7.015586669815619); }},
+    {"tilted Bezier square, Dirichlet", 1.0,
+     [](Scene* scene) { addTiltedSquare(emptyScene(scene, {BOUNDARY_DIRICHLET}), 0); },
+     [](double x, double y, double t) { return squareMode(x, y, t, true); }},
+    {"tilted Bezier square, Neumann", 1.0,
+     [](Scene* scene) { addTiltedSquare(emptyScene(scene, {BOUNDARY_NEUMANN}), 0); },
+     [](double x, double y, double t) { return squareMode(x, y, t, false); }},
+    {"domain edges, Dirichlet", 1.0,
+     [](Scene* scene) { emptyScene(scene, {BOUNDARY_DIRICHLET}); },
+     [](double x, double y, double t) { return sin(M_PI * x) * sin(1.5 * M_PI * (y + 1.0)) * cos(sqrt(3.25) * M_PI * t); }},
+    {"periodic plane wave", 1.0,
+     [](Scene* scene) { emptyScene(scene, {BOUNDARY_PERIODIC}); },
+     [](double x, double y, double t) { return sin(M_PI * (2.0 * x + y) - sqrt(5.0) * M_PI * t); }},
+    {"oscillating Dirichlet to absorbing", 1.5,
+     [](Scene* scene) {
+         emptyScene(scene, {BOUNDARY_PERIODIC});
+         scene->edge_conditions[EDGE_LEFT] = sceneAddBoundaryCondition(scene, {BOUNDARY_DIRICHLET, 0.0, 1.0, WAVE_FREQUENCY, 0.0});
+         scene->edge_conditions[EDGE_RIGHT] = sceneAddBoundaryCondition(scene, {BOUNDARY_ABSORBING});
+     },
+     [](double x, double, double t) { return travellingWave(x, t); }},
+    {"oscillating Neumann to absorbing", 1.5,
+     [](Scene* scene) {
+         emptyScene(scene, {BOUNDARY_PERIODIC});
+         scene->edge_conditions[EDGE_LEFT] = sceneAddBoundaryCondition(scene, {BOUNDARY_NEUMANN, 0.0, WAVE_FREQUENCY, WAVE_FREQUENCY, 90.0});
+         scene->edge_conditions[EDGE_RIGHT] = sceneAddBoundaryCondition(scene, {BOUNDARY_ABSORBING});
+     },
+     [](double x, double, double t) { return travellingWave(x, t); }},
+};
+
+static int failure_count = 0;
+
+static void check(bool condition, const char* description) {
+    if (condition) return;
+    printf("  FAILED: %s\n", description);
+    failure_count++;
+}
+
+int main() {
+    // Without optimizations the full tests would take minutes
+    const int max_cells = DEBUG_BUILD ? 128 : 256;
+    const int doubling_count = DEBUG_BUILD ? 2 : 3;
+    const int stability_step_count = DEBUG_BUILD ? 2000 : 20000;
+    MemoryArena arena = memoryArenaCreateFromSystem(simulationArenaSize(max_cells, MAX_THREADS) + simulationScratchSize(max_cells) + 32 * 1024 * 1024);
+    MemoryArena scratch = memoryArenaSplit(&arena, simulationScratchSize(max_cells));
+    Scene* scene = memoryArenaPushArray<Scene>(&arena, 1);
+    Simulation* simulation = memoryArenaPushArray<Simulation>(&arena, 1);
+    ThreadPool* pool = memoryArenaPushArray<ThreadPool>(&arena, 1);
+    threadPoolInitialize(pool, &arena, MAX_THREADS);
+    const int core_count = physicalCoreCount();
+    const size_t arena_start = arena.used;
+    char error[512] = "";
+
+    printf("main loop with %s\n\n", USES_DOUBLE ? "double" : "float");
+    printf("%-36s %6s %11s %6s %11s %6s\n", "exact solution", "cells", "rms error", "order", "max error", "order");
+    for (const ExactSolution& solution : EXACT_SOLUTIONS) {
+        double previous_rms = 0.0, previous_max = 0.0, first_rms = 0.0, first_max = 0.0;
+        for (int n = 32; n <= max_cells; n *= 2) {
+            arena.used = arena_start;
+            solution.createScene(scene);
+            if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+            int step_count = (int)ceil(solution.end_time / simulation->time_step);
+            double time_step = solution.end_time / step_count;
+
+            double square_sum = 0.0, max_error = 0.0;
+            int count = 0;
+            for (int pass = 0; pass < 2; pass++) {
+                for (int cell = 0; cell < simulation->stride * simulation->stride; cell++) {
+                    if (!simulation->has_fluid[cell]) continue;
+                    double x = -1.0 + (cell % simulation->stride - 0.5) * simulation->cell_size;
+                    double y = -1.0 + (cell / simulation->stride - 0.5) * simulation->cell_size;
+                    if (pass == 0) {
+                        const double epsilon = 1e-4;
+                        simulation->fields.displacement[cell] = solution.evaluate(x, y, 0.0);
+                        simulation->fields.velocity[cell] = (solution.evaluate(x, y, epsilon) - solution.evaluate(x, y, -epsilon)) / (2.0 * epsilon);
+                    } else if (!simulation->center_is_solid[cell]) {
+                        double error = fabs(simulation->fields.displacement[cell] - solution.evaluate(x, y, solution.end_time));
+                        square_sum += error * error;
+                        max_error = fmax(max_error, error);
+                        count++;
+                    }
+                }
+                if (pass == 0) simulationAdvance(simulation, pool, core_count, time_step, step_count, INFINITY);
+            }
+            double rms_error = sqrt(square_sum / count);
+            if (n == 32) {
+                first_rms = rms_error;
+                first_max = max_error;
+                printf("%-36s %6d %11.3e %6s %11.3e\n", solution.name, n, rms_error, "", max_error);
+            } else {
+                printf("%-36s %6d %11.3e %6.2f %11.3e %6.2f\n", "", n, rms_error, log2(previous_rms / rms_error), max_error, log2(previous_max / max_error));
+            }
+            previous_rms = rms_error;
+            previous_max = max_error;
+        }
+        check(log2(first_rms / previous_rms) / doubling_count > 1.8, "the average order of the rms error is below 1.8");
+        check(log2(first_max / previous_max) / doubling_count > 1.6, "the average order of the maximum error is below 1.6");
+    }
+
+    // Scene files: the ones of the project, and errors that must be explained
+    {
+        printf("\nscene files\n");
+        arena.used = arena_start;
+        Scene* reloaded = memoryArenaPushArray<Scene>(&arena, 1);
+        SceneFileList* list = memoryArenaPushArray<SceneFileList>(&arena, 1);
+        const size_t files_start = arena.used;
+        char directory[MAX_PATH_LENGTH], path[MAX_PATH_LENGTH + 80], temporary_path[64];
+        snprintf(temporary_path, sizeof(temporary_path), "/tmp/ondas_test_%d.scene", (int)getpid());
+        sceneDirectoryPath(directory, sizeof(directory));
+        sceneDirectoryList(list);
+        check(list->count > 0, "no scene files were found");
+        for (int i = 0; i < list->count; i++) {
+            arena.used = files_start;
+            snprintf(path, sizeof(path), "%s/%s.scene", directory, list->names[i]);
+            bool is_loaded = sceneFileLoad(scene, path, &scratch, error, sizeof(error));
+            bool is_simulated = is_loaded && simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, 64, MAX_THREADS, error, sizeof(error));
+            bool is_saved = is_simulated && sceneFileSave(scene, temporary_path, error, sizeof(error));
+            bool is_reloaded = is_saved && sceneFileLoad(reloaded, temporary_path, &scratch, error, sizeof(error));
+            bool is_equal = is_reloaded && memcmp(scene, reloaded, sizeof(Scene)) == 0;
+            printf("%-36s %s\n", list->names[i], is_equal ? "ok" : is_reloaded ? "changed when saved and loaded" : error);
+            check(is_equal, "wrong scene file");
+        }
+
+        struct BadFile {
+            const char* text;
+            const char* expected_error;
+        };
+        const BadFile bad_files[] = {
+            {"", "'edges' statement is missing"},
+            {"boundary a neumann\nfoo 1\n", "line 2: unknown statement 'foo'"},
+            {"boundary a neumann\nboundary a neumann\n", "two boundaries called 'a'"},
+            {"boundary a wall\n", "'wall' is not a type of boundary"},
+            {"boundary a dirichlet 1 2\n", "needs 2 or 6 values"},
+            {"edges a a a a\n", "no boundary called 'a'"},
+            {"boundary a neumann\nedges a a a\n", "'edges' needs 4 values, but there are 3"},
+            {"wave_speed fast\n", "'fast' is not a number"},
+            {"wave_speed nan\n", "'nan' is not a number"},
+            {"wave_speed -1\nboundary a neumann\nedges a a a a", "wave speed must be"},
+            {"boundary a neumann\nline a 0 0 1 1\n", "after a 'shape'"},
+            {"boundary a neumann\nedges a a a a\nshape obstacle\nline a 0 0 1 1\n", "shape 1 is not closed"},
+            {"boundary a neumann\nedges a a a a\nshape obstacle\n", "shape 1 has no curves"},
+            {"boundary a neumann\nedges a a a a\nshape obstacle\nellipse a 0 0 0 1 0\n", "radii"},
+            {"boundary a neumann\nedges a a a a\nshape obstacle\nellipse a 0 0 1e9 1 0\n", "too far"},
+            {"boundary a neumann\nboundary p periodic\nedges p a a a\n", "both opposite edges"},
+            {"boundary p periodic\nedges p p p p\nshape obstacle\nellipse p 0 0 1 1 0\n", "only allowed at the edges"},
+            {"boundary a neumann\nedges a a a a\npulse 0 0 0 1\n", "positive radius"},
+            {"a a a a a a a a a a a a a a a a a a a a\n", "too many words"},
+        };
+        for (const BadFile& bad_file : bad_files) {
+            FILE* file = fopen(temporary_path, "wb");
+            if (!file) fatalError("can't write %s", temporary_path);
+            fputs(bad_file.text, file);
+            fclose(file);
+            bool is_loaded = sceneFileLoad(scene, temporary_path, &scratch, error, sizeof(error));
+            bool is_right = !is_loaded && strstr(error, bad_file.expected_error);
+            if (!is_right) printf("expected '%s', got '%s'\n", bad_file.expected_error, is_loaded ? "success" : error);
+            check(is_right, "wrong error message");
+        }
+        printf("%d wrong files rejected\n", (int)ARRAY_COUNT(bad_files));
+        remove(temporary_path);
+        check(!sceneFileLoad(scene, "/nonexistent.scene", &scratch, error, sizeof(error)), "loaded a file that does not exist");
+    }
+
+    // The result must be exactly the same with any number of threads, even with
+    // more threads than the grid can use
+    {
+        printf("\nthreads (%d cores)\n", core_count);
+        char directory[MAX_PATH_LENGTH], path[MAX_PATH_LENGTH + 80];
+        sceneDirectoryPath(directory, sizeof(directory));
+        const char* const names[] = {"obstacles", "ellipse", "periodic"};
+        const int sizes[] = {8, 17, 48, 100};
+        const int thread_counts[] = {1, 2, 3, 7, 8, 16, MAX_THREADS};
+        for (const char* name : names) {
+            for (int n : sizes) {
+                snprintf(path, sizeof(path), "%s/%s.scene", directory, name);
+                arena.used = arena_start;
+                if (!sceneFileLoad(scene, path, &scratch, error, sizeof(error))) fatalError("%s", error);
+                size_t size = (size_t)(n + 2) * (n + 2) * sizeof(Real);
+                Real* expected = memoryArenaPushArray<Real>(&arena, 2 * (size_t)(n + 2) * (n + 2));
+                float* vertices = memoryArenaPushArray<float>(&arena, 2 * (size_t)n * n);
+                const size_t simulation_start = arena.used;
+                bool is_equal = true;
+                for (int thread_count : thread_counts) {
+                    arena.used = simulation_start;
+                    if (!simulationInitialize(simulation, &arena, &scratch, pool, thread_count, scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+                    pool->pins_threads = thread_count % 2 == 0; // must not matter
+                    // Neither the instructions: 1 thread without AVX2 against the others with it
+                    if (thread_count == 1) simulation->uses_avx2 = false;
+                    // Nor writing directly to memory, which these sizes would not do
+                    simulation->min_streaming_cells = thread_count % 4 == 0 ? 0 : n + 1;
+                    // Nor blocks of columns
+                    if (thread_count != 1 && thread_count != 16) simulation->columns_per_block = 17;
+                    int step_count = 0;
+                    // Several calls, to test also waking up the threads
+                    while (step_count < 120) step_count += simulationAdvance(simulation, pool, thread_count, simulation->time_step, 7 < 120 - step_count ? 7 : 120 - step_count, INFINITY);
+                    check(step_count == 120, "wrong number of steps");
+                    simulationWriteVertices(simulation, pool, thread_count, vertices + (thread_count == 1 ? 0 : n * n), n, 1e30f);
+                    // Without the halo, it only matters inside of a step
+                    for (int row = 1; row <= n; row++) {
+                        const int cell = row * (n + 2) + 1;
+                        Real* results[2] = {simulation->fields.displacement + cell, simulation->fields.velocity + cell};
+                        for (int i = 0; i < 2; i++) {
+                            Real* expected_row = expected + i * size / sizeof(Real) + cell;
+                            if (thread_count == 1) memcpy(expected_row, results[i], n * sizeof(Real));
+                            else is_equal = is_equal && memcmp(expected_row, results[i], n * sizeof(Real)) == 0;
+                        }
+                    }
+                    if (thread_count > 1) is_equal = is_equal && memcmp(vertices, vertices + n * n, n * n * sizeof(float)) == 0;
+                }
+                printf("%-28s %3d x %3d %s\n", name, n, n, is_equal ? "identical" : "DIFFERENT");
+                check(is_equal, "the result depends on the number of threads");
+            }
+        }
+        arena.used = arena_start;
+        if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, 48, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+        pool->pins_threads = true;
+        check(simulationAdvance(simulation, pool, core_count, simulation->time_step, 1000000, 0.0) == 1, "the time limit is ignored");
+    }
+
+    // Areas enclosed by the curves
+    {
+        printf("\nareas\n");
+        struct AreaTest {
+            const char* name;
+            double exact;
+        };
+        const AreaTest tests[] = {{"ellipse", M_PI * 0.6 * 0.35}, {"parabola segment", 4.0 / 3.0 * 0.7 * 0.8 * 0.49}, {"quadratic Bezier segment", 0.0}};
+        for (int i = 0; i < 3; i++) {
+            arena.used = arena_start;
+            emptyScene(scene, {BOUNDARY_NEUMANN});
+            double exact = tests[i].exact;
+            if (i == 0) {
+                sceneAddEllipse(scene, SHAPE_CONTAINER, 0, {0.1, 0.07}, 0.6, 0.35, 40.0);
+            } else if (i == 1) {
+                Curve parabola = curveParabolaArc({0.03, -0.3}, 29.0, 0.8, -0.7, 0.7);
+                sceneBeginShape(scene, SHAPE_CONTAINER);
+                sceneAddCurve(scene, 0, parabola);
+                sceneAddCurve(scene, 0, curveLine(curveEvaluate(&parabola, 0.7), curveEvaluate(&parabola, -0.7)));
+            } else {
+                // Two thirds of the triangle of its control points
+                Vector2 a = {-0.8, -0.6}, b = {0.1, 0.9}, c = {0.7, -0.4};
+                exact = fabs((b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)) / 3.0;
+                sceneBeginShape(scene, SHAPE_CONTAINER);
+                sceneAddCurve(scene, 0, curveQuadraticBezier(a, b, c));
+                sceneAddCurve(scene, 0, curveLine(c, a));
+            }
+            CutCells cells;
+            check(cutCellsCompute(&cells, &arena, pool, core_count, scene, 64), "the cut cells could not be computed");
+            double area = 0.0;
+            for (int j = 0; j < cells.stride * cells.stride; j++) area += cells.volume[j] / (32.0 * 32.0);
+            printf("%-36s %.7f, exact %.7f\n", tests[i].name, area, exact);
+            check(fabs(area - exact) < 1e-4 * exact, "wrong area");
+        }
+    }
+
+    // Random obstacles with noise as the initial state. Without sources the
+    // energy can never grow, however the grid is cut.
+    {
+        printf("\nstability with random obstacles, %d steps\n", stability_step_count);
+        uint32_t random_state = 12345;
+        const BoundaryType types[] = {BOUNDARY_DIRICHLET, BOUNDARY_NEUMANN, BOUNDARY_ABSORBING};
+        for (int test = 0; test < 12; test++) {
+            arena.used = arena_start;
+            double random[64];
+            for (double& value : random) {
+                random_state ^= random_state << 13;
+                random_state ^= random_state >> 17;
+                random_state ^= random_state << 5;
+                value = random_state / 4294967296.0;
+            }
+            emptyScene(scene, {test % 4 == 3 ? BOUNDARY_PERIODIC : types[test % 2]});
+            for (int i = 0; i < 6; i++) {
+                const double* r = random + 6 * i;
+                // The first tests use a single type, the last ones mix them
+                int condition = sceneAddBoundaryCondition(scene, {types[test < 6 ? test % 2 : i % 3]});
+                sceneAddEllipse(scene, SHAPE_OBSTACLE, condition, {2.0 * r[0] - 1.0, 2.0 * r[1] - 1.0}, 0.05 + 0.3 * r[2], 0.05 + 0.3 * r[3], 180.0 * r[4]);
+            }
+            if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, 48, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+
+            // Energy = (v M v + u K u) / 2, with K = -mass * coefficients
+            const int stride = simulation->stride;
+            const double regular = simulation->regular_coefficient;
+            double energies[2] = {};
+            double max_asymmetry = 0.0;
+            for (int cell = 0; cell < stride * stride; cell++) {
+                if (!simulation->has_fluid[cell]) continue;
+                random_state ^= random_state << 13;
+                random_state ^= random_state >> 17;
+                random_state ^= random_state << 5;
+                simulation->fields.displacement[cell] = random_state / 4294967296.0 - 0.5;
+            }
+            double* asymmetry = memoryArenaPushArray<double>(&arena, 4 * (size_t)stride * stride);
+            for (int moment = 0; moment < 2; moment++) {
+                Real* u = simulation->fields.displacement;
+                const Real* v = simulation->fields.velocity;
+                const int n = simulation->cells_per_side;
+                for (int i = 1; i <= n && simulation->is_periodic[0]; i++) {
+                    u[i * stride] = u[i * stride + n];
+                    u[i * stride + n + 1] = u[i * stride + 1];
+                    u[i] = u[n * stride + i];
+                    u[(n + 1) * stride + i] = u[stride + i];
+                }
+                for (int i = 0; i < simulation->regular_run_count; i++) {
+                    for (int j = 0; j < simulation->regular_runs[i].cell_count; j++) {
+                        int cell = simulation->regular_runs[i].first_cell + j;
+                        double force = regular * (u[cell - 1] + u[cell + 1] + u[cell - stride] + u[cell + stride] - 4.0 * u[cell]);
+                        energies[moment] += 0.5 * (v[cell] * v[cell] - u[cell] * force);
+                        for (int side = 0; side < 4; side++) asymmetry[4 * cell + side] = regular;
+                    }
+                }
+                for (int i = 0; i < simulation->irregular_cell_count; i++) {
+                    const IrregularCell* irregular = &simulation->irregular_cells[i];
+                    int cell = irregular->cell;
+                    const Real* c = irregular->neighbor_coefficients;
+                    double force = c[0] * u[cell - 1] + c[1] * u[cell + 1] + c[2] * u[cell - stride] + c[3] * u[cell + stride] - irregular->diagonal * u[cell];
+                    energies[moment] += 0.5 * simulation->mass[cell] * (v[cell] * v[cell] - u[cell] * force);
+                    for (int side = 0; side < 4; side++) asymmetry[4 * cell + side] = c[side] * simulation->mass[cell];
+                }
+                if (moment == 0) simulationAdvance(simulation, pool, core_count, simulation->time_step, stability_step_count, INFINITY);
+            }
+            for (int row = 1; row <= simulation->cells_per_side; row++) {
+                for (int column = 1; column <= simulation->cells_per_side; column++) {
+                    int cell = row * stride + column;
+                    if (column > 1) max_asymmetry = fmax(max_asymmetry, fabs(asymmetry[4 * cell] - asymmetry[4 * (cell - 1) + 1]) / regular);
+                    if (row > 1) max_asymmetry = fmax(max_asymmetry, fabs(asymmetry[4 * cell + 2] - asymmetry[4 * (cell - stride) + 3]) / regular);
+                }
+            }
+            double relative_time_step = simulation->time_step / simulation->cell_size;
+            printf("%2d: energy %.3e -> %.3e, asymmetry %.1e, time step %.2f cells\n", test, energies[0], energies[1], max_asymmetry, relative_time_step);
+            check(energies[1] <= energies[0] && energies[1] >= 0.0, "the energy grew");
+            check(max_asymmetry < (USES_DOUBLE ? 1e-9 : 1e-6), "the discretization is not symmetric");
+        }
+    }
+
+    // Rotating and scaling a shape moves every point of its curves the same way
+    {
+        printf("\nrotation and scale of shapes\n");
+        Scene* scene = memoryArenaPushArray<Scene>(&arena, 1);
+        const Vector2 center = {0.2, -0.3};
+        const double rotation = 37.0, scale = 1.7;
+        sceneAddBoundaryCondition(scene, {BOUNDARY_NEUMANN, 0.0, 0.0, 0.0, 0.0, "wall"});
+        sceneBeginShape(scene, SHAPE_OBSTACLE);
+        sceneAddCurve(scene, 0, curveLine({0.1, 0.2}, {0.5, -0.4}));
+        sceneAddCurve(scene, 0, curveQuadraticBezier({0.1, 0.2}, {0.3, 0.9}, {0.5, -0.4}));
+        sceneAddCurve(scene, 0, curveCubicBezier({0.1, 0.2}, {0.3, 0.9}, {-0.7, 0.1}, {0.5, -0.4}));
+        sceneAddCurve(scene, 0, curveEllipseArc({-0.2, 0.3}, 0.4, 0.2, 25.0, 10.0, 200.0));
+        sceneAddCurve(scene, 0, curveParabolaArc({0.3, 0.1}, -60.0, 1.5, -0.3, 0.4));
+        double max_error = 0.0;
+        for (int i = 0; i < scene->curve_count; i++) {
+            Curve before = scene->curves[i];
+            sceneRotateAndScaleShape(scene, 0, center, rotation, scale);
+            const Curve* after = &scene->curves[i];
+            for (int j = 0; j <= 10; j++) {
+                Vector2 a = curveEvaluate(&before, before.t_start + (before.t_end - before.t_start) * j / 10.0);
+                Vector2 b = curveEvaluate(after, after->t_start + (after->t_end - after->t_start) * j / 10.0);
+                double c = scale * cos(rotation * M_PI / 180.0), s = scale * sin(rotation * M_PI / 180.0);
+                double x = center.x + c * (a.x - center.x) - s * (a.y - center.y), y = center.y + s * (a.x - center.x) + c * (a.y - center.y);
+                max_error = fmax(max_error, hypot(b.x - x, b.y - y));
+            }
+            sceneRotateAndScaleShape(scene, 0, center, -rotation, 1.0 / scale);
+        }
+        printf("max error %.1e\n", max_error);
+        check(max_error < 1e-12, "a rotated shape is not in its place");
+    }
+
+    printf(failure_count ? "\n%d checks failed\n" : "\nall checks passed\n", failure_count);
+    return failure_count != 0;
+}

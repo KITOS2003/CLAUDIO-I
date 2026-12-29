@@ -1,0 +1,12 @@
+# Waves that start in one focus of the ellipse gather in the other:
+# focus = sqrt(0.95^2 - 0.75^2)
+wave_speed 1
+damping 0
+
+boundary reflecting neumann
+edges reflecting reflecting reflecting reflecting
+
+pulse -0.5830952 0 0.06 2
+
+shape container
+    ellipse reflecting 0 0 0.95 0.75 0

@@ -1,0 +1,90 @@
+This are the rules for this project:
+
+Language:
+
+C-style C++. std::anything is strictly forbidden, only the C standard library
+should be used and only when a hand rolled implementation would be too
+difficult or slower. Exceptions are forbidden. Templates should be used for
+simple aplications only and when they save significant amounts of code repeat,
+otherwise they should be avoided. Classes are forbidden, use structs.
+private/public/etc is forbidden. virtual functions are forbidden.
+
+Compilation:
+
+Unity builds. All C++ files are included in main and a small script emits 1
+compilation command for each executable exceptuating libraries, those are
+allowed to be compiled separately then linked. There should be a debug and
+release build. Even though files are eventually included in main, individual
+files should still be valid C++, h files are to be used to provide the
+definitions. Third party libraries are to be downloaded into a vendor
+directory, compiled and statically linked, no dependencies on system libraries
+are allowed with the exception of the standard library and when absolutely
+necessary (for instance, graphics libreries always dynamically link to the
+driver, this is a fundamental limitation and thus it is of course not included
+in this rule).
+
+STYLE:
+
+variables_are_snake_case
+functionsAreCamelCase
+TypesArePascalCase
+
+Names should be descriptive, but trying to not be ridiculously long. However,
+if one has to choose between a name being too long or ambiguous, one should
+always choose too long.
+
+Functions should only be declared when reuse is necessary or most likely, avoid
+unnecessarily spliting code into small functions. There is no limit to how long a
+function can get. Scopes {} are to be used to separate parts of a function that
+do logically different things and small comments may be put at the start of
+those scopes to clarify what they do (when necessary). Otherwise, comments
+should be only used when the code is seriously arcane and demands an explaination.
+Indentation should be minimized if possible, but NEVER when it conflicts with
+the requirements above (splitting things into small funtions solely to avoid
+indentation is strictly forbidden). 
+
+The code MUST be procedural. Member functions of structs are not forbidden,
+reducing the whole logic of the program to types and member functions is.
+
+Memory:
+malloc & free are forbidden in all places of the code except one. Bump pointer
+allocators are HIGHLY encouraged. Other allocator strategies are welcomed when
+the situation calls for them. The program must allocate as much memory as it
+will ever need at the start (this is the one place malloc is allowed) and manage it.
+Stack allocations, wherever they make sense, are preferred over heap allocations.
+
+Threading:
+Single threaded to get started, but with the idea of becoming multithreaded in
+the future, it is good to think at all times about keeping the code flexible in
+this regard.
+
+Essential dependencies:
+libvulkan, glfwm, Imgui.
+
+The project: A wave simulator on a square grid. The renderer works
+as follows: A square grid of points is created in the xy plane and a triangle
+strip creates a uniform mesh. Vertices are colored to represent the wave
+amplitude. The renderer has a 2D mode and a 3D mode. 2D mode is a "top down"
+view, it relies in color to convey the information. In 3D mode, camera position
+and angle are chosen (this might be a function of time) and the vertices are
+moved in the z direction according to wave amplitude. 3D mode should feature
+basic ambient occlusion, otherwise it's unreadable.
+
+For the simulator, 2D wave equation, the posibility of introducing a small
+damping term should be consider for reasons of numerical stability. Boundary
+conditions should be able to be specified at arbitrary shapes composed of
+circles, ellipses, parabolas, and similar mathematically defined curves, but
+most importantly of all: bezier curves. To achieve this with minimal numerical
+error and complications arising from the squareness of the grid, we must
+implement the cut cell method, this is the hardest and most critical part of
+the problem. Each renderer vertex corresponds to a cell, there might be more
+cells than there are vertices since this is sometimes necessary for precision.
+The time step method is runge-kutta 4, and the spatial discretization of the
+second order derivative must be centered (The mathematical formulation of the
+cut-cell method for cells that have no BC already gives this discretization, so
+there should be no incompatibility with the method for computing boundary
+effects). Boundary conditions can be: Dirichlet, Neumann, Periodic (This one
+only allowed at the edges of the simulation domain for simplicity), and
+absorbing.
+
+

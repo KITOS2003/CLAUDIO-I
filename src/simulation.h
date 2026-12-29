@@ -1,0 +1,121 @@
+#pragma once
+
+#include "memory_arena.h"
+#include "scene.h"
+#include "thread_pool.h"
+
+#include <stdint.h>
+
+// Solves u_tt = c^2 laplacian(u) - damping * u_t with the cut cell method.
+//
+// The balance of every cell reads  mass * u_tt = -K u + sources, where K only
+// contains fluxes between neighbors and through the boundary. K is symmetric and
+// positive and mass is diagonal and positive, so the energy can't grow no matter
+// how small the cut cells are. Far from the boundary this is exactly the
+// centered second order discretization of the laplacian.
+
+// Numbers of the main loop. Its speed is limited by the memory in big grids, and
+// float needs half. Its rounding is smaller than the error of the discretization
+// up to about 2048 cells per side. The geometry is always computed with double.
+// To use double also in the main loop: ./build.sh release double
+#ifndef USES_DOUBLE
+#define USES_DOUBLE 0
+#endif
+#if USES_DOUBLE
+typedef double Real;
+#else
+typedef float Real;
+#endif
+
+// Cell whose equation is not the regular one. The coefficients include all the
+// constant factors: c^2, cell size and mass.
+struct IrregularCell {
+    int cell;
+    int first_source, source_count;
+    Real neighbor_coefficients[4];   // indexed by DomainEdge
+    Real diagonal;                   // sum of all fluxes that leave the cell
+    Real damping;
+};
+
+struct BoundarySource {
+    int boundary_condition;
+    double coefficient;
+};
+
+struct CellRun {
+    int first_cell, cell_count;
+};
+
+struct SimulationFields {
+    Real* displacement;
+    Real* velocity;
+};
+
+struct Simulation {
+    int cells_per_side;
+    int stride; // cell (column, row) is at (row + 1) * stride + column + 1
+    double cell_size;
+    double time;
+    double time_step; // biggest stable one, with some margin
+    double damping;
+    double regular_coefficient;
+    bool is_periodic[2];
+
+    // Only change the speed, the result is the same
+    bool uses_avx2;
+    int columns_per_block;   // approximately
+    int min_streaming_cells; // smallest cells_per_side that writes results directly to memory
+
+    BoundaryCondition boundary_conditions[MAX_BOUNDARY_CONDITIONS];
+    int boundary_condition_count;
+
+    // Zero in cells without fluid
+    SimulationFields fields;
+    SimulationFields next_fields; // result of the time step being computed
+
+    // Rows of the inputs of the middle stages of the time step, see simulation.cpp
+    int max_thread_count;
+    size_t row_buffer_stride;
+    Real* thread_rows;
+    Real* limit_rows;
+    Real* block_edges;
+
+    uint8_t* has_fluid;       // the cell is part of the simulation
+    uint8_t* center_is_solid; // the value of the cell is an extrapolation
+    double* mass;             // relative to a full cell
+
+    CellRun* regular_runs;
+    int regular_run_count;
+    IrregularCell* irregular_cells;
+    int irregular_cell_count;
+    BoundarySource* sources;
+    int source_count;
+    CellRun* fluid_runs; // regular and irregular cells together
+    int fluid_run_count;
+    // Runs and irregular cells are sorted. The ones of row i, from 1 to
+    // cells_per_side, start here and end where the ones of row i + 1 start.
+    int* row_first_fluid_run;
+    int* row_first_run;
+    int* row_first_irregular;
+};
+
+const int MIN_CELLS_PER_SIDE = 8;
+
+// Upper bound of what simulationInitialize needs from each arena.
+size_t simulationArenaSize(int cells_per_side, int max_thread_count);
+size_t simulationScratchSize(int cells_per_side);
+
+// The fields start with the pulses of the scene, at rest. scratch is restored.
+// thread_count is only for this call, steps can use up to max_thread_count.
+// If the scene is not valid it returns false and writes a message to error.
+bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryArena* scratch, ThreadPool* pool, int thread_count,
+                          const Scene* scene, int cells_per_side, int max_thread_count, char* error, size_t error_size);
+
+// Steps of Runge-Kutta 4, up to max_step_count or until max_seconds have passed.
+// Returns how many were done, at least one. time_step must not be greater than
+// simulation->time_step. The result does not depend on the number of threads.
+int simulationAdvance(Simulation* simulation, ThreadPool* pool, int thread_count, double time_step, int max_step_count, double max_seconds);
+
+// Averages the cells of every vertex. Vertices in the solid get solid_value.
+// Returns the maximum absolute value of the others.
+float simulationWriteVertices(const Simulation* simulation, ThreadPool* pool, int thread_count, float* vertices, int vertices_per_side, float solid_value);

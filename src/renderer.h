@@ -1,0 +1,111 @@
+#pragma once
+
+#include "camera.h"
+#include "memory_arena.h"
+
+#include <stdint.h>
+#include <vulkan/vulkan.h>
+
+struct GLFWwindow;
+
+enum ViewMode {
+    VIEW_MODE_2D,
+    VIEW_MODE_3D,
+};
+
+struct RenderSettings {
+    uint32_t grid_size;               // vertices per side, up to the maximum of the renderer
+    float viewport_x, viewport_y;     // part of the window where the grid is drawn,
+    float viewport_width, viewport_height; // in pixels
+    ViewMode view_mode;
+    TopDownView top_down_view;        // only used in 2D mode
+    Camera camera;                    // only used in 3D mode
+    float height_scale;               // only used in 3D mode
+    float ambient_occlusion_strength; // only used in 3D mode
+    float amplitude_range;            // amplitude shown with the most intense color
+    float max_amplitude;              // of all the vertices, without sign
+};
+
+// Amplitude of the vertices that are not in the fluid. Must match shaders/grid.vert
+const float SOLID_AMPLITUDE = 1e30f;
+
+// Points per side where the ambient occlusion is computed. Smaller grids have one
+// in each vertex, bigger ones interpolate.
+const uint32_t MAX_OCCLUSION_SIZE = 512;
+
+const uint32_t MAX_FRAMES_IN_FLIGHT = 2;
+const uint32_t MAX_SWAPCHAIN_IMAGES = 16;
+
+struct FrameResources {
+    VkCommandPool command_pool;
+    VkCommandBuffer command_buffer;
+    VkSemaphore image_available;
+    VkFence finished;
+    VkBuffer amplitude_buffer;
+    float* amplitudes; // persistently mapped
+    VkDescriptorSet descriptor_set;
+};
+
+struct Renderer {
+    GLFWwindow* window;
+    uint32_t max_grid_size;
+
+    VkInstance instance;
+    VkDebugUtilsMessengerEXT debug_messenger;
+    VkSurfaceKHR surface;
+    VkPhysicalDevice physical_device;
+    VkPhysicalDeviceMemoryProperties memory_properties;
+    VkDevice device;
+    uint32_t queue_family;
+    VkQueue queue;
+
+    VkSurfaceFormatKHR surface_format;
+    VkSwapchainKHR swapchain;
+    VkExtent2D swapchain_extent;
+    uint32_t swapchain_image_count;
+    VkImage swapchain_images[MAX_SWAPCHAIN_IMAGES];
+    VkImageView swapchain_views[MAX_SWAPCHAIN_IMAGES];
+    VkSemaphore render_finished[MAX_SWAPCHAIN_IMAGES];
+    bool swapchain_is_outdated;
+
+    // Multisampled attachments. Created once with the size of the biggest
+    // monitor, smaller windows only use a part of them.
+    VkSampleCountFlagBits sample_count;
+    VkExtent2D attachment_extent;
+    VkImage color_image, depth_image;
+    VkImageView color_view, depth_view;
+
+    VkDeviceMemory attachment_memory;
+    VkDeviceMemory amplitude_memory;
+
+    // Ambient occlusion, computed by the graphics device before drawing. The
+    // frames share it because they are drawn one after the other.
+    VkBuffer occlusion_heights_buffer;
+    VkBuffer occlusion_buffer;
+    VkDeviceMemory occlusion_memory;
+
+    VkDescriptorSetLayout descriptor_set_layout;
+    VkDescriptorPool descriptor_pool;
+    VkPipelineLayout pipeline_layout;
+    VkPipeline pipeline;
+    VkPipeline occlusion_heights_pipeline;
+    VkPipeline occlusion_pipeline;
+
+    FrameResources frames[MAX_FRAMES_IN_FLIGHT];
+    uint32_t frame_index;
+    uint32_t image_index;
+};
+
+// Also initializes the Vulkan part of imgui, whose context must already exist.
+// scratch is only used for temporary allocations, it is restored on return.
+void rendererInitialize(Renderer* renderer, MemoryArena* scratch, GLFWwindow* window, uint32_t max_grid_size);
+
+// Returns the grid_size * grid_size amplitudes (row major) of the new frame, to
+// be completely overwritten before rendererEndFrame. The memory is only meant to
+// be written, reading it can be very slow. Returns null when there is nothing to
+// draw to (minimized window), then rendererEndFrame must not be called.
+float* rendererBeginFrame(Renderer* renderer);
+// Draws the grid and, over it, the current draw data of imgui.
+void rendererEndFrame(Renderer* renderer, const RenderSettings* settings);
+
+void rendererShutdown(Renderer* renderer);

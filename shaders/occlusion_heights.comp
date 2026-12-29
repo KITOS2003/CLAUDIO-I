@@ -1,0 +1,34 @@
+#version 450
+
+// Copies the heights of the points where the ambient occlusion is computed. That
+// needs many heights far from each other, which is slow to read from a big grid.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Amplitudes {
+    float amplitudes[];
+};
+
+layout(std430, set = 0, binding = 2) writeonly buffer Heights {
+    float heights[];
+};
+
+// Must match src/renderer.cpp
+layout(push_constant) uniform PushConstants {
+    mat4 view_projection;
+    uint grid_size;
+    float height_scale;
+    float amplitude_range;
+    float ambient_occlusion_strength;
+    uint vertices_per_occlusion;
+    uint occlusion_size;
+};
+
+const float SOLID_AMPLITUDE = 1e30; // must match src/renderer.h
+
+void main() {
+    if (any(greaterThanEqual(gl_GlobalInvocationID.xy, uvec2(occlusion_size)))) return;
+    uvec2 vertex = min(gl_GlobalInvocationID.xy * vertices_per_occlusion, uvec2(grid_size - 1));
+    float amplitude = amplitudes[vertex.y * grid_size + vertex.x];
+    heights[gl_GlobalInvocationID.y * occlusion_size + gl_GlobalInvocationID.x] = amplitude == SOLID_AMPLITUDE ? 0.0 : amplitude * height_scale;
+}

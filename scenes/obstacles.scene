@@ -1,0 +1,22 @@
+# One obstacle of every kind around an oscillating disc.
+# The format is described in src/scene_file.h
+wave_speed 1
+damping 0
+
+boundary fixed       dirichlet
+boundary reflecting  neumann
+boundary absorbing   absorbing
+boundary oscillating dirichlet 0 0.8 25 0
+
+edges absorbing absorbing absorbing absorbing
+
+shape obstacle
+    ellipse oscillating -0.55 -0.5 0.07 0.07 0
+
+shape obstacle
+    ellipse fixed 0.5 -0.5 0.25 0.12 34
+
+shape obstacle
+    cubic reflecting -0.1  0.1    0.15 -0.25   0.45 0.2    0.25 0.4
+    cubic reflecting  0.25 0.4    0.05  0.6    0.1  0.3   -0.1  0.45
+    cubic reflecting -0.1  0.45  -0.35  0.65  -0.3  0.35  -0.1  0.1

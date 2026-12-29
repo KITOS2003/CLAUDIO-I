@@ -1,0 +1,64 @@
+#version 450
+
+// Ambient occlusion of the grid. The surface is a height field, so instead of a
+// screen space approximation the horizon is searched directly in the heights: the
+// higher it is in every direction, the less sky light reaches the point. It is
+// smooth, so big grids only compute it in some of the vertices.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+// Of the points with occlusion, see shaders/occlusion_heights.comp
+layout(std430, set = 0, binding = 2) readonly buffer Heights {
+    float heights[];
+};
+
+layout(std430, set = 0, binding = 1) writeonly buffer Occlusions {
+    float occlusions[];
+};
+
+// Must match src/renderer.cpp
+layout(push_constant) uniform PushConstants {
+    mat4 view_projection;
+    uint grid_size;
+    float height_scale;
+    float amplitude_range;
+    float ambient_occlusion_strength;
+    uint vertices_per_occlusion;
+    uint occlusion_size;
+};
+
+ivec2 vertexAt(ivec2 point) {
+    return min(point * int(vertices_per_occlusion), ivec2(grid_size - 1));
+}
+
+void main() {
+    if (any(greaterThanEqual(gl_GlobalInvocationID.xy, uvec2(occlusion_size)))) return;
+    ivec2 point = ivec2(gl_GlobalInvocationID.xy);
+    float spacing = 2.0 / float(grid_size);
+    float point_spacing = spacing * float(vertices_per_occlusion);
+    float height = heights[point.y * int(occlusion_size) + point.x];
+
+    const int direction_count = 12;
+    const int step_count = 8;
+    const float radius = 0.35;
+    float occlusion = 0.0;
+    for (int i = 0; i < direction_count; i++) {
+        float angle = 6.2831853 * float(i) / float(direction_count);
+        vec2 direction = vec2(cos(angle), sin(angle));
+        float horizon = 0.0; // squared sine of the horizon angle
+        for (int j = 1; j <= step_count; j++) {
+            float t = float(j) / float(step_count);
+            ivec2 offset = ivec2(round(direction * radius * t * t / point_spacing));
+            ivec2 other = point + offset;
+            if (offset == ivec2(0)) continue;
+            if (any(lessThan(other, ivec2(0))) || any(greaterThanEqual(other, ivec2(occlusion_size)))) break;
+            float rise = heights[other.y * int(occlusion_size) + other.x] - height;
+            if (rise <= 0.0) continue;
+            vec2 run = vec2(vertexAt(other) - vertexAt(point)) * spacing;
+            float falloff = 1.0 - 0.75 * t * t;
+            horizon = max(horizon, falloff * rise * rise / (rise * rise + dot(run, run)));
+        }
+        occlusion += horizon;
+    }
+    occlusions[gl_GlobalInvocationID.y * occlusion_size + gl_GlobalInvocationID.x] = occlusion / float(direction_count);
+}
