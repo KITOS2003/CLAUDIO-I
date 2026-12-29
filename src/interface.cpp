@@ -195,20 +195,33 @@ static void fillPath(ImDrawList* draw_list, MemoryArena* scratch, ImU32 color) {
     scratch->used = scratch_start;
 }
 
+// How many lines draw a curve: less when there are so many copies that they are small
+static int curveSegments(const Scene* scene, int max_count) {
+    int place_count = 0;
+    for (int i = 0; i < scene->shape_count; i++) place_count += repeaterPlaceCount(&scene->shapes[i].repeater);
+    return place_count > 400 ? 12 : max_count;
+}
+
 // Shows where the lenses are over the simulation, that only has the waves.
 static void drawLenses(ImDrawList* draw_list, MemoryArena* scratch, const Scene* scene, const Matrix4* view_projection, ImVec2 view_position, ImVec2 view_size, bool has_outline) {
     draw_list->PushClipRect(view_position, ImVec2(view_position.x + view_size.x, view_position.y + view_size.y), true);
+    const int max_segment_count = curveSegments(scene, 32);
+    int drawn_count = 0;
     for (int i = 0; i < scene->shape_count; i++) {
         const Shape* shape = &scene->shapes[i];
-        for (int copy = 0; copy < shape->repeater.count && shape->type == SHAPE_LENS; copy++) {
+        const bool is_convex = shape->form == FORM_RECTANGLE || shape->form == FORM_CIRCLE || shape->form == FORM_BICONVEX || sceneIsEllipse(scene, i);
+        for (int copy = 0; copy < repeaterPlaceCount(&shape->repeater) && shape->type == SHAPE_LENS && drawn_count < MAX_TOTAL_COPIES; copy++) {
+            Vector2 offset;
+            if (!repeaterOffset(&shape->repeater, copy, &offset)) continue;
+            drawn_count++;
             for (int pass = 0; pass < (has_outline ? 2 : 1); pass++) {
                 bool is_visible = true; // all of it is in front of the camera
                 for (int j = 0; j < shape->curve_count; j++) {
                     const Curve* curve = &scene->curves[shape->first_curve + j];
-                    const int segment_count = curve->type == CURVE_LINE ? 1 : 32;
+                    const int segment_count = curve->type == CURVE_LINE ? 1 : max_segment_count;
                     for (int k = 0; k < segment_count; k++) {
                         const Vector2 point = curveEvaluate(curve, curve->t_start + (curve->t_end - curve->t_start) * k / segment_count);
-                        const float x = (float)(point.x + copy * shape->repeater.step.x), y = (float)(point.y + copy * shape->repeater.step.y);
+                        const float x = (float)(point.x + offset.x), y = (float)(point.y + offset.y);
                         float clip[4]; // the height is 0
                         for (int l = 0; l < 4; l++) clip[l] = view_projection->elements[0][l] * x + view_projection->elements[1][l] * y + view_projection->elements[3][l];
                         is_visible = is_visible && clip[3] > 0.01f;
@@ -217,7 +230,13 @@ static void drawLenses(ImDrawList* draw_list, MemoryArena* scratch, const Scene*
                     }
                 }
                 if (!is_visible) draw_list->PathClear();
-                else if (pass == 0) fillPath(draw_list, scratch, IM_COL32(0, 150, 136, 45));
+                else if (pass == 0 && is_convex) {
+                    // Much faster, for the ones with many copies
+                    const ImDrawFlags flags = draw_list->Flags;
+                    draw_list->Flags &= ~ImDrawFlags_AAFill;
+                    draw_list->PathFillConvex(IM_COL32(0, 150, 136, 45));
+                    draw_list->Flags = flags;
+                } else if (pass == 0) fillPath(draw_list, scratch, IM_COL32(0, 150, 136, 45));
                 else draw_list->PathStroke(LENS_COLOR, 2.0f, ImDrawFlags_Closed);
             }
         }
@@ -325,7 +344,7 @@ static void startEmptyScene(Interface* interface) {
 }
 
 void interfaceInitialize(Interface* interface, MemoryArena* arena, GLFWwindow* window) {
-    blockAllocatorInitialize(&interface->allocator, arena, 64 * 1024 * 1024);
+    blockAllocatorInitialize(&interface->allocator, arena, 256 * 1024 * 1024); // the system only gives what is used. Thousands of copies need many vertices
     interface->scene = memoryArenaPushArray<Scene>(arena, 1);
     interface->saved_scene = memoryArenaPushArray<Scene>(arena, 1);
     interface->history = memoryArenaPushArray<Scene>(arena, MAX_EDIT_HISTORY);
@@ -545,6 +564,8 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                                    "  Right click, Turn into a repeater: equidistant copies along a line. Drag the orange circle\n"
                                    "  to change their distance and direction (Shift: in steps of 15 degrees), and the violet one to\n"
                                    "  rotate every copy in its place. The green circle rotates the whole set\n"
+                                   "  In its panel, Pattern makes several rows: grid, triangular, honeycomb or kagome. The orange circle\n"
+                                   "  of the last row changes the step between them. Disorder moves every copy at random\n"
                                    "  Its first copy and these circles are only aligned with the repeater itself and with what was\n"
                                    "  marked with A\n"
                                    "  Hold A to align: click one or two things and drag another. With one it follows its center,\n"
@@ -778,7 +799,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             ImGui::PopID();
         }
 
-        // Copies along a line. Everything here keeps the center of the set, except moving it
+        // Copies along a line or in rows. Everything here keeps the center of the set, except moving it
         if ((interface->selection == SELECTION_SHAPE || interface->selection == SELECTION_PULSE) && sceneGetRepeater(scene, selected).count > 1) {
             Repeater repeater = sceneGetRepeater(scene, selected);
             ImGui::PushID("repeater");
@@ -789,11 +810,64 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             if (pointSlider("Center", &center.x)) sceneTranslateItems(scene, selected, {center.x - previous_center.x, center.y - previous_center.y});
             double count = (double)repeater.count, distance = hypot(repeater.step.x, repeater.step.y);
             double direction = atan2(repeater.step.y, repeater.step.x) * 180.0 / M_PI;
-            bool has_changed = numberSlider("Copies", &count, 2.0, 20.0, 2.0, MAX_COPIES, "%.0f");
+            const bool has_rows = repeater.row_count > 1;
+            bool has_changed = numberSlider(has_rows ? "In each row" : "Copies", &count, 2.0, 20.0, 2.0, has_rows ? MAX_COPIES / (int)repeater.row_count : MAX_COPIES, "%.0f");
             has_changed |= numberSlider("Distance", &distance, 0.01, 1.0, 0.001, 5.0, "%.4g");
             ImGui::SetItemTooltip("Between the centers of two copies. Ctrl+click to type a value");
             has_changed |= numberSlider("Direction", &direction, -180.0, 180.0, -360.0, 360.0, "%.4g deg");
-            if (has_changed) sceneSetRepeater(scene, selected, {{distance * cos(direction * M_PI / 180.0), distance * sin(direction * M_PI / 180.0)}, (int64_t)round(count)});
+            if (has_changed) {
+                repeater.count = (int64_t)round(count);
+                repeaterSetStep(&repeater, {distance * cos(direction * M_PI / 180.0), distance * sin(direction * M_PI / 180.0)});
+            }
+            {
+                const char* const names[] = {"Line", "Grid", "Triangular", "Honeycomb", "Kagome"}; // the others by RepeaterPattern
+                int choice = has_rows ? (int)repeater.pattern + 1 : 0;
+                if (ImGui::Combo("Pattern", &choice, names, (int)ARRAY_COUNT(names))) {
+                    has_changed = true;
+                    if (choice == 0) {
+                        repeater.row_count = repeater.pattern = 0;
+                        repeater.row_step = {};
+                    } else {
+                        repeater.pattern = choice - 1;
+                        if (repeater.count > 50 && !has_rows) repeater.count = 50;
+                        if (!has_rows) repeater.row_count = repeater.count;
+                        repeater.row_step = repeaterRegularRowStep(&repeater);
+                    }
+                }
+                ImGui::SetItemTooltip("Choosing one makes it regular");
+            }
+            if (repeater.row_count > 1) {
+                double row_count = (double)repeater.row_count, row_distance = hypot(repeater.row_step.x, repeater.row_step.y);
+                const double line = atan2(repeater.step.y, repeater.step.x);
+                double row_angle = remainder(atan2(repeater.row_step.y, repeater.row_step.x) - line, 2.0 * M_PI) * 180.0 / M_PI;
+                bool changes_rows = numberSlider("Rows", &row_count, 2.0, 20.0, 2.0, MAX_COPIES / (int)repeater.count, "%.0f");
+                changes_rows |= numberSlider("Row distance", &row_distance, 0.01, 1.0, 0.001, 5.0, "%.4g");
+                ImGui::SetItemTooltip("From each row to the next one. Changing \"Distance\" changes this too");
+                changes_rows |= numberSlider("Row angle", &row_angle, -180.0, 180.0, -360.0, 360.0, "%.4g deg");
+                ImGui::SetItemTooltip("From the direction of the rows to the next one. At 90 the pattern is straight");
+                if (changes_rows) {
+                    has_changed = true;
+                    const double angle = line + row_angle * M_PI / 180.0;
+                    repeater.row_count = (int64_t)round(row_count);
+                    repeater.row_step = {row_distance * cos(angle), row_distance * sin(angle)};
+                }
+            }
+            double percentage = 100.0 * repeater.disorder;
+            if (numberSlider("Disorder", &percentage, 0.0, 50.0, 0.0, 100.0, "%.3g%%")) {
+                has_changed = true;
+                repeater.disorder = 0.01 * percentage;
+            }
+            ImGui::SetItemTooltip("Each copy moves at random up to this part of the distance. The first one stays in its place");
+            if (repeater.disorder > 0.0) {
+                if (ImGui::Button("Shuffle")) {
+                    has_changed = true;
+                    repeater.seed = (repeater.seed + 1) % 1000000;
+                }
+                ImGui::SetItemTooltip("Other random places");
+                ImGui::SameLine();
+            }
+            if (repeater.row_count > 1 || repeater.disorder > 0.0) ImGui::TextDisabled("%d copies", repeaterCopyCount(&repeater));
+            if (has_changed) sceneSetRepeater(scene, selected, repeater);
             if (ImGui::Button("Stop repeating")) sceneSetRepeater(scene, selected, {{0.0, 0.0}, 1});
             ImGui::SetItemTooltip("Leaves only one, in the center");
             ImGui::SameLine();
@@ -1102,7 +1176,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             if (shape->form != FORM_FREE) snprintf(label, sizeof(label), "%d  %s, %s", i + 1, type_name, form_names[shape->form]);
             else snprintf(label, sizeof(label), "%d  %s, %d curve%s", i + 1, type_name, shape->curve_count, shape->curve_count == 1 ? "" : "s");
             const size_t length = strlen(label);
-            if (shape->repeater.count > 1) snprintf(label + length, sizeof(label) - length, ", x%d", (int)shape->repeater.count);
+            if (shape->repeater.count > 1) snprintf(label + length, sizeof(label) - length, ", x%d", repeaterCopyCount(&shape->repeater));
             if (ImGui::Selectable(label, selectedItems(interface).shapes >> i & 1)) {
                 if (io->KeyCtrl) toggleItem(interface, SELECTION_SHAPE, i);
                 else selectItems(interface, {(uint64_t)1 << i, 0});
@@ -1113,7 +1187,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         if (scene->pulse_count == 0) ImGui::TextDisabled("None");
         for (int i = 0; i < scene->pulse_count; i++) {
             char label[64];
-            const int copy_count = (int)scene->pulses[i].repeater.count;
+            const int copy_count = repeaterCopyCount(&scene->pulses[i].repeater);
             const char* const name = scene->pulses[i].angular_frequency > 0.0 ? "Beam" : "Pulse";
             snprintf(label, sizeof(label), copy_count > 1 ? "%s %d, x%d" : "%s %d", name, i + 1, copy_count);
             if (ImGui::Selectable(label, selectedItems(interface).pulses >> i & 1)) {
@@ -1341,11 +1415,12 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             && sceneGetRepeater(scene, selectedItems(interface)).count > 1;
         const bool is_beam = interface->is_editing && interface->selection == SELECTION_PULSE && scene->pulses[interface->selected_index].angular_frequency > 0.0 && !is_repeater;
         if (is_repeater) {
-            // At the center of the last copy
+            // At the center of the last copy of the first row, and of the first one of the last
             const Repeater repeater = sceneGetRepeater(scene, selectedItems(interface));
-            const Vector2 center = alignmentFrame(scene, selectedItems(interface)).points[0];
-            const double half = 0.5 * (double)(repeater.count - 1);
-            handles[handle_count++] = {spacing_handle, 0, {center.x + half * repeater.step.x, center.y + half * repeater.step.y}, true};
+            const Vector2 first = alignmentFrame(scene, selectedItems(interface), 0).points[0];
+            const double last = (double)(repeater.count - 1), last_row = (double)(repeater.row_count - 1);
+            handles[handle_count++] = {spacing_handle, 0, {first.x + last * repeater.step.x, first.y + last * repeater.step.y}, true};
+            if (repeater.row_count > 1) handles[handle_count++] = {spacing_handle, 1, {first.x + last_row * repeater.row_step.x, first.y + last_row * repeater.row_step.y}, true};
         }
         if (interface->is_editing && (interface->selection == SELECTION_SHAPE || interface->selection == SELECTION_GROUP || is_repeater || is_beam)) {
             const SceneItems items = selectedItems(interface);
@@ -1441,8 +1516,9 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         if (view_is_hovered && interface->is_editing && interface->tool == TOOL_SELECT && (opens_menu || (hovered_handle < 0 && interface->drag == DRAG_NONE))) {
             for (int i = 0; i < scene->pulse_count; i++) {
                 const Pulse* pulse = &scene->pulses[i];
-                for (int copy = 0; copy < pulse->repeater.count; copy++) {
-                    if (hypot(pulse->center.x + copy * pulse->repeater.step.x - mouse.x, pulse->center.y + copy * pulse->repeater.step.y - mouse.y) > 1.5 * pick_distance) continue;
+                for (int copy = 0; copy < repeaterPlaceCount(&pulse->repeater); copy++) {
+                    Vector2 offset;
+                    if (!repeaterOffset(&pulse->repeater, copy, &offset) || hypot(pulse->center.x + offset.x - mouse.x, pulse->center.y + offset.y - mouse.y) > 1.5 * pick_distance) continue;
                     picked = SELECTION_PULSE;
                     picked_index = i;
                     picked_copy = copy;
@@ -1452,7 +1528,21 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             int inside_shape = -1, inside_container = -1, inside_copy = 0;
             for (int i = 0; i < scene->shape_count && picked != SELECTION_PULSE; i++) {
                 const Shape* shape = &scene->shapes[i];
-                int windings[MAX_COPIES] = {};
+                // Only the copies that have the mouse near
+                Vector2 shape_low, shape_high;
+                sceneItemsBounds(scene, {(uint64_t)1 << i, 0}, &shape_low, &shape_high, 0.0, true);
+                const double margin = pick_distance + 0.01 * hypot(shape_high.x - shape_low.x, shape_high.y - shape_low.y); // the box comes from a few points
+                Vector2 offsets[MAX_COPIES];
+                int copies[MAX_COPIES], windings[MAX_COPIES], near_count = 0;
+                for (int copy = 0; copy < repeaterPlaceCount(&shape->repeater) && copy < MAX_COPIES; copy++) {
+                    Vector2 offset;
+                    if (!repeaterOffset(&shape->repeater, copy, &offset)) continue;
+                    const double x = mouse.x - offset.x, y = mouse.y - offset.y;
+                    if (x < shape_low.x - margin || x > shape_high.x + margin || y < shape_low.y - margin || y > shape_high.y + margin) continue;
+                    offsets[near_count] = offset;
+                    copies[near_count] = copy;
+                    windings[near_count++] = 0;
+                }
                 for (int j = 0; j < shape->curve_count; j++) {
                     const Curve* curve = &scene->curves[shape->first_curve + j];
                     const int segment_count = 64;
@@ -1461,8 +1551,8 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                         Vector2 b = curveEvaluate(curve, curve->t_start + (curve->t_end - curve->t_start) * k / segment_count);
                         const Vector2 side = {b.x - a.x, b.y - a.y};
                         const double length_squared = side.x * side.x + side.y * side.y;
-                        for (int copy = 0; copy < shape->repeater.count; copy++) {
-                            const Vector2 offset = {mouse.x - copy * shape->repeater.step.x - a.x, mouse.y - copy * shape->repeater.step.y - a.y};
+                        for (int l = 0; l < near_count; l++) {
+                            const Vector2 offset = {mouse.x - offsets[l].x - a.x, mouse.y - offsets[l].y - a.y};
                             double t = length_squared > 0.0 ? (side.x * offset.x + side.y * offset.y) / length_squared : 0.0;
                             t = fmin(fmax(t, 0.0), 1.0);
                             double distance = hypot(offset.x - t * side.x, offset.y - t * side.y);
@@ -1471,21 +1561,21 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                                 picked = SELECTION_SHAPE;
                                 picked_index = i;
                                 picked_curve = j;
-                                picked_copy = copy;
+                                picked_copy = copies[l];
                                 picked_position = (k - 1 + t) / segment_count;
                             }
                             if ((offset.y >= 0.0) != (offset.y >= side.y)) {
                                 bool is_right = side.x * offset.y / side.y > offset.x;
-                                if (is_right) windings[copy] += side.y > 0.0 ? 1 : -1;
+                                if (is_right) windings[l] += side.y > 0.0 ? 1 : -1;
                             }
                         }
                         a = b;
                     }
                 }
-                for (int copy = 0; copy < shape->repeater.count; copy++) {
-                    if (windings[copy] == 0) continue;
+                for (int l = 0; l < near_count; l++) {
+                    if (windings[l] == 0) continue;
                     (shape->type != SHAPE_CONTAINER ? inside_shape : inside_container) = i;
-                    if (shape->type != SHAPE_CONTAINER || inside_shape < 0) inside_copy = copy;
+                    if (shape->type != SHAPE_CONTAINER || inside_shape < 0) inside_copy = copies[l];
                 }
             }
             // The inside of the others is only for the menu, there has to be a place
@@ -1541,6 +1631,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 interface->drag_orientation = interface->drag == DRAG_COPY_ROTATION ? copy_orientation : selection_orientation;
                 if (interface->drag == DRAG_COPY_ROTATION) interface->drag_center = copy_center;
                 interface->drag_copy = 0;
+                interface->drag_point = handle->point;
                 if (interface->drag == DRAG_HANDLE) {
                     interface->drag_curve = handle->curve;
                     interface->drag_point = handle->point;
@@ -1638,8 +1729,9 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             }
             for (int i = 0; i < scene->pulse_count; i++) {
                 const Pulse* pulse = &scene->pulses[i];
-                const double copies = (double)(pulse->repeater.count - 1);
-                const Vector2 centers[2] = {pulse->center, {pulse->center.x + copies * pulse->repeater.step.x, pulse->center.y + copies * pulse->repeater.step.y}};
+                Vector2 first_offset, last_offset;
+                repeaterBounds(&pulse->repeater, 0.0, &first_offset, &last_offset);
+                const Vector2 centers[2] = {{pulse->center.x + first_offset.x, pulse->center.y + first_offset.y}, {pulse->center.x + last_offset.x, pulse->center.y + last_offset.y}};
                 bool is_inside = true;
                 for (Vector2 center : centers) is_inside = is_inside && center.x >= low.x && center.y >= low.y && center.x <= high.x && center.y <= high.y;
                 if (is_inside) items.pulses |= (uint64_t)1 << i;
@@ -1686,20 +1778,51 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 snprintf(drag_label, sizeof(drag_label), "%.0f%%", scale * 100.0);
             }
         }
-        if (interface->drag == DRAG_SPACING && is_dragging) {
+        const bool drags_rows = interface->drag == DRAG_SPACING && interface->drag_point == 1;
+        if (drags_rows && is_dragging) {
+            // The first row stays in its place
+            memcpy(scene, &interface->history[interface->history_position], sizeof(Scene));
+            const SceneItems item = selectedItems(interface);
+            Repeater repeater = sceneGetRepeater(scene, item);
+            const Vector2 first = alignmentFrame(scene, item, 0).points[0], previous_center = repeaterCenter(&repeater);
+            const double rows = (double)(repeater.row_count - 1), line = atan2(repeater.step.y, repeater.step.x) * 180.0 / M_PI;
+            Vector2 row_step = {(snapped_mouse.x - first.x) / rows, (snapped_mouse.y - first.y) / rows};
+            const char* description = "";
+            if (io->KeyShift) {
+                const double angle = (line + round((atan2(row_step.y, row_step.x) * 180.0 / M_PI - line) / 15.0) * 15.0) * M_PI / 180.0, length = hypot(row_step.x, row_step.y);
+                row_step = {length * cos(angle), length * sin(angle)};
+            } else if (!snaps && !io->KeyAlt && interface->guides_enabled) {
+                // A regular pattern, or straight rows
+                const Vector2 regular = repeaterRegularRowStep(&repeater);
+                const double side = row_step.x * regular.x + row_step.y * regular.y < 0.0 ? -1.0 : 1.0, tolerance = pick_distance / rows;
+                const double along = (row_step.x * regular.x + row_step.y * regular.y) / (regular.x * regular.x + regular.y * regular.y);
+                if (hypot(row_step.x - side * regular.x, row_step.y - side * regular.y) < tolerance) {
+                    row_step = {side * regular.x, side * regular.y};
+                    description = ", regular";
+                } else if (hypot(row_step.x - along * regular.x, row_step.y - along * regular.y) < tolerance) {
+                    row_step = {along * regular.x, along * regular.y};
+                }
+            }
+            if (hypot(row_step.x, row_step.y) > 1e-3) repeater.row_step = row_step;
+            sceneSetRepeater(scene, item, repeater);
+            const Vector2 center = repeaterCenter(&repeater);
+            sceneTranslateItems(scene, item, {center.x - previous_center.x, center.y - previous_center.y});
+            snprintf(drag_label, sizeof(drag_label), "rows at %.3f, %.1f deg%s", hypot(repeater.row_step.x, repeater.row_step.y),
+                     remainder(atan2(repeater.row_step.y, repeater.row_step.x) * 180.0 / M_PI - line, 360.0), description);
+        } else if (interface->drag == DRAG_SPACING && is_dragging) {
             // The last copy follows the mouse and the first one stays in its place
             memcpy(scene, &interface->history[interface->history_position], sizeof(Scene));
             const SceneItems item = selectedItems(interface);
             Repeater repeater = sceneGetRepeater(scene, item);
             const double copies = (double)(repeater.count - 1);
-            const Vector2 center = alignmentFrame(scene, item).points[0];
-            const Vector2 first = {center.x - 0.5 * copies * repeater.step.x, center.y - 0.5 * copies * repeater.step.y};
+            const Vector2 first = alignmentFrame(scene, item, 0).points[0], previous_center = repeaterCenter(&repeater);
             const double distance = fmax(hypot(snapped_mouse.x - first.x, snapped_mouse.y - first.y) / copies, 0.001);
             double direction = atan2(snapped_mouse.y - first.y, snapped_mouse.x - first.x) * 180.0 / M_PI;
             if (io->KeyShift) direction = round(direction / 15.0) * 15.0;
-            repeater.step = {distance * cos(direction * M_PI / 180.0), distance * sin(direction * M_PI / 180.0)};
+            repeaterSetStep(&repeater, {distance * cos(direction * M_PI / 180.0), distance * sin(direction * M_PI / 180.0)});
             sceneSetRepeater(scene, item, repeater);
-            sceneTranslateItems(scene, item, {first.x + 0.5 * copies * repeater.step.x - center.x, first.y + 0.5 * copies * repeater.step.y - center.y});
+            const Vector2 center = repeaterCenter(&repeater);
+            sceneTranslateItems(scene, item, {center.x - previous_center.x, center.y - previous_center.y});
         }
         if (interface->drag == DRAG_HANDLE && is_dragging) {
             memcpy(scene, &interface->history[interface->history_position], sizeof(Scene));
@@ -1866,7 +1989,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             const bool moves_base = moves_everything && !chooses && interface->selection != SELECTION_GROUP && interface->drag_copy == 0 && sceneGetRepeater(scene, items).count > 1;
             if (chooses) reference_count = interface->reference_count;
             else if (interface->drag == DRAG_SELECTION && !moves_base) reference_count = 0;
-            const bool changes_step = interface->drag == DRAG_SPACING;
+            const bool changes_step = interface->drag == DRAG_SPACING && !drags_rows;
             const bool has_steps = snaps || io->KeyShift;
             const bool aligns = !io->KeyAlt && ((chooses && reference_count > 0) || (!has_steps && (reference_count > 0 || interface->guides_enabled)));
             if (aligns && changes_step) {
@@ -2030,6 +2153,8 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
 
             const SceneItems selected = selectedItems(interface);
             const bool is_group = interface->selection == SELECTION_GROUP;
+            const int curve_segment_count = curveSegments(scene, 64);
+            int drawn_count = 0;
             for (int i = 0; i < scene->shape_count; i++) {
                 const Shape* shape = &scene->shapes[i];
                 bool is_selected = selected.shapes >> i & 1;
@@ -2037,24 +2162,26 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 for (int j = 0; j < shape->curve_count; j++) {
                     const Curve* curve = &scene->curves[shape->first_curve + j];
                     const int max_segment_count = 64;
-                    const int segment_count = curve->type == CURVE_LINE ? 1 : max_segment_count;
+                    const int segment_count = curve->type == CURVE_LINE ? 1 : curve_segment_count;
                     ImVec2 points[max_segment_count + 1];
                     for (int k = 0; k <= segment_count; k++) {
                         Vector2 point = curveEvaluate(curve, curve->t_start + (curve->t_end - curve->t_start) * k / segment_count);
                         points[k] = ImVec2(origin.x + (float)point.x * pixels_per_unit, origin.y - (float)point.y * pixels_per_unit);
                     }
-                    for (int copy = 0; copy < shape->repeater.count; copy++) {
-                        if (copy > 0) {
-                            for (int k = 0; k <= segment_count; k++) {
-                                points[k].x += (float)shape->repeater.step.x * pixels_per_unit;
-                                points[k].y -= (float)shape->repeater.step.y * pixels_per_unit;
-                            }
+                    ImVec2 first_points[max_segment_count + 1];
+                    memcpy(first_points, points, sizeof(points));
+                    for (int copy = 0; copy < repeaterPlaceCount(&shape->repeater) && drawn_count + copy < MAX_TOTAL_COPIES; copy++) {
+                        Vector2 offset;
+                        if (!repeaterOffset(&shape->repeater, copy, &offset)) continue;
+                        for (int k = 0; k <= segment_count; k++) {
+                            points[k] = ImVec2(first_points[k].x + (float)offset.x * pixels_per_unit, first_points[k].y - (float)offset.y * pixels_per_unit);
                         }
                         if (is_selected) draw_list->AddPolyline(points, segment_count + 1, is_group || j == interface->selected_curve ? selected_color : white, 8.0f);
                         else if (is_hovered) draw_list->AddPolyline(points, segment_count + 1, IM_COL32(40, 120, 235, 130), 8.0f);
                         draw_list->AddPolyline(points, segment_count + 1, shape->type == SHAPE_LENS ? LENS_COLOR : boundaryColor(curve->boundary_condition), 3.5f);
                     }
                 }
+                drawn_count += repeaterPlaceCount(&shape->repeater);
                 // Lines from the control points to their ends
                 for (int j = 0; j < shape->curve_count && is_selected && !is_group; j++) {
                     const Curve* curve = &scene->curves[shape->first_curve + j];
@@ -2071,8 +2198,10 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             for (int i = 0; i < scene->pulse_count; i++) {
                 const Pulse* pulse = &scene->pulses[i];
                 bool is_selected = selected.pulses >> i & 1;
-                for (int copy = 0; copy < pulse->repeater.count; copy++) {
-                    const Vector2 center = {pulse->center.x + copy * pulse->repeater.step.x, pulse->center.y + copy * pulse->repeater.step.y};
+                for (int copy = 0; copy < repeaterPlaceCount(&pulse->repeater) && copy < MAX_COPIES; copy++) {
+                    Vector2 offset;
+                    if (!repeaterOffset(&pulse->repeater, copy, &offset)) continue;
+                    const Vector2 center = {pulse->center.x + offset.x, pulse->center.y + offset.y};
                     ImVec2 position = ImVec2(origin.x + (float)center.x * pixels_per_unit, origin.y - (float)center.y * pixels_per_unit);
                     const ImU32 color = is_selected ? selected_color : black;
                     const float thickness = is_selected ? 3.0f : 1.5f;
@@ -2248,7 +2377,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 sceneItemsBounds(scene, items, &low, &high);
                 sceneSetRepeater(scene, items, {{ceil(1.5 * (high.x - low.x) / 0.05 - 1e-6) * 0.05, 0.0}, 3});
             }
-            ImGui::SetItemTooltip("Equidistant copies along a line");
+            ImGui::SetItemTooltip("Copies along a line. The panel turns them into grids, honeycombs...");
         }
         ImGui::Separator();
         if (ImGui::MenuItem("Select all", "Ctrl+A")) wants_select_all = true;
@@ -2324,7 +2453,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         if (wants_separate && has_items) {
             // One stays, the others are pasted
             Repeater repeater = sceneGetRepeater(scene, items);
-            const int copies = (int)repeater.count - 1;
+            const int place_count = repeaterPlaceCount(&repeater), copies = repeaterCopyCount(&repeater) - 1;
             const int curve_count = items.shapes ? scene->shapes[interface->selected_index].curve_count : 0;
             if (scene->shape_count + (items.shapes ? copies : 0) > MAX_SHAPES || scene->curve_count + copies * curve_count > MAX_CURVES
                 || scene->pulse_count + (items.pulses ? copies : 0) > MAX_PULSES) {
@@ -2338,9 +2467,11 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 Scene* object = memoryArenaPushArrayUncleared<Scene>(scratch, 1);
                 sceneCopyItems(object, scene, items);
                 SceneItems all = items;
-                for (int i = 1; i <= copies; i++) {
+                for (int i = 1; i < place_count; i++) {
+                    Vector2 offset;
+                    if (!repeaterOffset(&repeater, i, &offset)) continue;
                     SceneItems pasted;
-                    scenePasteItems(scene, object, {i * repeater.step.x, i * repeater.step.y}, &pasted);
+                    scenePasteItems(scene, object, offset, &pasted);
                     all.shapes |= pasted.shapes;
                     all.pulses |= pasted.pulses;
                 }

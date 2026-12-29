@@ -57,7 +57,7 @@ static void testInput(Interface* i, GLFWwindow*) {
     if (f == 144) s->damping = 0.5; CHORD(147, ImGuiKey_Q, false)
     if (f == 151) { expect(!i->should_quit && ImGui::IsPopupOpen("Unsaved changes", ImGuiPopupFlags_AnyPopup), "quitting with changes asks first"); }
     TAP(152, ImGuiKey_Escape) if (f == 156) expect(!i->should_quit && i->pending_action == FILE_ACTION_NONE && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup), "Esc cancels");
-    CHORD(157, ImGuiKey_O, false) if (f == 161) { expect(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup) && i->files->count == 8, "open dialog lists the scenes"); } TAP(162, ImGuiKey_Escape)
+    CHORD(157, ImGuiKey_O, false) if (f == 161) { expect(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup) && i->files->count == 9, "open dialog lists the scenes"); } TAP(162, ImGuiKey_Escape)
     if (f == 166) { memcpy(i->saved_scene, s, sizeof(Scene)); } TAP(167, ImGuiKey_N) if (f == 171) expect(strstr(i->path, "/scenes/") != nullptr, "N opens the next scene");
     if (f == 172) { i->settings.grid_size = 256; i->cells_per_vertex = 2; i->should_restart = true; } if (f == 176) expect(i->status.cells_per_side == 512, "the resolution can change while running");
     CHORD(178, ImGuiKey_N, false) if (f == 182) expect(s->shape_count == 0 && !i->path[0] && i->status.is_valid && i->is_editing, "new scene");
@@ -443,4 +443,37 @@ static void testInput11(Interface* i) {
     CHORD(254, ImGuiKey_Z, false) if (f == 258) expect(LENSES(0.25, 1, 4, 1.5625), "undo gives each one what it had");
     if (f == 259) { sceneAddCircle(s, SHAPE_OBSTACLE, 1, {0.5, 0}, 0.2); } CHORD(260, ImGuiKey_A, false)
     TYPE8(265, 257, "0.7") if (f == 279) { expect(LENSES(0.7, 0.7, 4, 1.5625) && s->shapes[2].type == SHAPE_OBSTACLE && s->shapes[2].wave_speed == 0 && sceneValidate(s, error, sizeof(error)), "with an obstacle among them, that does not change"); printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
+}
+// T12: repeaters with several rows
+static void testInput12(Interface* i) {
+    ImGuiIO* io = &ImGui::GetIO(); Scene* s = i->scene; static int frame, n; int f = ++frame; char error[256]; static ImVec2 menu; i->guides_enabled = false;
+    const Repeater r = s->shape_count ? s->shapes[0].repeater : Repeater{}; const double* c = s->curves[0].parameters; static Vector2 center, a; static Repeater before;
+    const Vector2 regular = repeaterRegularRowStep(&r); const double length = hypot(r.step.x, r.step.y);
+    #define IS_REGULAR (hypot(r.row_step.x - regular.x, r.row_step.y - regular.y) < 1e-9)
+    #define IS_SIMULATED (i->status.is_valid && !i->status.error[0] && sceneValidate(s, error, sizeof(error)))
+    #define COMBO(start, k) if (f == start) io->AddMousePosEvent(110, 300); if (f == start + 2) DOWN; if (f == start + 4) UP; if (f == start + 7) io->AddMousePosEvent(110, 300 + 32 + 25 * (k)); if (f == start + 9) DOWN; if (f == start + 11) UP;
+    // the panel: center, copies, distance, direction, pattern, rows, row distance, row angle, disorder, shuffle
+    if (f == 5) { i->is_editing = true; s->shape_count = s->curve_count = s->pulse_count = 0; sceneAddCircle(s, SHAPE_OBSTACLE, 1, {-0.2, 0}, 0.04); s->shapes[0].repeater = {{0.2, 0}, 4}; center = P(SHAPE(0), 0); i->selection = SELECTION_SHAPE; i->selected_index = 0; }
+    if (f == 8) n = i->history_count;
+    COMBO(9, 1) if (f == 24) { printf("       pattern %d, %d rows\n", (int)r.pattern, (int)r.row_count); expect(r.pattern == PATTERN_GRID && r.row_count == 4 && r.count == 4 && IS_REGULAR && NEAR(P(SHAPE(0), 0).x, center.x) && NEAR(P(SHAPE(0), 0).y, center.y), "a line becomes a square grid, with the same center"); expect(IS_SIMULATED && i->history_count == n + 1, "in one change, and it is simulated"); }
+    COMBO(25, 2) if (f == 40) expect(r.pattern == PATTERN_TRIANGULAR && IS_REGULAR && NEAR(hypot(r.row_step.x, r.row_step.y), 0.2 * 0.8660254), "triangular");
+    TYPE(41, 5, "5") if (f == 55) expect(r.row_count == 5 && SAME(P(SHAPE(0), 0), (Vector2{center.x, center.y})), "the rows can be typed, with the same center");
+    TYPE(56, 2, "0.16") if (f == 70) expect(fabs(length - 0.16) < 1e-9 && IS_REGULAR, "the distance keeps the pattern");
+    TYPE(71, 3, "30") if (f == 85) expect(fabs(atan2(r.step.y, r.step.x) * 180 / M_PI - 30) < 1e-9 && IS_REGULAR, "and so does the direction");
+    TYPE(86, 7, "60") if (f == 100) expect(fabs(r.step.x * r.row_step.x + r.step.y * r.row_step.y - 0.5 * length * hypot(r.row_step.x, r.row_step.y)) < 1e-9 && !IS_REGULAR, "the angle between rows can be typed");
+    COMBO(101, 3) if (f == 116) expect(r.pattern == PATTERN_HONEYCOMB && IS_REGULAR && repeaterCopyCount(&r) < 20 && IS_SIMULATED, "honeycomb, regular again");
+    // the handle of the rows, at the first copy of the last one
+    if (f == 117) { before = r; a = {c[0], c[1]}; } DRAGFROM(118, a.x + 4 * before.row_step.x, a.y + 4 * before.row_step.y, a.x - 0.4, a.y + 0.5)
+    if (f == 131) expect(NEAR(r.row_step.x, -0.1) && NEAR(r.row_step.y, 0.125) && fabs(c[0] - a.x) + fabs(c[1] - a.y) < 1e-9 && SAME(r.step, before.step), "the last row can be dragged, the first one doesn't move");
+    CHORD(132, ImGuiKey_Z, false) if (f == 136) { expect(IS_REGULAR && r.pattern == PATTERN_HONEYCOMB, "undo"); i->selection = SELECTION_SHAPE; i->selected_index = 0; }
+    // random places
+    TYPE(138, 8, "20") if (f == 152) { expect(fabs(r.disorder - 0.2) < 1e-9 && fabs(c[0] - a.x) + fabs(c[1] - a.y) < 1e-9 && IS_SIMULATED, "disorder, the first copy stays"); n = (int)r.seed; before = r; }
+    if (f == 153) io->AddMousePosEvent(42, 465); if (f == 155) DOWN; if (f == 157) UP; if (f == 160) { Vector2 p, q; repeaterOffset(&r, 5, &p); repeaterOffset(&before, 5, &q); expect(r.seed == n + 1 && hypot(p.x - q.x, p.y - q.y) > 1e-6, "other random places"); }
+    // a copy that is out of the line of the first row selects and moves everything
+    TAP(161, ImGuiKey_Escape) if (f == 165) { Vector2 o; int k = repeaterPlaceCount(&r) - 1; while (!repeaterOffset(&r, k, &o)) k--; a = {c[0] + o.x, c[1] + o.y}; center = {c[0], c[1]}; }
+    DRAGFROM(166, a.x + 0.02, a.y, a.x - 0.08, a.y - 0.1) if (f == 179) expect(i->selection == SELECTION_SHAPE && NEAR(c[0], center.x - 0.1) && NEAR(c[1], center.y - 0.1), "dragging any copy moves all of them");
+    // separate and join
+    if (f == 180) { n = repeaterCopyCount(&r); i->settings.top_down_view = {0, -0.6f, 1}; } RIGHTCLICK(181, c[0], c[1]) CLICKMENU(189, 9) if (f == 198) expect(s->shape_count == n && r.count == 1 && i->selection == SELECTION_GROUP && IS_SIMULATED, "separated, without the empty places"); CHORD(199, ImGuiKey_Z, false)
+    if (f == 204) { expect(s->shape_count == 1 && r.pattern == PATTERN_HONEYCOMB, "undo joins them"); i->selection = SELECTION_SHAPE; i->selected_index = 0; }
+    COMBO(206, 0) if (f == 221) { expect(r.row_count <= 1 && r.pattern == PATTERN_GRID && r.count == 4 && IS_SIMULATED, "and a line again"); printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
 }

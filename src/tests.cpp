@@ -371,6 +371,11 @@ int main() {
             {"beam 0 0 0.1 1 0 0\n", "positive frequency"},
             {"beam 0 0 0.1 1 0\n", "'beam' needs 6 values"},
             {"repeat 3 1 0\n", "must come after"},
+            {"boundary a neumann\nedges a a a a\npulse 0 0 1 1\nrows grid 3 0 1\n", "after a 'repeat'"},
+            {"boundary a neumann\nedges a a a a\npulse 0 0 1 1\nrepeat 3 1 0\nrows round 3 0 1\n", "'round' is not a pattern"},
+            {"boundary a neumann\nedges a a a a\npulse 0 0 1 1\nrepeat 3 1 0\nrows grid 3 0 0\n", "need a distance"},
+            {"boundary a neumann\nedges a a a a\npulse 0 0 1 1\nrepeat 100 1 0\nrows grid 100 0 1\n", "places in total"},
+            {"boundary a neumann\nedges a a a a\npulse 0 0 1 1\nrepeat 3 1 0\ndisorder 2 1\n", "disorder"},
             {"boundary a neumann\nedges a a a a\npulse 0 0 1 1\nrepeat 2.5 1 0\n", "copies"},
             {"boundary a neumann\nedges a a a a\npulse 0 0 1 1\nrepeat 3 0 0\n", "needs a distance"},
             {"boundary a neumann\nedges a a a a\nshape obstacle\nrepeat 50 1 0\nellipse a 0 0 0.1 0.1 0\n", "too far"},
@@ -397,7 +402,7 @@ int main() {
         printf("\nthreads (%d cores)\n", core_count);
         char directory[MAX_PATH_LENGTH], path[MAX_PATH_LENGTH + 80];
         sceneDirectoryPath(directory, sizeof(directory));
-        const char* const names[] = {"obstacles", "ellipse", "periodic", "lens", "brewster", "laser"};
+        const char* const names[] = {"obstacles", "ellipse", "periodic", "lens", "brewster", "laser", "crystal"};
         const int sizes[] = {8, 17, 48, 100};
         const int thread_counts[] = {1, 2, 3, 7, 8, 16, MAX_THREADS};
         for (const char* name : names) {
@@ -1065,6 +1070,127 @@ int main() {
         check(to->shape_count == 1 && to->curve_count == 1 && to->pulse_count == 0, "wrong items removed");
         while (to->pulse_count < MAX_PULSES) sceneAddPulse(to, {0.0, 0.0}, 0.1, 1.0);
         check(!scenePasteItems(to, copy, {0.0, 0.0}, &pasted) && to->shape_count == 1 && to->boundary_condition_count == 3, "it changes a scene without space");
+    }
+
+    // Repeaters with several rows
+    {
+        printf("\npatterns\n");
+        arena.used = arena_start;
+        // Every copy that is not in the border has the neighbors of its pattern, and none is closer
+        const char* const names[4] = {"grid", "triangular", "honeycomb", "kagome"};
+        const int expected_neighbors[4] = {4, 6, 3, 4};
+        for (int pattern = 0; pattern < 4; pattern++) {
+            Repeater repeater = {{0.3, 0.1}, 14};
+            repeater.pattern = pattern;
+            repeater.row_count = 13;
+            repeater.row_step = repeaterRegularRowStep(&repeater);
+            const double distance = hypot(0.3, 0.1);
+            bool is_right = true;
+            for (int i = 0; i < repeaterPlaceCount(&repeater); i++) {
+                Vector2 a, b;
+                if (!repeaterOffset(&repeater, i, &a)) continue;
+                int neighbor_count = 0;
+                for (int j = 0; j < repeaterPlaceCount(&repeater); j++) {
+                    if (j == i || !repeaterOffset(&repeater, j, &b)) continue;
+                    neighbor_count += fabs(hypot(b.x - a.x, b.y - a.y) - distance) < 1e-9;
+                    is_right = is_right && hypot(b.x - a.x, b.y - a.y) > distance - 1e-9;
+                }
+                const int column = i % 14, row = i / 14;
+                if (column > 0 && column < 13 && row > 0 && row < 12) is_right = is_right && neighbor_count == expected_neighbors[pattern];
+            }
+            printf("%-36s %d neighbors, %d copies in %d places %s\n", names[pattern], expected_neighbors[pattern], repeaterCopyCount(&repeater), repeaterPlaceCount(&repeater), is_right ? "ok" : "WRONG");
+            check(is_right, "wrong neighbors in a pattern");
+            Vector2 offset;
+            check(repeaterOffset(&repeater, 0, &offset) && offset.x == 0.0 && offset.y == 0.0, "the first copy is not in its place");
+        }
+
+        Scene* scenes = memoryArenaPushArray<Scene>(&arena, 3);
+        for (int i = 0; i < 2; i++) emptyScene(&scenes[i], {BOUNDARY_NEUMANN});
+        Repeater repeater = {{0.31, 0.07}, 5, {}, 4, PATTERN_HONEYCOMB, 0.4, 7};
+        repeater.row_step = repeaterRegularRowStep(&repeater);
+        // The same in a scene with a shape for each copy. They overlap, and lenses are in the same order
+        for (int type = 0; type < 2; type++) {
+            const ShapeType shape_type = type == 0 ? SHAPE_LENS : SHAPE_OBSTACLE;
+            const Vector2 center = {-0.7 + 0.1 * type, -0.6};
+            for (int copy = 0; copy < repeaterPlaceCount(&repeater); copy++) {
+                Vector2 offset;
+                if (!repeaterOffset(&repeater, copy, &offset)) continue;
+                sceneAddEllipse(&scenes[1], shape_type, 0, {center.x + offset.x, center.y + offset.y}, type == 0 ? 0.25 : 0.04, 0.05, 30.0);
+                if (type == 0) scenes[1].shapes[scenes[1].shape_count - 1].slope_ratio = 2.0;
+            }
+            sceneAddEllipse(&scenes[0], shape_type, 0, center, type == 0 ? 0.25 : 0.04, 0.05, 30.0);
+            if (type == 0) scenes[0].shapes[0].slope_ratio = 2.0;
+            scenes[0].shapes[type].repeater = repeater;
+        }
+        sceneAddPulse(&scenes[0], {0.0, 0.1}, 0.05, 1.0);
+        scenes[0].pulses[0].repeater = repeater;
+        CutCells cells[2];
+        double max_difference = 0.0, solid = 0.0;
+        for (int i = 0; i < 2; i++) check(sceneValidate(&scenes[i], error, sizeof(error)) && cutCellsCompute(&cells[i], &arena, pool, core_count, &scenes[i], 96), "the cut cells could not be computed");
+        for (int i = 0; i < cells[0].stride * cells[0].stride; i++) {
+            max_difference = fmax(max_difference, fabs(cells[0].volume[i] - cells[1].volume[i]) + fabs(cells[0].mass[i] - cells[1].mass[i]) + fabs(cells[0].stiffness[i] - cells[1].stiffness[i]));
+            solid += cells[1].volume[i];
+        }
+        printf("max difference with separate shapes %.1e\n", max_difference);
+        check(max_difference < 1e-9 && solid < 96.0 * 96.0 - 50.0, "a pattern is not the same as separate shapes");
+
+        char path[64];
+        snprintf(path, sizeof(path), "/tmp/ondas_test_%d.scene", (int)getpid());
+        const bool is_saved = sceneFileSave(&scenes[0], path, error, sizeof(error)) && sceneFileLoad(&scenes[2], path, &scratch, error, sizeof(error));
+        remove(path);
+        check(is_saved && memcmp(&scenes[0].shapes[0].repeater, &scenes[2].shapes[0].repeater, sizeof(Repeater)) == 0
+                  && memcmp(&scenes[0].pulses[0].repeater, &scenes[2].pulses[0].repeater, sizeof(Repeater)) == 0, "a pattern is not read as it was written");
+
+        // More columns and rows don't change the random places, and other seed does
+        Repeater bigger = repeater, shuffled = repeater;
+        bigger.count = 9;
+        bigger.row_count = 8;
+        shuffled.seed++;
+        double max_move = 0.0, max_distance = 0.0, max_shuffle = 0.0;
+        for (int i = 0; i < repeaterPlaceCount(&repeater); i++) {
+            Vector2 a, b, c, exact;
+            repeaterOffset(&repeater, i, &a);
+            repeaterOffset(&bigger, i / 5 * 9 + i % 5, &b);
+            repeaterOffset(&shuffled, i, &c);
+            repeaterOffset(&repeater, i, &exact, true);
+            max_move = fmax(max_move, hypot(a.x - b.x, a.y - b.y));
+            max_shuffle = fmax(max_shuffle, hypot(a.x - c.x, a.y - c.y));
+            max_distance = fmax(max_distance, hypot(a.x - exact.x, a.y - exact.y) / hypot(0.31, 0.07));
+        }
+        printf("random distances up to %.3f of 0.4\n", max_distance);
+        check(max_move < 1e-12 && max_shuffle > 0.05 && max_distance <= 0.4 && max_distance > 0.25, "wrong random places");
+
+        // Turning, resizing and changing the numbers keep the center and the pattern
+        const SceneItems item = {1, 0};
+        const Vector2 center = alignmentFrame(&scenes[0], item).points[0];
+        sceneRotateAndScaleItems(&scenes[0], item, center, 25.0, 0.5);
+        Repeater turned = sceneGetRepeater(&scenes[0], item);
+        const Vector2 regular = repeaterRegularRowStep(&turned);
+        check(hypot(turned.row_step.x - regular.x, turned.row_step.y - regular.y) < 1e-12 && fabs(hypot(turned.step.x, turned.step.y) - 0.5 * hypot(0.31, 0.07)) < 1e-12, "a pattern is not rotated and resized");
+        turned.count = 7;
+        turned.row_count = 3;
+        repeaterSetStep(&turned, {0.1, 0.1});
+        sceneSetRepeater(&scenes[0], item, turned);
+        const Vector2 after = alignmentFrame(&scenes[0], item).points[0], regular_after = repeaterRegularRowStep(&turned);
+        check(hypot(after.x - center.x, after.y - center.y) < 1e-12 && hypot(turned.row_step.x - regular_after.x, turned.row_step.y - regular_after.y) < 1e-12, "the center of a pattern moves");
+        sceneSetRepeater(&scenes[0], item, {{0.0, 0.0}, 1});
+        check(hypot(alignmentFrame(&scenes[0], item).points[0].x - center.x, alignmentFrame(&scenes[0], item).points[0].y - center.y) < 1e-12, "the last copy is not in the center");
+
+        // As many as possible
+        arena.used = arena_start;
+        for (int type = 0; type < 2; type++) {
+            arena.used = arena_start;
+            emptyScene(scene, {BOUNDARY_ABSORBING});
+            sceneAddCircle(scene, type == 0 ? SHAPE_OBSTACLE : SHAPE_LENS, 0, {-0.98, -0.98}, 0.015);
+            scene->shapes[0].repeater = {{0.04, 0.0}, 50, {0.0, 0.04}, 50, PATTERN_GRID, 0.5, 1};
+            sceneAddPulse(scene, {-0.98, -0.98}, 0.02, 1.0);
+            scene->pulses[0].repeater = scene->shapes[0].repeater;
+            const bool is_simulated = simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, max_cells, MAX_THREADS, error, sizeof(error));
+            printf("%d copies %s\n", repeaterCopyCount(&scene->shapes[0].repeater), is_simulated ? "ok" : error);
+            check(is_simulated, "too many copies");
+        }
+        scene->shapes[0].repeater.row_count = 51;
+        check(!sceneValidate(scene, error, sizeof(error)), "more copies than possible are accepted");
     }
 
     printf(failure_count ? "\n%d checks failed\n" : "\nall checks passed\n", failure_count);

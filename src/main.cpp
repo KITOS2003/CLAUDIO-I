@@ -99,7 +99,7 @@ int main(int argument_count, char** arguments) {
     int max_vertices_per_side = max_cells_per_side < 2048 ? max_cells_per_side : 2048;
     if (grid_size > max_vertices_per_side) max_vertices_per_side = grid_size;
     const size_t scratch_size = simulationScratchSize(max_cells_per_side);
-    MemoryArena arena = memoryArenaCreateFromSystem(simulationArenaSize(max_cells_per_side, max_thread_count) + scratch_size + 100 * 1024 * 1024);
+    MemoryArena arena = memoryArenaCreateFromSystem(simulationArenaSize(max_cells_per_side, max_thread_count) + scratch_size + 300 * 1024 * 1024);
     MemoryArena scratch = memoryArenaSplit(&arena, scratch_size);
     ThreadPool* pool = memoryArenaPushArray<ThreadPool>(&arena, 1);
     threadPoolInitialize(pool, &arena, max_thread_count);

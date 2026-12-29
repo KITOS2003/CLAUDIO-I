@@ -12,7 +12,7 @@ AlignmentFrame alignmentFrame(const Scene* scene, SceneItems items, int copy) {
     const int shape_index = item_count == 1 && items.shapes ? __builtin_ctzll(items.shapes) : -1;
     const Shape* shape = shape_index >= 0 ? &scene->shapes[shape_index] : nullptr;
     const Repeater repeater = item_count == 1 ? sceneGetRepeater(scene, items) : Repeater{{0.0, 0.0}, 1};
-    const Vector2 to_center = {0.5 * (double)(repeater.count - 1) * repeater.step.x, 0.5 * (double)(repeater.count - 1) * repeater.step.y};
+    const Vector2 to_center = repeaterCenter(&repeater);
 
     const Curve* parabola = nullptr;
     int parabola_count = 0;
@@ -76,14 +76,16 @@ AlignmentFrame alignmentFrame(const Scene* scene, SceneItems items, int copy) {
         // Of a box that is rotated with the shape, or its center would move when rotating it
         const double rotation = shape ? shape->rotation : 0.0, c = cos(rotation / DEGREES_PER_RADIAN), d = sin(rotation / DEGREES_PER_RADIAN);
         Vector2 low, high;
-        sceneItemsBounds(scene, items, &low, &high, rotation);
+        sceneItemsBounds(scene, items, &low, &high, rotation, item_count == 1);
         const double x = 0.5 * (low.x + high.x), y = 0.5 * (low.y + high.y);
-        frame.points[0] = {c * x - d * y - to_center.x, d * x + c * y - to_center.y};
+        frame.points[0] = {c * x - d * y, d * x + c * y};
     }
 
     // Repeaters have their own axes: along the copies and across, through their center
     if (repeater.count > 1 && copy >= 0) {
-        for (int i = 0; i < frame.point_count; i++) frame.points[i] = {frame.points[i].x + copy * repeater.step.x, frame.points[i].y + copy * repeater.step.y};
+        Vector2 offset;
+        repeaterOffset(&repeater, copy, &offset);
+        for (int i = 0; i < frame.point_count; i++) frame.points[i] = {frame.points[i].x + offset.x, frame.points[i].y + offset.y};
     } else if (repeater.count > 1) {
         frame.points[0] = {frame.points[0].x + to_center.x, frame.points[0].y + to_center.y};
         frame.point_count = 1;
@@ -437,13 +439,19 @@ void alignmentSnapStep(Scene* scene, const Scene* previous, SceneItems item, con
     Repeater* repeater = item.shapes ? &scene->shapes[__builtin_ctzll(item.shapes)].repeater : &scene->pulses[__builtin_ctzll(item.pulses)].repeater;
     if (repeater->count < 2) return;
     const int last = (int)repeater->count - 1;
-    // The center moves half of what the last copy does
+    // Exactly where the pattern says, without the random part
+    const double disorder = repeater->disorder;
+    repeater->disorder = 0.0;
+    // The center moves half of what the last copy does. With more rows it is only the last copy of the first one
+    const bool has_rows = repeater->row_count > 1;
     MovingFrame moving[2] = {{alignmentFrame(scene, item, last), 1.0}, {alignmentFrame(scene, item), 0.5}};
+    repeater->disorder = disorder;
+    if (has_rows) moving[1] = moving[0];
     Vector2 displacement;
     if (reference_count == 2) {
         const Vector2 a = alignmentFrame(scene, references[0]).points[0], b = alignmentFrame(scene, references[1]).points[0];
         const Vector2 center = moving[1].frame.points[0], aligned = snapBetween(a, b, center, tolerance, guides);
-        displacement = {2.0 * (aligned.x - center.x), 2.0 * (aligned.y - center.y)};
+        displacement = {(aligned.x - center.x) / moving[1].weight, (aligned.y - center.y) / moving[1].weight};
     } else {
         for (MovingFrame& part : moving) {
             part.frame.point_count = 1;
@@ -468,5 +476,5 @@ void alignmentSnapStep(Scene* scene, const Scene* previous, SceneItems item, con
         displacement = closestDisplacement(moving, 2, &other, reference_count, &lines, nullptr, tolerance, guides);
     }
     const Vector2 step = {repeater->step.x + displacement.x / last, repeater->step.y + displacement.y / last};
-    if (hypot(step.x, step.y) > 1e-3) repeater->step = step;
+    if (hypot(step.x, step.y) > 1e-3) repeaterSetStep(repeater, step);
 }

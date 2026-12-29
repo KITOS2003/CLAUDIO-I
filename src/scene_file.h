@@ -12,6 +12,8 @@
 //   pulse <x> <y> <radius> <height>
 //   beam <x> <y> <radius> <height> <direction> <angular_frequency>   see Pulse in scene.h
 //   repeat <copies> <step_x> <step_y>                    of the previous pulse, beam or shape
+//   rows grid|triangular|honeycomb|kagome <rows> <step_x> <step_y>   after "repeat", that is each row of it. See Repeater in scene.h
+//   disorder <fraction> <seed>                           after "repeat"
 //   rotated <degrees>                                    of the previous shape, for the editor. The curves already are
 //   speed <value>                                        of the waves inside of the previous lens
 //   slope <ratio>                                        inside divided by outside, in the boundary of the previous lens

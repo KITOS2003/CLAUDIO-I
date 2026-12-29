@@ -53,10 +53,24 @@ enum ShapeForm {
     FORM_BICONVEX,  // two equal circular arcs, the usual section of a lens
 };
 
-// Equidistant copies of an object along a line. The object is the first one.
+// The places of the copies when there are several rows
+enum RepeaterPattern {
+    PATTERN_GRID,       // square, rectangular or oblique, depending on the steps
+    PATTERN_TRIANGULAR, // odd rows are moved half a step
+    PATTERN_HONEYCOMB,  // triangular without one of every three
+    PATTERN_KAGOME,     // triangular without one of every four
+};
+
+// Copies of an object along a line, or in several rows. The object is the first one, and
+// always stays in its place. With 64 bits there is no padding, scenes are compared with memcmp
 struct Repeater {
-    Vector2 step; // from each copy to the next one
-    int64_t count; // 1 if it is not repeated. With 64 bits there is no padding, scenes are compared with memcmp
+    Vector2 step;  // from each copy to the next one of its row
+    int64_t count; // in each row, 1 if it is not repeated
+    Vector2 row_step;   // from each row to the next one
+    int64_t row_count;  // 0 if they are only a line
+    int64_t pattern;    // RepeaterPattern
+    double disorder;    // each copy moves at random up to this fraction of the step
+    int64_t seed;       // other one, other random places
 };
 
 // Closed contour: every curve starts where the previous one ends.
@@ -110,7 +124,8 @@ const int MAX_BOUNDARY_CONDITIONS = 32;
 const int MAX_SHAPES = 64;
 const int MAX_CURVES = 512;
 const int MAX_PULSES = 16;
-const int MAX_COPIES = 100; // of a repeater
+const int MAX_COPIES = 2500;        // of a repeater, with the places that its pattern leaves empty
+const int MAX_TOTAL_COPIES = 10000; // of all of them
 
 // The domain is the square [-1, 1] x [-1, 1]. Shapes may overlap each other and
 // the edges of the domain. Walls thinner than two cells are not resolved.
@@ -173,13 +188,24 @@ void sceneRotateAndScaleItems(Scene* scene, SceneItems items, Vector2 center, do
 void sceneRemoveItems(Scene* scene, SceneItems items);
 // Box that contains them. Without items, low is greater than high. With a rotation, in
 // degrees, the axes of the box and the coordinates of its corners are rotated.
-void sceneItemsBounds(const Scene* scene, SceneItems items, Vector2* low, Vector2* high, double rotation = 0.0);
+void sceneItemsBounds(const Scene* scene, SceneItems items, Vector2* low, Vector2* high, double rotation = 0.0, bool is_only_first = false); // of the copies
 // copy will have only the items, and all the boundary conditions.
 void sceneCopyItems(Scene* copy, const Scene* scene, SceneItems items);
 // Adds everything in copy, that can come from another scene. Boundary conditions
 // are matched by name, the ones that don't exist are added. Without space for all
 // of it returns false and changes nothing.
 bool scenePasteItems(Scene* scene, const Scene* copy, Vector2 offset, SceneItems* pasted);
+// How many places a repeater has. Some patterns leave a few empty: then repeaterOffset returns
+// false. offset is the distance to the first copy, without the random part if is_exact.
+int repeaterPlaceCount(const Repeater* repeater);
+bool repeaterOffset(const Repeater* repeater, int copy, Vector2* offset, bool is_exact = false);
+int repeaterCopyCount(const Repeater* repeater); // without the empty places
+Vector2 repeaterCenter(const Repeater* repeater); // of the whole set, from the first copy
+// Box of all the offsets, with its axes rotated
+void repeaterBounds(const Repeater* repeater, double rotation, Vector2* low, Vector2* high);
+void repeaterSetStep(Repeater* repeater, Vector2 step); // turns and resizes the rows too
+// Step between rows that makes the pattern regular: squares, or equilateral triangles
+Vector2 repeaterRegularRowStep(const Repeater* repeater);
 // Of a single shape or pulse. Changing it keeps the center of all the copies.
 Repeater sceneGetRepeater(const Scene* scene, SceneItems item);
 void sceneSetRepeater(Scene* scene, SceneItems item, Repeater repeater);

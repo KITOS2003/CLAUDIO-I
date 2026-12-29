@@ -71,7 +71,7 @@ Sixth round, done:
   expanded when the curves are flattened, drawn and picked. Changing the number, distance
   or direction keeps the center of the set. For alignments it has two axes, along the
   copies and across, through that center
-- Only one dimension and one object for now. The user may ask for two dimensions later
+- Only one object for now. Several rows came in the fourteenth round
 
 Seventh round, done:
 
@@ -153,6 +153,24 @@ Thirteenth round, in the branch `laser-beam` (it starts from `lens-slope-jump`):
 - The arrow of a repeated beam can't be dragged, its direction is in the panel
 - `scenes/laser.scene` is an example: total reflection inside of a prism
 
+Fourteenth round, in the branch `repeaters-2d` (it starts from `laser-beam`): repeaters with rows
+
+- "Pattern" in the panel of a repeater: line, grid, triangular, honeycomb or kagome. Choosing one makes
+  it regular, and then the distance and angle between rows can be anything (rectangular, oblique...).
+  A second orange handle, in the last row, changes the step between rows
+- "Disorder" moves each copy at random, up to that fraction of the distance. It depends only on the seed,
+  the column and the row, so adding copies doesn't move the others. "Shuffle" changes the seed. The first
+  copy never moves, because it is the object itself
+- `rows` and `disorder` in the files, after `repeat`. Lines are saved as before
+- Everything asks `repeaterOffset` where each copy is. Other patterns only need a case there, if
+  they come from removing places of a triangular lattice or a grid
+- Up to 2500 places in a repeater and 10000 in a scene. With 2500 lenses at 1024: 60 fps in the
+  editor, 52 in the simulation
+- Honeycomb and kagome end in a parallel border, with the holes where they fall: there is no
+  choice of the outline (a hexagon, a circle...), and copies can't be removed one by one
+- `scenes/crystal.scene` is an example: a photonic crystal that reflects a beam
+- `screenshot.sh` shows the fps of the first frames, it is not a measure. Use `frame_times.sh`
+
 ## Speed
 
 Ryzen 7 5700U, 8 threads, obstacles scene, 60 fps target, window of 1280 x 800:
@@ -185,7 +203,7 @@ Results must be identical with any number of threads; the tests check it.
 
 ## Check scripts, in `tools`
 
-- `editor_checks.sh`: the editor with scripted mouse and keyboard, 250 checks
+- `editor_checks.sh`: the editor with scripted mouse and keyboard, 266 checks
 - `screenshot.sh NAME [options]`: image of the window with the interface
 - `frame_times.sh [COMMIT]`: time of each part of a frame at 1024 and 2048, 2D and 3D
 - `compare_images.sh COMMIT`: same moments drawn by a commit and by the current source

@@ -87,9 +87,87 @@ Vector2 curveDerivative(const Curve* curve, double t) {
     return {};
 }
 
+int repeaterPlaceCount(const Repeater* repeater) {
+    return (int)(repeater->count * (repeater->row_count > 1 ? repeater->row_count : 1));
+}
+
+bool repeaterOffset(const Repeater* repeater, int copy, Vector2* offset, bool is_exact) {
+    const int column = copy % (int)repeater->count, row = copy / (int)repeater->count;
+    const double place = repeater->pattern != PATTERN_GRID && row % 2 == 1 ? column + 0.5 : column;
+    *offset = {place * repeater->step.x + row * repeater->row_step.x, place * repeater->step.y + row * repeater->row_step.y};
+    if (repeater->disorder > 0.0 && copy > 0 && !is_exact) {
+        // Only depends on the column and the row, so that more copies don't move the others.
+        // Uniform in a disc
+        uint64_t state = (uint64_t)repeater->seed * 0x9E3779B97F4A7C15u + ((uint64_t)row << 32 | (uint64_t)column);
+        double random[2];
+        for (double& value : random) {
+            state += 0x9E3779B97F4A7C15u;
+            uint64_t mixed = (state ^ state >> 30) * 0xBF58476D1CE4E5B9u;
+            mixed = (mixed ^ mixed >> 27) * 0x94D049BB133111EBu;
+            value = (double)((mixed ^ mixed >> 31) >> 11) / 9007199254740992.0;
+        }
+        const double distance = repeater->disorder * hypot(repeater->step.x, repeater->step.y) * sqrt(random[0]);
+        offset->x += distance * cos(2.0 * M_PI * random[1]);
+        offset->y += distance * sin(2.0 * M_PI * random[1]);
+    }
+    // In the coordinates of the triangular lattice, whose second axis goes to the upper right
+    const int diagonal = column - row / 2;
+    if (repeater->pattern == PATTERN_HONEYCOMB) return ((diagonal - row) % 3 + 3) % 3 != 1;
+    if (repeater->pattern == PATTERN_KAGOME) return diagonal % 2 == 0 || row % 2 == 0;
+    return true;
+}
+
+int repeaterCopyCount(const Repeater* repeater) {
+    int count = 0;
+    Vector2 offset;
+    for (int copy = 0; copy < repeaterPlaceCount(repeater); copy++) count += repeaterOffset(repeater, copy, &offset, true);
+    return count;
+}
+
+Vector2 repeaterCenter(const Repeater* repeater) {
+    const bool has_rows = repeater->row_count > 1;
+    const double columns = 0.5 * (double)(repeater->count - 1) + (has_rows && repeater->pattern != PATTERN_GRID ? 0.25 : 0.0);
+    const double rows = has_rows ? 0.5 * (double)(repeater->row_count - 1) : 0.0;
+    return {columns * repeater->step.x + rows * repeater->row_step.x, columns * repeater->step.y + rows * repeater->row_step.y};
+}
+
+void repeaterBounds(const Repeater* repeater, double rotation, Vector2* low, Vector2* high) {
+    const double c = cos(rotation * RADIANS_PER_DEGREE), d = sin(rotation * RADIANS_PER_DEGREE);
+    *low = *high = {0.0, 0.0};
+    for (int copy = 1; copy < repeaterPlaceCount(repeater); copy++) {
+        Vector2 offset;
+        if (!repeaterOffset(repeater, copy, &offset)) continue;
+        const double x = c * offset.x + d * offset.y, y = c * offset.y - d * offset.x;
+        *low = {fmin(low->x, x), fmin(low->y, y)};
+        *high = {fmax(high->x, x), fmax(high->y, y)};
+    }
+}
+
+void repeaterSetStep(Repeater* repeater, Vector2 step) {
+    const Vector2 before = repeater->step, row = repeater->row_step;
+    const double square = before.x * before.x + before.y * before.y;
+    if (square > 0.0) {
+        const double c = (step.x * before.x + step.y * before.y) / square, d = (step.y * before.x - step.x * before.y) / square;
+        repeater->row_step = {c * row.x - d * row.y, d * row.x + c * row.y};
+    }
+    repeater->step = step;
+}
+
+Vector2 repeaterRegularRowStep(const Repeater* repeater) {
+    const double height = repeater->pattern == PATTERN_GRID ? 1.0 : 0.5 * sqrt(3.0);
+    return {-height * repeater->step.y, height * repeater->step.x};
+}
+
 static bool repeaterValidate(const Repeater* repeater, const char* object, int number, char* error, size_t error_size) {
-    if (repeater->count >= 1 && repeater->count <= MAX_COPIES && isfinite(repeater->step.x) && isfinite(repeater->step.y)
-        && (repeater->count == 1 || hypot(repeater->step.x, repeater->step.y) > 1e-6)) return true;
+    const bool has_rows = repeater->row_count > 1;
+    if (repeater->count >= (has_rows ? 2 : 1) && repeater->count <= MAX_COPIES && isfinite(repeater->step.x) && isfinite(repeater->step.y)
+        && (repeater->count == 1 || hypot(repeater->step.x, repeater->step.y) > 1e-6)) {
+        const bool has_valid_rows = repeater->row_count >= 0 && (!has_rows || (repeater->row_count <= MAX_COPIES / repeater->count
+            && isfinite(repeater->row_step.x) && isfinite(repeater->row_step.y) && hypot(repeater->row_step.x, repeater->row_step.y) > 1e-6));
+        if (has_valid_rows && repeater->pattern >= PATTERN_GRID && repeater->pattern <= PATTERN_KAGOME && repeater->disorder >= 0.0 && repeater->disorder <= 1.0) return true;
+        snprintf(error, error_size, "the rows of the repeater of %s %d need a distance, a disorder from 0 to 1, and no more than %d places in total", object, number, MAX_COPIES);
+        return false;
+    }
     snprintf(error, error_size, "the repeater of %s %d needs a distance and from 1 to %d copies", object, number, MAX_COPIES);
     return false;
 }
@@ -135,9 +213,11 @@ bool sceneValidate(const Scene* scene, char* error, size_t error_size) {
         snprintf(error, error_size, "periodic boundaries must be used in both opposite edges");
         return false;
     }
+    int total_copies = 0;
     for (int i = 0; i < scene->pulse_count; i++) {
         const Pulse* pulse = &scene->pulses[i];
         if (!repeaterValidate(&pulse->repeater, "pulse", i + 1, error, error_size)) return false;
+        total_copies += repeaterPlaceCount(&pulse->repeater);
         if (!(pulse->angular_frequency >= 0.0 && isfinite(pulse->angular_frequency) && isfinite(pulse->direction))) {
             snprintf(error, error_size, "beam %d needs a positive frequency", i + 1);
             return false;
@@ -154,6 +234,11 @@ bool sceneValidate(const Scene* scene, char* error, size_t error_size) {
             return false;
         }
         if (!repeaterValidate(&shape->repeater, "shape", i + 1, error, error_size)) return false;
+        total_copies += repeaterPlaceCount(&shape->repeater);
+        if (total_copies > MAX_TOTAL_COPIES) {
+            snprintf(error, error_size, "all the repeaters together have more than %d places", MAX_TOTAL_COPIES);
+            return false;
+        }
         // The fastest one limits the time step of everything
         if (shape->type == SHAPE_LENS && !(shape->wave_speed >= 1e-3 * scene->wave_speed && shape->wave_speed <= 10.0 * scene->wave_speed)) {
             snprintf(error, error_size, "the wave speed of lens %d must be between 0.001 and 10 times the one outside", i + 1);
@@ -163,7 +248,8 @@ bool sceneValidate(const Scene* scene, char* error, size_t error_size) {
             snprintf(error, error_size, "the slope ratio of lens %d must be between 0.01 and 100", i + 1);
             return false;
         }
-        const Vector2 last_copy = {(double)(shape->repeater.count - 1) * shape->repeater.step.x, (double)(shape->repeater.count - 1) * shape->repeater.step.y};
+        Vector2 first_offset, last_offset; // corners of the box of all of them
+        repeaterBounds(&shape->repeater, 0.0, &first_offset, &last_offset);
         if (shape->form == FORM_RECTANGLE) {
             const Curve* sides = &scene->curves[shape->first_curve];
             bool is_rectangle = shape->curve_count == 4;
@@ -215,8 +301,8 @@ bool sceneValidate(const Scene* scene, char* error, size_t error_size) {
             }
             for (int k = 0; k <= 16; k++) {
                 Vector2 point = curveEvaluate(curve, curve->t_start + (curve->t_end - curve->t_start) * k / 16.0);
-                if (fabs(point.x) <= max_coordinate && fabs(point.y) <= max_coordinate && fabs(point.x + last_copy.x) <= max_coordinate
-                    && fabs(point.y + last_copy.y) <= max_coordinate) continue; // false for NaN
+                if (point.x + first_offset.x >= -max_coordinate && point.y + first_offset.y >= -max_coordinate && point.x + last_offset.x <= max_coordinate
+                    && point.y + last_offset.y <= max_coordinate) continue; // false for NaN
                 snprintf(error, error_size, "curve %d of shape %d is too far from the domain", j + 1, i + 1);
                 return false;
             }
@@ -508,8 +594,8 @@ void sceneRotateAndScaleShape(Scene* scene, int shape_index, Vector2 center, dou
     Shape* shape = &scene->shapes[shape_index];
     const double c = scale * cos(rotation * RADIANS_PER_DEGREE), d = scale * sin(rotation * RADIANS_PER_DEGREE);
     if (shape->form == FORM_FREE && !sceneIsEllipse(scene, shape_index)) shape->rotation = remainder(shape->rotation + rotation, 360.0);
-    const Vector2 step = shape->repeater.step;
-    shape->repeater.step = {c * step.x - d * step.y, d * step.x + c * step.y};
+    Vector2* const steps[2] = {&shape->repeater.step, &shape->repeater.row_step};
+    for (Vector2* step : steps) *step = {c * step->x - d * step->y, d * step->x + c * step->y};
     for (int i = 0; i < shape->curve_count; i++) {
         Curve* curve = &scene->curves[shape->first_curve + i];
         if (curve->type == CURVE_CUSTOM) continue;
@@ -556,8 +642,8 @@ void sceneRotateAndScaleItems(Scene* scene, SceneItems items, Vector2 center, do
         pulse->center = {center.x + c * x - d * y, center.y + d * x + c * y};
         pulse->radius *= scale;
         if (pulse->angular_frequency > 0.0 && rotation != 0.0) pulse->direction = remainder(pulse->direction + rotation, 360.0);
-        const Vector2 step = pulse->repeater.step;
-        pulse->repeater.step = {c * step.x - d * step.y, d * step.x + c * step.y};
+        Vector2* const steps[2] = {&pulse->repeater.step, &pulse->repeater.row_step};
+        for (Vector2* step : steps) *step = {c * step->x - d * step->y, d * step->x + c * step->y};
     }
 }
 
@@ -569,8 +655,8 @@ Repeater sceneGetRepeater(const Scene* scene, SceneItems item) {
 void sceneSetRepeater(Scene* scene, SceneItems item, Repeater repeater) {
     Repeater* current = item.shapes ? &scene->shapes[__builtin_ctzll(item.shapes)].repeater : &scene->pulses[__builtin_ctzll(item.pulses)].repeater;
     if (repeater.count <= 1) repeater = {{0.0, 0.0}, 1};
-    const double before = 0.5 * (double)(current->count - 1), after = 0.5 * (double)(repeater.count - 1);
-    sceneTranslateItems(scene, item, {before * current->step.x - after * repeater.step.x, before * current->step.y - after * repeater.step.y});
+    const Vector2 before = repeaterCenter(current), after = repeaterCenter(&repeater);
+    sceneTranslateItems(scene, item, {before.x - after.x, before.y - after.y});
     *current = repeater;
 }
 
@@ -592,37 +678,34 @@ void sceneRemoveItems(Scene* scene, SceneItems items) {
     }
 }
 
-void sceneItemsBounds(const Scene* scene, SceneItems items, Vector2* low, Vector2* high, double rotation) {
+void sceneItemsBounds(const Scene* scene, SceneItems items, Vector2* low, Vector2* high, double rotation, bool is_only_first) {
     const double c = cos(rotation * RADIANS_PER_DEGREE), d = sin(rotation * RADIANS_PER_DEGREE);
     *low = {INFINITY, INFINITY};
     *high = {-INFINITY, -INFINITY};
     for (int i = 0; i < scene->shape_count; i++) {
         const Shape* shape = &scene->shapes[i];
-        for (int j = 0; j < shape->curve_count && (items.shapes >> i & 1); j++) {
+        if (!(items.shapes >> i & 1)) continue;
+        Vector2 first_offset = {}, last_offset = {};
+        if (!is_only_first) repeaterBounds(&shape->repeater, rotation, &first_offset, &last_offset);
+        for (int j = 0; j < shape->curve_count; j++) {
             const Curve* curve = &scene->curves[shape->first_curve + j];
             const int segment_count = 32;
             for (int k = 0; k <= segment_count; k++) {
                 const Vector2 point = curveEvaluate(curve, curve->t_start + (curve->t_end - curve->t_start) * k / segment_count);
-                const double copies = (double)(shape->repeater.count - 1);
-                const Vector2 ends[2] = {point, {point.x + copies * shape->repeater.step.x, point.y + copies * shape->repeater.step.y}};
-                for (Vector2 end : ends) {
-                    const double x = c * end.x + d * end.y, y = c * end.y - d * end.x;
-                    *low = {fmin(low->x, x), fmin(low->y, y)};
-                    *high = {fmax(high->x, x), fmax(high->y, y)};
-                }
+                const double x = c * point.x + d * point.y, y = c * point.y - d * point.x;
+                *low = {fmin(low->x, x + first_offset.x), fmin(low->y, y + first_offset.y)};
+                *high = {fmax(high->x, x + last_offset.x), fmax(high->y, y + last_offset.y)};
             }
         }
     }
     for (int i = 0; i < scene->pulse_count; i++) {
         if (!(items.pulses >> i & 1)) continue;
         const Pulse* pulse = &scene->pulses[i];
-        const double copies = (double)(pulse->repeater.count - 1);
-        const Vector2 ends[2] = {pulse->center, {pulse->center.x + copies * pulse->repeater.step.x, pulse->center.y + copies * pulse->repeater.step.y}};
-        for (Vector2 end : ends) {
-            const double x = c * end.x + d * end.y, y = c * end.y - d * end.x;
-            *low = {fmin(low->x, x - pulse->radius), fmin(low->y, y - pulse->radius)};
-            *high = {fmax(high->x, x + pulse->radius), fmax(high->y, y + pulse->radius)};
-        }
+        Vector2 first_offset = {}, last_offset = {};
+        if (!is_only_first) repeaterBounds(&pulse->repeater, rotation, &first_offset, &last_offset);
+        const double x = c * pulse->center.x + d * pulse->center.y, y = c * pulse->center.y - d * pulse->center.x;
+        *low = {fmin(low->x, x + first_offset.x - pulse->radius), fmin(low->y, y + first_offset.y - pulse->radius)};
+        *high = {fmax(high->x, x + last_offset.x + pulse->radius), fmax(high->y, y + last_offset.y + pulse->radius)};
     }
 }
 

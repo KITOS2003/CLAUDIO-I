@@ -63,7 +63,7 @@ size_t simulationArenaSize(int cells_per_side, int max_thread_count) {
 
 size_t simulationScratchSize(int cells_per_side) {
     size_t cells = (size_t)(cells_per_side + 2) * (cells_per_side + 2);
-    return cells * 232 + 64 * 1024 * 1024;
+    return cells * 232 + 256 * 1024 * 1024; // the second part is for the curves, that can have many copies
 }
 
 // Forces between the centers of four neighboring cells where the boundary of a lens
@@ -313,6 +313,11 @@ static void computeCellFluxes(CellFluxes* fluxes, const Scene* scene, const CutC
     }
 }
 
+struct PulseCopy {
+    Vector2 center;
+    int pulse;
+};
+
 struct PrepareTask {
     Simulation* simulation;
     MemoryArena* arena; // of the simulation, only used by thread 0
@@ -329,6 +334,8 @@ struct PrepareTask {
     double* spare_mass; // only in cells with fluid
     uint8_t* row_lacks_mass;
     int* row_first_source;
+    PulseCopy* near_pulses; // pulse_copy_count for each thread
+    int pulse_copy_count;
 
     // Rows still to do in each part, see threadPoolNextItems
     int next_cleared, next_classified, next_weighed, next_counted, next_written;
@@ -509,6 +516,7 @@ static void prepareTask(ThreadPool* pool, int thread_index, int, void* data) {
     const double inverse_cell_size = 1.0 / simulation->cell_size;
     const double stiffness_factor = scene->wave_speed * scene->wave_speed * inverse_cell_size * inverse_cell_size;
     double max_stiffness = 0.0, max_damping = 0.0;
+    PulseCopy* near_pulses = task->near_pulses + (size_t)thread_index * task->pulse_copy_count;
     while (threadPoolNextItems(&task->next_written, n, rows_per_group, &first_row, &last_row)) {
         for (int row = first_row; row < last_row; row++) {
             // Where to write the next one of each
@@ -516,20 +524,29 @@ static void prepareTask(ThreadPool* pool, int thread_index, int, void* data) {
             CellRun* fluid_run = simulation->fluid_runs + simulation->row_first_fluid_run[row + 1] - 1;
             IrregularCell* irregular = simulation->irregular_cells + simulation->row_first_irregular[row + 1];
             int source_index = task->row_first_source[row + 1];
+            // The copies of the pulses that reach this row
+            const double y = -1.0 + (row + 0.5) * simulation->cell_size, max_distance = 10.5; // in radii. The exponential is 0 there, with float
+            int near_count = 0;
+            for (int i = 0; i < scene->pulse_count; i++) {
+                const Pulse* pulse = &scene->pulses[i];
+                for (int copy = 0; copy < repeaterPlaceCount(&pulse->repeater) && pulse->angular_frequency == 0.0; copy++) {
+                    Vector2 offset;
+                    if (!repeaterOffset(&pulse->repeater, copy, &offset) || fabs(y - (pulse->center.y + offset.y)) > max_distance * pulse->radius) continue;
+                    near_pulses[near_count++] = {{pulse->center.x + offset.x, pulse->center.y + offset.y}, i};
+                }
+            }
             for (int column = 0; column < n; column++) {
                 int cell = (row + 1) * stride + column + 1;
                 if (states[cell] != CELL_FLUID) continue;
                 if (states[cell - 1] != CELL_FLUID) (++fluid_run)->first_cell = cell;
                 fluid_run->cell_count++;
 
-                double x = -1.0 + (column + 0.5) * simulation->cell_size, y = -1.0 + (row + 0.5) * simulation->cell_size;
-                for (int i = 0; i < scene->pulse_count; i++) {
-                    const Pulse* pulse = &scene->pulses[i];
-                    if (pulse->angular_frequency > 0.0) continue;
-                    for (int copy = 0; copy < pulse->repeater.count; copy++) {
-                        double dx = x - (pulse->center.x + copy * pulse->repeater.step.x), dy = y - (pulse->center.y + copy * pulse->repeater.step.y);
-                        simulation->fields.displacement[cell] += pulse->height * exp(-(dx * dx + dy * dy) / (pulse->radius * pulse->radius));
-                    }
+                const double x = -1.0 + (column + 0.5) * simulation->cell_size;
+                for (int i = 0; i < near_count; i++) {
+                    const Pulse* pulse = &scene->pulses[near_pulses[i].pulse];
+                    const double dx = x - near_pulses[i].center.x, dy = y - near_pulses[i].center.y;
+                    if (fabs(dx) > max_distance * pulse->radius) continue;
+                    simulation->fields.displacement[cell] += pulse->height * exp(-(dx * dx + dy * dy) / (pulse->radius * pulse->radius));
                 }
 
                 if (!is_irregular[cell]) {
@@ -669,6 +686,8 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
     }
     task->row_lacks_mass = memoryArenaPushArray<uint8_t>(scratch, n + 2);
     task->row_first_source = memoryArenaPushArray<int>(scratch, n + 2);
+    for (int i = 0; i < scene->pulse_count; i++) task->pulse_copy_count += repeaterPlaceCount(&scene->pulses[i].repeater);
+    task->near_pulses = memoryArenaPushArray<PulseCopy>(scratch, (size_t)thread_count * task->pulse_copy_count);
     simulation->row_first_fluid_run = memoryArenaPushArray<int>(arena, n + 2);
     simulation->row_first_run = memoryArenaPushArray<int>(arena, n + 2);
     simulation->row_first_irregular = memoryArenaPushArray<int>(arena, n + 2);
@@ -703,8 +722,10 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
                 const Pulse* pulse = &scene->pulses[i];
                 if (pulse->angular_frequency == 0.0) continue;
                 const double c = cos(pulse->direction * M_PI / 180.0), s = sin(pulse->direction * M_PI / 180.0);
-                for (int copy = 0; copy < pulse->repeater.count; copy++) {
-                    const Vector2 center = {pulse->center.x + copy * pulse->repeater.step.x, pulse->center.y + copy * pulse->repeater.step.y};
+                for (int copy = 0; copy < repeaterPlaceCount(&pulse->repeater); copy++) {
+                    Vector2 offset;
+                    if (!repeaterOffset(&pulse->repeater, copy, &offset)) continue;
+                    const Vector2 center = {pulse->center.x + offset.x, pulse->center.y + offset.y};
                     // The wavelength is the one of the medium in its center
                     double wave_speed = scene->wave_speed;
                     const int center_column = (int)floor((center.x + 1.0) / simulation->cell_size), center_row = (int)floor((center.y + 1.0) / simulation->cell_size);

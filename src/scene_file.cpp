@@ -12,6 +12,7 @@
 static const char* const BOUNDARY_TYPE_KEYWORDS[] = {"dirichlet", "neumann", "absorbing", "periodic"}; // indexed by BoundaryType
 static const char* const SHAPE_TYPE_KEYWORDS[] = {"obstacle", "container", "lens"};                           // indexed by ShapeType
 static const char* const SHAPE_FORM_KEYWORDS[] = {"", "rectangle", "circle", "mirror", "biconvex"}; // by ShapeForm
+static const char* const PATTERN_KEYWORDS[] = {"grid", "triangular", "honeycomb", "kagome"}; // indexed by RepeaterPattern
 
 // The numbers of a curve are its parameters and then, if it has one, its range
 struct CurveFormat {
@@ -100,6 +101,12 @@ bool sceneFileLoad(Scene* scene, const char* path, MemoryArena* scratch, char* e
         } else if (strcmp(keyword, "repeat") == 0) {
             first_number = 1;
             min_numbers = max_numbers = 3;
+        } else if (strcmp(keyword, "rows") == 0) {
+            first_number = 2;
+            min_numbers = max_numbers = 3;
+        } else if (strcmp(keyword, "disorder") == 0) {
+            first_number = 1;
+            min_numbers = max_numbers = 2;
         } else if (strcmp(keyword, "pulse") == 0) {
             first_number = 1;
             min_numbers = max_numbers = 4;
@@ -188,6 +195,26 @@ bool sceneFileLoad(Scene* scene, const char* path, MemoryArena* scratch, char* e
             if (!repeater) snprintf(message, sizeof(message), "'repeat' must come after a pulse or a shape");
             else if (!(numbers[0] >= 1.0 && numbers[0] <= MAX_COPIES) || numbers[0] != floor(numbers[0])) snprintf(message, sizeof(message), "there can be from 1 to %d copies", MAX_COPIES);
             else *repeater = {{numbers[1], numbers[2]}, (int64_t)numbers[0]};
+        } else if (strcmp(keyword, "rows") == 0) {
+            int pattern = -1;
+            for (int i = 0; i < (int)ARRAY_COUNT(PATTERN_KEYWORDS); i++) {
+                if (strcmp(words[1], PATTERN_KEYWORDS[i]) == 0) pattern = i;
+            }
+            if (!repeater || repeater->count < 2) snprintf(message, sizeof(message), "'rows' must come after a 'repeat' with several copies");
+            else if (pattern < 0) snprintf(message, sizeof(message), "'%.60s' is not a pattern", words[1]);
+            else if (!(numbers[0] >= 2.0 && numbers[0] <= MAX_COPIES) || numbers[0] != floor(numbers[0])) snprintf(message, sizeof(message), "there can be from 2 to %d rows", MAX_COPIES);
+            else {
+                repeater->row_step = {numbers[1], numbers[2]};
+                repeater->row_count = (int64_t)numbers[0];
+                repeater->pattern = pattern;
+            }
+        } else if (strcmp(keyword, "disorder") == 0) {
+            if (!repeater || repeater->count < 2) snprintf(message, sizeof(message), "'disorder' must come after a 'repeat' with several copies");
+            else if (!(fabs(numbers[1]) <= 1e9) || numbers[1] != floor(numbers[1])) snprintf(message, sizeof(message), "the seed must be a whole number");
+            else {
+                repeater->disorder = numbers[0];
+                repeater->seed = (int64_t)numbers[1];
+            }
         } else if (strcmp(keyword, "edges") == 0) {
             memcpy(loaded->edge_conditions, boundaries, sizeof(boundaries));
             has_edges = true;
@@ -256,6 +283,25 @@ static void writeNumber(FILE* file, double number) {
     fprintf(file, " %s", text);
 }
 
+static void writeRepeater(FILE* file, const char* indentation, const Repeater* repeater) {
+    if (repeater->count <= 1) return;
+    fprintf(file, "%srepeat %d", indentation, (int)repeater->count);
+    writeNumber(file, repeater->step.x);
+    writeNumber(file, repeater->step.y);
+    fputc('\n', file);
+    if (repeater->row_count > 1) {
+        fprintf(file, "%srows %s %d", indentation, PATTERN_KEYWORDS[repeater->pattern], (int)repeater->row_count);
+        writeNumber(file, repeater->row_step.x);
+        writeNumber(file, repeater->row_step.y);
+        fputc('\n', file);
+    }
+    if (repeater->disorder > 0.0) {
+        fprintf(file, "%sdisorder", indentation);
+        writeNumber(file, repeater->disorder);
+        fprintf(file, " %lld\n", (long long)repeater->seed);
+    }
+}
+
 bool sceneFileSave(const Scene* scene, const char* path, char* error, size_t error_size) {
     if (!sceneValidate(scene, error, error_size)) return false;
     for (int i = 0; i < scene->curve_count; i++) {
@@ -298,12 +344,7 @@ bool sceneFileSave(const Scene* scene, const char* path, char* error, size_t err
         fputs(is_beam ? "beam" : "pulse", file);
         for (int j = 0; j < (is_beam ? 6 : 4); j++) writeNumber(file, values[j]);
         fputc('\n', file);
-        if (pulse->repeater.count > 1) {
-            fprintf(file, "repeat %d", (int)pulse->repeater.count);
-            writeNumber(file, pulse->repeater.step.x);
-            writeNumber(file, pulse->repeater.step.y);
-            fputc('\n', file);
-        }
+        writeRepeater(file, "", &pulse->repeater);
     }
     for (int i = 0; i < scene->shape_count; i++) {
         const Shape* shape = &scene->shapes[i];
@@ -318,12 +359,7 @@ bool sceneFileSave(const Scene* scene, const char* path, char* error, size_t err
                 fputc('\n', file);
             }
         }
-        if (shape->repeater.count > 1) {
-            fprintf(file, "    repeat %d", (int)shape->repeater.count);
-            writeNumber(file, shape->repeater.step.x);
-            writeNumber(file, shape->repeater.step.y);
-            fputc('\n', file);
-        }
+        writeRepeater(file, "    ", &shape->repeater);
         if (shape->rotation != 0.0) {
             fputs("    rotated", file);
             writeNumber(file, shape->rotation);

@@ -48,9 +48,9 @@ const int MAX_MATERIAL_CHANGES = MAX_LINE_TRANSITIONS + 1; // and the start of t
 
 // Intersects the boundary with the line where coordinate fixed_axis is equal to
 // fixed_position. The line starts, at minus infinity, in *starts_solid. Returns
-// the number of transitions, or -1 if there are too many. Lenses are not in the
+// the number of transitions, or -1 if there are too many. windings has space for every contour. Lenses are not in the
 // transitions, only in the changes of material. Those are not written if they are null.
-static int intersectLine(const EdgeBuckets* buckets, int fixed_axis, double fixed_position, LineTransition* transitions, bool* starts_solid,
+static int intersectLine(const EdgeBuckets* buckets, int* windings, int fixed_axis, double fixed_position, LineTransition* transitions, bool* starts_solid,
                          MaterialChange* material_changes = nullptr, int* material_change_count = nullptr) {
     struct LineCrossing {
         double position;
@@ -81,7 +81,6 @@ static int intersectLine(const EdgeBuckets* buckets, int fixed_axis, double fixe
         crossings[j] = crossing;
     }
 
-    int windings[MAX_SHAPES * MAX_COPIES];
     memset(windings, 0, buckets->contour_count * sizeof(int));
     // The fluid is inside of any container, if there are, and outside of every obstacle
     int obstacles_inside = 0, containers_inside = 0;
@@ -101,8 +100,15 @@ static int intersectLine(const EdgeBuckets* buckets, int fixed_axis, double fixe
         const LineCrossing* crossing = &crossings[i];
         if (crossing->shape_type == SHAPE_LENS) {
             windings[crossing->contour] += crossing->winding;
-            if (windings[crossing->contour] != 0) lens = crossing->contour > lens ? crossing->contour : lens;
-            while (lens >= 0 && (buckets->lens_materials[lens].density == 0.0 || windings[lens] == 0)) lens--;
+            if (windings[crossing->contour] != 0) {
+                lens = crossing->contour > lens ? crossing->contour : lens;
+            } else if (crossing->contour == lens) {
+                // The next one that contains the position, that has already been crossed
+                lens = -1;
+                for (int j = 0; j < i; j++) {
+                    if (crossings[j].shape_type == SHAPE_LENS && windings[crossings[j].contour] != 0 && crossings[j].contour > lens) lens = crossings[j].contour;
+                }
+            }
             if (!is_solid) material_changes[(*material_change_count)++] = {crossing->position, lens >= 0 ? buckets->lens_materials[lens] : outside};
             continue;
         }
@@ -158,6 +164,7 @@ static void addLineMaterials(const MaterialChange* changes, int change_count, in
 struct TraceTask {
     CutCells* cells;
     const EdgeBuckets* buckets;
+    int* windings;        // contour_count for each thread
     double* line_volumes; // cells_per_side for each thread
     double* line_masses;  // the same, null without lenses
     double* line_stiffnesses; // null if the slope is continuous
@@ -181,6 +188,7 @@ static void traceTask(ThreadPool* pool, int thread_index, int, void* data) {
     const EdgeBuckets* buckets = task->buckets;
     const int n = cells->cells_per_side;
     const int stride = cells->stride;
+    int* windings = task->windings + (size_t)thread_index * buckets->contour_count;
     double* line_volumes = task->line_volumes + (size_t)thread_index * n;
     double* line_masses = task->line_masses ? task->line_masses + (size_t)thread_index * n : nullptr;
     double* line_stiffnesses = task->line_stiffnesses ? task->line_stiffnesses + (size_t)thread_index * n : nullptr;
@@ -218,14 +226,14 @@ static void traceTask(ThreadPool* pool, int thread_index, int, void* data) {
                 int line_start = (line + 1) * fixed_stride + moving_stride; // first cell of the line
 
                 // Faces
-                int count = intersectLine(buckets, fixed_axis, line, transitions, &starts_solid);
+                int count = intersectLine(buckets, windings, fixed_axis, line, transitions, &starts_solid);
                 if (count < 0) count = failTrace(task);
                 addLineCoverage(transitions, count, starts_solid, n, 1.0, cells->aperture[fixed_axis] + line_start, moving_stride);
                 if (line == n) break;
 
                 // Centers
                 {
-                    count = intersectLine(buckets, fixed_axis, line + 0.5, transitions, &starts_solid, line_stiffnesses ? material_changes : nullptr, &material_change_count);
+                    count = intersectLine(buckets, windings, fixed_axis, line + 0.5, transitions, &starts_solid, line_stiffnesses ? material_changes : nullptr, &material_change_count);
                     if (count < 0) count = material_change_count = failTrace(task);
                     int next = 0;
                     bool is_solid = starts_solid;
@@ -285,7 +293,7 @@ static void traceTask(ThreadPool* pool, int thread_index, int, void* data) {
                 for (int i = 0; i < n && line_stiffnesses; i++) line_stiffnesses[i] = cells->stiffness[line_start + i * moving_stride];
                 for (int sample = 0; sample < sample_count; sample++) {
                     double fixed_offset = (sample + 0.5) / sample_count;
-                    count = intersectLine(buckets, fixed_axis, line + fixed_offset, transitions, &starts_solid, line_masses ? material_changes : nullptr, &material_change_count);
+                    count = intersectLine(buckets, windings, fixed_axis, line + fixed_offset, transitions, &starts_solid, line_masses ? material_changes : nullptr, &material_change_count);
                     if (count < 0) count = material_change_count = failTrace(task);
                     if (line_masses) addLineMaterials(material_changes, material_change_count, n, 0.5 / sample_count, line_masses, line_stiffnesses);
                     addLineCoverage(transitions, count, starts_solid, n, 0.5 / sample_count, line_volumes, 1);
@@ -362,7 +370,7 @@ bool cutCellsCompute(CutCells* cells, MemoryArena* arena, ThreadPool* pool, int 
         for (int i = 0; i < scene->shape_count; i++) {
             has_lenses = has_lenses || scene->shapes[i].type == SHAPE_LENS;
             has_slope_jumps = has_slope_jumps || (scene->shapes[i].type == SHAPE_LENS && scene->shapes[i].slope_ratio != 1.0);
-            contour_count += (int)scene->shapes[i].repeater.count;
+            contour_count += repeaterPlaceCount(&scene->shapes[i].repeater);
         }
         if (has_lenses) {
             cells->mass = memoryArenaPushArrayUncleared<double>(arena, cell_count);
@@ -441,14 +449,16 @@ bool cutCellsCompute(CutCells* cells, MemoryArena* arena, ThreadPool* pool, int 
         }
 
         // The other copies
-        const int contour_edge_count = edge_count - first_edge, copy_count = (int)shape->repeater.count;
+        const int contour_edge_count = edge_count - first_edge, copy_count = repeaterPlaceCount(&shape->repeater);
         if (copy_count > 1 && memoryArenaAvailable(arena) < (size_t)contour_edge_count * (copy_count - 1) * sizeof(FlatEdge)) return false;
         for (int copy = 1; copy < copy_count; copy++) {
+            Vector2 copy_offset;
+            if (!repeaterOffset(&shape->repeater, copy, &copy_offset)) continue;
             FlatEdge* copied = memoryArenaPushArray<FlatEdge>(arena, contour_edge_count);
             for (int i = 0; i < contour_edge_count; i++) {
                 copied[i] = edges[first_edge + i];
                 copied[i].contour += copy;
-                const double offset[2] = {copy * shape->repeater.step.x * scale, copy * shape->repeater.step.y * scale};
+                const double offset[2] = {copy_offset.x * scale, copy_offset.y * scale};
                 for (int axis = 0; axis < 2; axis++) {
                     copied[i].start[axis] += offset[axis];
                     copied[i].end[axis] += offset[axis];
@@ -490,10 +500,11 @@ bool cutCellsCompute(CutCells* cells, MemoryArena* arena, ThreadPool* pool, int 
         buckets.bucket_edges[axis] = bucket_edges;
     }
 
-    if (memoryArenaAvailable(arena) < 3 * (size_t)thread_count * n * sizeof(double) + 256) return false;
+    if (memoryArenaAvailable(arena) < (size_t)thread_count * (3 * n * sizeof(double) + buckets.contour_count * sizeof(int)) + 320) return false;
     TraceTask task = {};
     task.cells = cells;
     task.buckets = &buckets;
+    task.windings = memoryArenaPushArray<int>(arena, (size_t)thread_count * buckets.contour_count);
     task.line_volumes = memoryArenaPushArray<double>(arena, (size_t)thread_count * n);
     if (buckets.lens_materials) task.line_masses = memoryArenaPushArray<double>(arena, (size_t)thread_count * n);
     if (cells->stiffness) task.line_stiffnesses = memoryArenaPushArray<double>(arena, (size_t)thread_count * n);
