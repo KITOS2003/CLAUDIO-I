@@ -40,6 +40,8 @@ enum DragType {
     DRAG_HANDLE,
     DRAG_ROTATION,
     DRAG_SCALE,
+    DRAG_SPACING, // of a repeater
+    DRAG_COPY_ROTATION, // of each copy of a repeater in its place
     DRAG_PLACEMENT, // of something new
     DRAG_AREA, // selects what is inside
 };
@@ -106,12 +108,18 @@ struct Interface {
     Scene* clipboard;
     DragType drag;
     int drag_curve, drag_point;
+    int drag_copy; // of a repeater
     bool drag_aligns; // it started with the key of the alignments
     Vector2 drag_start; // position of the mouse in the domain
     Vector2 drag_center; // of the shape that is rotated or scaled
+    double drag_orientation; // before rotating it
+    // The rotation of a group is the one of its first shape since it was selected
+    SceneItems oriented_group;
+    double group_orientation;
     // Up to two things that others are aligned with. They are forgotten when
     // aligned_items is not selected anymore or their indices may have changed.
     bool guides_enabled, alignment_turns;
+    bool was_rotated; // by hand after choosing the references, then alignment_turns doesn't undo it
     SceneItems references[2], aligned_items;
     int reference_count, aligned_shape_count, aligned_pulse_count;
     Vector2 drawn_points[MAX_DRAWN_POINTS];

@@ -10,6 +10,8 @@
 //   boundary <name> dirichlet|neumann|absorbing|periodic [offset amplitude angular_frequency phase]
 //   edges <left> <right> <bottom> <top>                  names of boundaries
 //   pulse <x> <y> <radius> <height>
+//   repeat <copies> <step_x> <step_y>                    of the previous pulse or shape
+//   rotated <degrees>                                    of the previous shape, for the editor. The curves already are
 //   shape obstacle|container [rectangle|circle]          followed by its curves:
 //     line      <boundary> <x0> <y0> <x1> <y1>
 //     quadratic <boundary> <x0> <y0> ... <x2> <y2>       Bezier control points

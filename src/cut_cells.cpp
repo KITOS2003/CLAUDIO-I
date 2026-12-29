@@ -11,8 +11,9 @@
 
 struct FlatEdge {
     double start[2], end[2]; // in cells, the domain goes from 0 to cells_per_side
-    int shape;
+    int contour; // every copy of a shape is a different one
     int boundary_condition;
+    bool is_container;
 };
 
 struct LineTransition {
@@ -22,9 +23,10 @@ struct LineTransition {
 };
 
 struct EdgeBuckets {
-    const Scene* scene;
     const FlatEdge* edges;
     int cells_per_side;
+    int contour_count;
+    bool has_containers;
     int* bucket_start[2]; // edges touching each column [0] or row [1] of cells
     int* bucket_edges[2];
 };
@@ -37,7 +39,8 @@ const int MAX_LINE_TRANSITIONS = 1024;
 static int intersectLine(const EdgeBuckets* buckets, int fixed_axis, double fixed_position, LineTransition* transitions, bool* starts_solid) {
     struct LineCrossing {
         double position;
-        int shape, boundary_condition, winding;
+        int contour, boundary_condition, winding;
+        bool is_container;
     };
     LineCrossing crossings[MAX_LINE_TRANSITIONS];
     int crossing_count = 0;
@@ -53,7 +56,8 @@ static int intersectLine(const EdgeBuckets* buckets, int fixed_axis, double fixe
         double t = (fixed_position - start) / (end - start);
         LineCrossing crossing;
         crossing.position = edge->start[moving_axis] + t * (edge->end[moving_axis] - edge->start[moving_axis]);
-        crossing.shape = edge->shape;
+        crossing.contour = edge->contour;
+        crossing.is_container = edge->is_container;
         crossing.boundary_condition = edge->boundary_condition;
         crossing.winding = end > start ? 1 : -1;
         int j = crossing_count++;
@@ -61,21 +65,21 @@ static int intersectLine(const EdgeBuckets* buckets, int fixed_axis, double fixe
         crossings[j] = crossing;
     }
 
-    int windings[MAX_SHAPES] = {};
+    int windings[MAX_SHAPES * MAX_COPIES];
+    memset(windings, 0, buckets->contour_count * sizeof(int));
     // The fluid is inside of any container, if there are, and outside of every obstacle
     int obstacles_inside = 0, containers_inside = 0;
-    bool has_containers = false;
-    for (int i = 0; i < buckets->scene->shape_count; i++) has_containers = has_containers || buckets->scene->shapes[i].type == SHAPE_CONTAINER;
+    const bool has_containers = buckets->has_containers;
     bool is_solid = has_containers;
     *starts_solid = is_solid;
 
     int transition_count = 0;
     for (int i = 0; i < crossing_count; i++) {
         const LineCrossing* crossing = &crossings[i];
-        int* inside_count = buckets->scene->shapes[crossing->shape].type == SHAPE_CONTAINER ? &containers_inside : &obstacles_inside;
-        *inside_count -= windings[crossing->shape] != 0;
-        windings[crossing->shape] += crossing->winding;
-        *inside_count += windings[crossing->shape] != 0;
+        int* inside_count = crossing->is_container ? &containers_inside : &obstacles_inside;
+        *inside_count -= windings[crossing->contour] != 0;
+        windings[crossing->contour] += crossing->winding;
+        *inside_count += windings[crossing->contour] != 0;
         bool was_solid = is_solid;
         is_solid = obstacles_inside > 0 || (has_containers && containers_inside == 0);
         if (was_solid == is_solid) continue;
@@ -262,7 +266,6 @@ bool cutCellsCompute(CutCells* cells, MemoryArena* arena, ThreadPool* pool, int 
     }
 
     EdgeBuckets buckets = {};
-    buckets.scene = scene;
     buckets.cells_per_side = n;
 
     // Flatten the curves
@@ -270,6 +273,8 @@ bool cutCellsCompute(CutCells* cells, MemoryArena* arena, ThreadPool* pool, int 
     int edge_count = 0;
     for (int shape_index = 0; shape_index < scene->shape_count; shape_index++) {
         const Shape* shape = &scene->shapes[shape_index];
+        buckets.has_containers = buckets.has_containers || shape->type == SHAPE_CONTAINER;
+        const int first_edge = edge_count;
         const double tolerance = 1e-4; // in cells
         const double scale = n * 0.5;
         const Curve* first_curve = &scene->curves[shape->first_curve];
@@ -319,7 +324,8 @@ bool cutCellsCompute(CutCells* cells, MemoryArena* arena, ThreadPool* pool, int 
                 edge->start[1] = (previous.y + 1.0) * scale;
                 edge->end[0] = (interval->end.x + 1.0) * scale;
                 edge->end[1] = (interval->end.y + 1.0) * scale;
-                edge->shape = shape_index;
+                edge->contour = buckets.contour_count;
+                edge->is_container = shape->type == SHAPE_CONTAINER;
                 edge->boundary_condition = curve->boundary_condition;
                 edge_count++;
                 previous = interval->end;
@@ -327,6 +333,24 @@ bool cutCellsCompute(CutCells* cells, MemoryArena* arena, ThreadPool* pool, int 
                 stack_count--;
             }
         }
+
+        // The other copies
+        const int contour_edge_count = edge_count - first_edge, copy_count = (int)shape->repeater.count;
+        if (copy_count > 1 && memoryArenaAvailable(arena) < (size_t)contour_edge_count * (copy_count - 1) * sizeof(FlatEdge)) return false;
+        for (int copy = 1; copy < copy_count; copy++) {
+            FlatEdge* copied = memoryArenaPushArray<FlatEdge>(arena, contour_edge_count);
+            for (int i = 0; i < contour_edge_count; i++) {
+                copied[i] = edges[first_edge + i];
+                copied[i].contour += copy;
+                const double offset[2] = {copy * shape->repeater.step.x * scale, copy * shape->repeater.step.y * scale};
+                for (int axis = 0; axis < 2; axis++) {
+                    copied[i].start[axis] += offset[axis];
+                    copied[i].end[axis] += offset[axis];
+                }
+            }
+            edge_count += contour_edge_count;
+        }
+        buckets.contour_count += copy_count;
     }
     buckets.edges = edges;
 

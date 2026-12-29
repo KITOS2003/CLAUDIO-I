@@ -64,6 +64,44 @@ Fifth round, done (`src/alignment.cpp`):
 - It is only done once: moving a reference later doesn't move the rest. Permanent
   links were left for when they are missed
 
+Sixth round, done:
+
+- Repeaters: equidistant copies of a shape or a pulse along a line, from the right click
+  menu. It is still one object with a `Repeater` (step and count, `repeat` in the files),
+  expanded when the curves are flattened, drawn and picked. Changing the number, distance
+  or direction keeps the center of the set. For alignments it has two axes, along the
+  copies and across, through that center
+- Only one dimension and one object for now. The user may ask for two dimensions later
+
+Seventh round, done:
+
+- With references chosen (A), the green circle rotates the selection around its center or
+  vertex, so it keeps its place, until an axis is parallel to one of the references, points to
+  it or is halfway between two (`alignmentRotation`). Alt: freely, Shift: steps of 15 degrees
+  from the reference. The panel has the rotation too. After rotating by hand
+  "Turn to be parallel" is off until other references are chosen (`was_rotated`)
+- Setting "Direction" in the panel turns the shape too when that checkbox is on. Before, it was
+  only while dragging, and an ellipse at 0 degrees from the reference stayed tilted
+- The sliders of angles go in steps of 5 degrees with the mouse, typed values are exact
+
+Eighth round, done:
+
+- The handles to rotate and resize, and the center of the rotation, belong to a box that turns
+  with the shape (`alignmentOrientation`). Before, the handle went back over the shape every time.
+  Drawn shapes, blobs and mirrors remember their angle (`rotation` of `Shape`, `rotated` in the
+  files) and have it in the panel. Groups only while they are selected
+- Shift goes to multiples of 15 degrees of the whole angle, and the guides stop at every 90
+
+Ninth round, done:
+
+- Repeaters have a violet handle over the first copy that rotates every copy in its place
+  (`sceneRotateCopies`), and stops along or across their line
+- Editing a repeater without A only aligns it with itself and with what was marked with A, nothing
+  else (the user found the other options confusing). The first copy: its previous line, along and
+  across (`alignmentSnapBase`). The orange handle: the previous direction and the axes of the first
+  copy, and the last copy and the center go to the reference (`alignmentSnapStep`)
+- Dragged from another copy, or with A, a repeater is aligned by its center like any other thing
+
 Without decision: mirrors can be deformed by their corners, like rectangles before.
 
 ## Speed
@@ -98,7 +136,7 @@ Results must be identical with any number of threads; the tests check it.
 
 ## Check scripts, in `tools`
 
-- `editor_checks.sh`: the editor with scripted mouse and keyboard, 160 checks
+- `editor_checks.sh`: the editor with scripted mouse and keyboard, 217 checks
 - `screenshot.sh NAME [options]`: image of the window with the interface
 - `frame_times.sh [COMMIT]`: time of each part of a frame at 1024 and 2048, 2D and 3D
 - `compare_images.sh COMMIT`: same moments drawn by a commit and by the current source

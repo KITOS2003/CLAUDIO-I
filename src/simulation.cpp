@@ -378,8 +378,10 @@ static void prepareTask(ThreadPool* pool, int thread_index, int, void* data) {
                 double x = -1.0 + (column + 0.5) * simulation->cell_size, y = -1.0 + (row + 0.5) * simulation->cell_size;
                 for (int i = 0; i < scene->pulse_count; i++) {
                     const Pulse* pulse = &scene->pulses[i];
-                    double dx = x - pulse->center.x, dy = y - pulse->center.y;
-                    simulation->fields.displacement[cell] += pulse->height * exp(-(dx * dx + dy * dy) / (pulse->radius * pulse->radius));
+                    for (int copy = 0; copy < pulse->repeater.count; copy++) {
+                        double dx = x - (pulse->center.x + copy * pulse->repeater.step.x), dy = y - (pulse->center.y + copy * pulse->repeater.step.y);
+                        simulation->fields.displacement[cell] += pulse->height * exp(-(dx * dx + dy * dy) / (pulse->radius * pulse->radius));
+                    }
                 }
 
                 if (!is_irregular[cell]) {

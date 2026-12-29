@@ -87,6 +87,13 @@ Vector2 curveDerivative(const Curve* curve, double t) {
     return {};
 }
 
+static bool repeaterValidate(const Repeater* repeater, const char* object, int number, char* error, size_t error_size) {
+    if (repeater->count >= 1 && repeater->count <= MAX_COPIES && isfinite(repeater->step.x) && isfinite(repeater->step.y)
+        && (repeater->count == 1 || hypot(repeater->step.x, repeater->step.y) > 1e-6)) return true;
+    snprintf(error, error_size, "the repeater of %s %d needs a distance and from 1 to %d copies", object, number, MAX_COPIES);
+    return false;
+}
+
 bool sceneValidate(const Scene* scene, char* error, size_t error_size) {
     const double max_coordinate = 10.0; // far outside of the domain curves only waste memory
     if (!(scene->wave_speed >= 1e-3 && scene->wave_speed <= 1e3)) {
@@ -130,6 +137,7 @@ bool sceneValidate(const Scene* scene, char* error, size_t error_size) {
     }
     for (int i = 0; i < scene->pulse_count; i++) {
         const Pulse* pulse = &scene->pulses[i];
+        if (!repeaterValidate(&pulse->repeater, "pulse", i + 1, error, error_size)) return false;
         if (pulse->radius > 0.0 && isfinite(pulse->radius) && isfinite(pulse->height) && isfinite(pulse->center.x) && isfinite(pulse->center.y)) continue;
         snprintf(error, error_size, "pulse %d needs a positive radius", i + 1);
         return false;
@@ -141,6 +149,8 @@ bool sceneValidate(const Scene* scene, char* error, size_t error_size) {
             snprintf(error, error_size, "shape %d has no curves", i + 1);
             return false;
         }
+        if (!repeaterValidate(&shape->repeater, "shape", i + 1, error, error_size)) return false;
+        const Vector2 last_copy = {(double)(shape->repeater.count - 1) * shape->repeater.step.x, (double)(shape->repeater.count - 1) * shape->repeater.step.y};
         if (shape->form == FORM_RECTANGLE) {
             const Curve* sides = &scene->curves[shape->first_curve];
             bool is_rectangle = shape->curve_count == 4;
@@ -184,7 +194,8 @@ bool sceneValidate(const Scene* scene, char* error, size_t error_size) {
             }
             for (int k = 0; k <= 16; k++) {
                 Vector2 point = curveEvaluate(curve, curve->t_start + (curve->t_end - curve->t_start) * k / 16.0);
-                if (fabs(point.x) <= max_coordinate && fabs(point.y) <= max_coordinate) continue; // false for NaN
+                if (fabs(point.x) <= max_coordinate && fabs(point.y) <= max_coordinate && fabs(point.x + last_copy.x) <= max_coordinate
+                    && fabs(point.y + last_copy.y) <= max_coordinate) continue; // false for NaN
                 snprintf(error, error_size, "curve %d of shape %d is too far from the domain", j + 1, i + 1);
                 return false;
             }
@@ -209,7 +220,7 @@ int sceneAddBoundaryCondition(Scene* scene, BoundaryCondition condition) {
 
 void sceneBeginShape(Scene* scene, ShapeType type) {
     if (scene->shape_count == MAX_SHAPES) fatalError("the scene has too many shapes");
-    scene->shapes[scene->shape_count++] = {type, scene->curve_count, 0, FORM_FREE};
+    scene->shapes[scene->shape_count++] = {type, scene->curve_count, 0, FORM_FREE, {{0.0, 0.0}, 1}, 0.0};
 }
 
 void sceneAddCurve(Scene* scene, int boundary_condition, Curve curve) {
@@ -275,17 +286,24 @@ void sceneSetRectangle(Scene* scene, int shape_index, Rectangle rectangle) {
 
 void sceneAddPulse(Scene* scene, Vector2 center, double radius, double height) {
     if (scene->pulse_count == MAX_PULSES) fatalError("the scene has too many pulses");
-    scene->pulses[scene->pulse_count++] = {center, radius, height};
+    scene->pulses[scene->pulse_count++] = {center, radius, height, {{0.0, 0.0}, 1}};
+}
+
+void sceneFreeForm(Scene* scene, int shape_index) {
+    Shape* shape = &scene->shapes[shape_index];
+    if (shape->form == FORM_RECTANGLE) shape->rotation = sceneGetRectangle(scene, shape_index).rotation;
+    else if (sceneIsEllipse(scene, shape_index)) shape->rotation = scene->curves[shape->first_curve].parameters[4];
+    shape->form = FORM_FREE;
 }
 
 void sceneInsertCurve(Scene* scene, int shape_index, int curve_index, Curve curve) {
     if (scene->curve_count == MAX_CURVES) fatalError("the scene has too many curves");
+    sceneFreeForm(scene, shape_index);
     int position = scene->shapes[shape_index].first_curve + curve_index;
     memmove(&scene->curves[position + 1], &scene->curves[position], (scene->curve_count - position) * sizeof(Curve));
     scene->curves[position] = curve;
     scene->curve_count++;
     scene->shapes[shape_index].curve_count++;
-    scene->shapes[shape_index].form = FORM_FREE;
     for (int i = shape_index + 1; i < scene->shape_count; i++) scene->shapes[i].first_curve++;
 }
 
@@ -318,8 +336,11 @@ void sceneTranslateShape(Scene* scene, int shape_index, Vector2 offset) {
 }
 
 void sceneRotateAndScaleShape(Scene* scene, int shape_index, Vector2 center, double rotation, double scale) {
-    const Shape* shape = &scene->shapes[shape_index];
+    Shape* shape = &scene->shapes[shape_index];
     const double c = scale * cos(rotation * RADIANS_PER_DEGREE), d = scale * sin(rotation * RADIANS_PER_DEGREE);
+    if (shape->form != FORM_RECTANGLE && !sceneIsEllipse(scene, shape_index)) shape->rotation = remainder(shape->rotation + rotation, 360.0);
+    const Vector2 step = shape->repeater.step;
+    shape->repeater.step = {c * step.x - d * step.y, d * step.x + c * step.y};
     for (int i = 0; i < shape->curve_count; i++) {
         Curve* curve = &scene->curves[shape->first_curve + i];
         if (curve->type == CURVE_CUSTOM) continue;
@@ -365,7 +386,28 @@ void sceneRotateAndScaleItems(Scene* scene, SceneItems items, Vector2 center, do
         double x = pulse->center.x - center.x, y = pulse->center.y - center.y;
         pulse->center = {center.x + c * x - d * y, center.y + d * x + c * y};
         pulse->radius *= scale;
+        const Vector2 step = pulse->repeater.step;
+        pulse->repeater.step = {c * step.x - d * step.y, d * step.x + c * step.y};
     }
+}
+
+Repeater sceneGetRepeater(const Scene* scene, SceneItems item) {
+    if (item.shapes) return scene->shapes[__builtin_ctzll(item.shapes)].repeater;
+    return scene->pulses[__builtin_ctzll(item.pulses)].repeater;
+}
+
+void sceneSetRepeater(Scene* scene, SceneItems item, Repeater repeater) {
+    Repeater* current = item.shapes ? &scene->shapes[__builtin_ctzll(item.shapes)].repeater : &scene->pulses[__builtin_ctzll(item.pulses)].repeater;
+    if (repeater.count <= 1) repeater = {{0.0, 0.0}, 1};
+    const double before = 0.5 * (double)(current->count - 1), after = 0.5 * (double)(repeater.count - 1);
+    sceneTranslateItems(scene, item, {before * current->step.x - after * repeater.step.x, before * current->step.y - after * repeater.step.y});
+    *current = repeater;
+}
+
+void sceneRotateCopies(Scene* scene, int shape_index, Vector2 center, double rotation) {
+    const Repeater repeater = scene->shapes[shape_index].repeater;
+    sceneRotateAndScaleShape(scene, shape_index, center, rotation, 1.0);
+    scene->shapes[shape_index].repeater = repeater;
 }
 
 void sceneRemoveItems(Scene* scene, SceneItems items) {
@@ -380,7 +422,8 @@ void sceneRemoveItems(Scene* scene, SceneItems items) {
     }
 }
 
-void sceneItemsBounds(const Scene* scene, SceneItems items, Vector2* low, Vector2* high) {
+void sceneItemsBounds(const Scene* scene, SceneItems items, Vector2* low, Vector2* high, double rotation) {
+    const double c = cos(rotation * RADIANS_PER_DEGREE), d = sin(rotation * RADIANS_PER_DEGREE);
     *low = {INFINITY, INFINITY};
     *high = {-INFINITY, -INFINITY};
     for (int i = 0; i < scene->shape_count; i++) {
@@ -389,17 +432,27 @@ void sceneItemsBounds(const Scene* scene, SceneItems items, Vector2* low, Vector
             const Curve* curve = &scene->curves[shape->first_curve + j];
             const int segment_count = 32;
             for (int k = 0; k <= segment_count; k++) {
-                Vector2 point = curveEvaluate(curve, curve->t_start + (curve->t_end - curve->t_start) * k / segment_count);
-                *low = {fmin(low->x, point.x), fmin(low->y, point.y)};
-                *high = {fmax(high->x, point.x), fmax(high->y, point.y)};
+                const Vector2 point = curveEvaluate(curve, curve->t_start + (curve->t_end - curve->t_start) * k / segment_count);
+                const double copies = (double)(shape->repeater.count - 1);
+                const Vector2 ends[2] = {point, {point.x + copies * shape->repeater.step.x, point.y + copies * shape->repeater.step.y}};
+                for (Vector2 end : ends) {
+                    const double x = c * end.x + d * end.y, y = c * end.y - d * end.x;
+                    *low = {fmin(low->x, x), fmin(low->y, y)};
+                    *high = {fmax(high->x, x), fmax(high->y, y)};
+                }
             }
         }
     }
     for (int i = 0; i < scene->pulse_count; i++) {
         if (!(items.pulses >> i & 1)) continue;
         const Pulse* pulse = &scene->pulses[i];
-        *low = {fmin(low->x, pulse->center.x - pulse->radius), fmin(low->y, pulse->center.y - pulse->radius)};
-        *high = {fmax(high->x, pulse->center.x + pulse->radius), fmax(high->y, pulse->center.y + pulse->radius)};
+        const double copies = (double)(pulse->repeater.count - 1);
+        const Vector2 ends[2] = {pulse->center, {pulse->center.x + copies * pulse->repeater.step.x, pulse->center.y + copies * pulse->repeater.step.y}};
+        for (Vector2 end : ends) {
+            const double x = c * end.x + d * end.y, y = c * end.y - d * end.x;
+            *low = {fmin(low->x, x - pulse->radius), fmin(low->y, y - pulse->radius)};
+            *high = {fmax(high->x, x + pulse->radius), fmax(high->y, y + pulse->radius)};
+        }
     }
 }
 
@@ -412,6 +465,8 @@ void sceneCopyItems(Scene* copy, const Scene* scene, SceneItems items) {
         if (!(items.shapes >> i & 1)) continue;
         sceneBeginShape(copy, shape->type);
         copy->shapes[copy->shape_count - 1].form = shape->form;
+        copy->shapes[copy->shape_count - 1].repeater = shape->repeater;
+        copy->shapes[copy->shape_count - 1].rotation = shape->rotation;
         for (int j = 0; j < shape->curve_count; j++) {
             const Curve* curve = &scene->curves[shape->first_curve + j];
             sceneAddCurve(copy, curve->boundary_condition, *curve);
@@ -462,6 +517,8 @@ bool scenePasteItems(Scene* scene, const Scene* copy, Vector2 offset, SceneItems
         pasted->shapes |= (uint64_t)1 << scene->shape_count;
         sceneBeginShape(scene, shape->type);
         scene->shapes[scene->shape_count - 1].form = shape->form;
+        scene->shapes[scene->shape_count - 1].repeater = shape->repeater;
+        scene->shapes[scene->shape_count - 1].rotation = shape->rotation;
         for (int j = 0; j < shape->curve_count; j++) {
             const Curve* curve = &copy->curves[shape->first_curve + j];
             sceneAddCurve(scene, conditions[curve->boundary_condition], *curve);

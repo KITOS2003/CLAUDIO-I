@@ -50,11 +50,19 @@ enum ShapeForm {
     FORM_CIRCLE,    // a whole ellipse with equal radii
 };
 
+// Equidistant copies of an object along a line. The object is the first one.
+struct Repeater {
+    Vector2 step; // from each copy to the next one
+    int64_t count; // 1 if it is not repeated. With 64 bits there is no padding, scenes are compared with memcmp
+};
+
 // Closed contour: every curve starts where the previous one ends.
 struct Shape {
     ShapeType type;
     int first_curve, curve_count;
     ShapeForm form; // the editor keeps it, sceneValidate checks it
+    Repeater repeater;
+    double rotation; // how much it has been rotated, in degrees. Not for rectangles and whole ellipses, that have their own
 };
 
 struct Rectangle {
@@ -65,6 +73,7 @@ struct Rectangle {
 struct Pulse {
     Vector2 center;
     double radius, height;
+    Repeater repeater;
 };
 
 enum DomainEdge { EDGE_LEFT, EDGE_RIGHT, EDGE_BOTTOM, EDGE_TOP };
@@ -73,6 +82,7 @@ const int MAX_BOUNDARY_CONDITIONS = 32;
 const int MAX_SHAPES = 64;
 const int MAX_CURVES = 512;
 const int MAX_PULSES = 16;
+const int MAX_COPIES = 100; // of a repeater
 
 // The domain is the square [-1, 1] x [-1, 1]. Shapes may overlap each other and
 // the edges of the domain. Walls thinner than two cells are not resolved.
@@ -129,14 +139,22 @@ void sceneRotateAndScaleShape(Scene* scene, int shape_index, Vector2 center, dou
 void sceneTranslateItems(Scene* scene, SceneItems items, Vector2 offset);
 void sceneRotateAndScaleItems(Scene* scene, SceneItems items, Vector2 center, double rotation, double scale);
 void sceneRemoveItems(Scene* scene, SceneItems items);
-// Box that contains them. Without items, low is greater than high.
-void sceneItemsBounds(const Scene* scene, SceneItems items, Vector2* low, Vector2* high);
+// Box that contains them. Without items, low is greater than high. With a rotation, in
+// degrees, the axes of the box and the coordinates of its corners are rotated.
+void sceneItemsBounds(const Scene* scene, SceneItems items, Vector2* low, Vector2* high, double rotation = 0.0);
 // copy will have only the items, and all the boundary conditions.
 void sceneCopyItems(Scene* copy, const Scene* scene, SceneItems items);
 // Adds everything in copy, that can come from another scene. Boundary conditions
 // are matched by name, the ones that don't exist are added. Without space for all
 // of it returns false and changes nothing.
 bool scenePasteItems(Scene* scene, const Scene* copy, Vector2 offset, SceneItems* pasted);
+// Of a single shape or pulse. Changing it keeps the center of all the copies.
+Repeater sceneGetRepeater(const Scene* scene, SceneItems item);
+void sceneSetRepeater(Scene* scene, SceneItems item, Repeater repeater);
+// Keeps the rotation it has, that will not come from its curves anymore.
+void sceneFreeForm(Scene* scene, int shape_index);
+// Turns every copy in its place, around a center that is given for the first one.
+void sceneRotateCopies(Scene* scene, int shape_index, Vector2 center, double rotation);
 // Only for shapes with that form. The lines keep their boundary conditions.
 Rectangle sceneGetRectangle(const Scene* scene, int shape_index);
 void sceneSetRectangle(Scene* scene, int shape_index, Rectangle rectangle);

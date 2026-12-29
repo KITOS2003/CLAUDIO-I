@@ -84,12 +84,13 @@ static void testInput2(Interface* i) {
     if (f == 5) i->is_editing = true;
     if (f == 8) MOVE(0.5, -0.5); if (f == 9) expect(true, "start"); if (f == 11) DOWN; if (f == 12) UP;
     if (f == 15) { expect(i->selection == SELECTION_SHAPE && i->selected_index == 1, "ellipse selected"); BOX n = i->history_count; }
-    { double L = hy + 2 * m, a = (90 + 40) * M_PI / 180; DRAGFROM(16, cx, cy + L, cx + L * cos(a), cy + L * sin(a)) }
+    // the handles turn with the ellipse, at 34 and then at 74 degrees
+    { double L = 0.12 + 2 * m, a = (90 + 34) * M_PI / 180, b = a + 40 * M_PI / 180; DRAGFROM(16, cx + L * cos(a), cy + L * sin(a), cx + L * cos(b), cy + L * sin(b)) }
     if (f == 29) { printf("       rotation %.2f\n", e[4]); expect(fabs(e[4] - 74) < 1 && fabs(e[0] - cx) < 1e-9 && fabs(e[2] - rx) < 1e-9, "the round handle rotates"); expect(i->history_count == n + 1, "one undo entry"); BOX }
     if (f == 30) KEY(ImGuiMod_Shift, true);
-    { double L = hy + 2 * m, a = (90 - 34) * M_PI / 180; DRAGFROM(31, cx, cy + L, cx + L * cos(a), cy + L * sin(a)) }
-    if (f == 43) { KEY(ImGuiMod_Shift, false); printf("       rotation %.2f\n", e[4]); } if (f == 45) { expect(fabs(e[4] - 44) < 1, "Shift rotates in steps of 15 degrees"); BOX }
-    { double px = cx + hx + m, py = cy - hy - m; DRAGFROM(46, px, py, cx + (px - cx) * 0.6, cy + (py - cy) * 0.6) }
+    { double L = 0.12 + 2 * m, a = (90 + 74) * M_PI / 180, b = a - 34 * M_PI / 180; DRAGFROM(31, cx + L * cos(a), cy + L * sin(a), cx + L * cos(b), cy + L * sin(b)) }
+    if (f == 43) { KEY(ImGuiMod_Shift, false); printf("       rotation %.2f\n", e[4]); } if (f == 45) { expect(fabs(e[4] - 45) < 1e-9, "Shift rotates to multiples of 15 degrees"); BOX }
+    { double r = sqrt(0.5), px = cx + r * (rx + m) + r * (0.12 + m), py = cy + r * (rx + m) - r * (0.12 + m); DRAGFROM(46, px, py, cx + (px - cx) * 0.6, cy + (py - cy) * 0.6) }
     if (f == 59) { printf("       radius %.4f -> %.4f\n", rx, e[2]); expect(fabs(e[2] / rx - 0.6) < 0.02, "the square handle scales"); x0 = e[0]; n = i->history_count; }
     TAP(60, ImGuiKey_RightArrow) TAP(64, ImGuiKey_RightArrow) if (f == 68) { expect(fabs(e[0] - x0 - 0.01) < 1e-9, "arrows move the selection"); expect(i->history_count == n + 2, "each tap can be undone"); n = i->history_count; x0 = e[0]; }
     if (f > 69 && f < 129) usleep(16000);
@@ -272,4 +273,116 @@ static void testInput5(Interface* i) {
     if (f == 185) { n = i->history_count; KEY(ImGuiKey_A, true); } CLICK(187, -0.5, 0.8) CLICK(192, -0.5, 0.8) if (f == 198) expect(i->reference_count == 0, "another click removes a reference");
     CLICK(199, -0.5, 0.8) if (f == 205) MOVE(0.5, 0.8); if (f == 207) DOWN; if (f == 209) MOVE(0.2, 0.7); if (f == 211) expect(fabs(P(SHAPE(3), 0).x - 0.2) < 0.03, "dragging"); TAP(212, ImGuiKey_Escape) if (f == 215) UP; if (f == 217) KEY(ImGuiKey_A, false);
     if (f == 220) { expect(P(SHAPE(3), 0).x == 0.5 && i->history_count == n, "Esc puts it back"); printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
+}
+// T6: repeaters
+static void testInput6(Interface* i) {
+    ImGuiIO* io = &ImGui::GetIO(); Scene* s = i->scene; static int frame, n; int f = ++frame; char error[256]; static ImVec2 menu;
+    i->guides_enabled = false;
+    const SceneItems shape = {1, 0}, first_pulse = {0, 1}; const Repeater r = s->shape_count ? s->shapes[0].repeater : Repeater{}; double* c = s->curves[0].parameters;
+    #define TYPE(start, line, text) if (f == start) { PANEL_LINE(line); KEY(ImGuiMod_Ctrl, true); } if (f == start + 2) DOWN; if (f == start + 3) UP; if (f == start + 5) KEY(ImGuiMod_Ctrl, false); if (f == start + 7) io->AddInputCharactersUTF8(text); TAP(start + 9, ImGuiKey_Enter)
+    #define CLICKMENU(start, line) if (f == start) io->AddMousePosEvent(menu.x + 40, MENU_LINE(line)); if (f == start + 2) DOWN; if (f == start + 4) UP;
+    if (f == 5) { i->is_editing = true; s->shape_count = s->curve_count = s->pulse_count = 0; sceneAddCircle(s, SHAPE_OBSTACLE, 1, {0, 0.2}, 0.1); sceneAddCircle(s, SHAPE_OBSTACLE, 1, {-0.7, -0.7}, 0.05); sceneAddPulse(s, {0.4, -0.5}, 0.05, 1); }
+    if (f == 8) n = i->history_count; RIGHTCLICK(9, 0.0, 0.2) CLICKMENU(17, 8)
+    if (f == 25) { printf("       %d copies, step %g %g\n", (int)r.count, r.step.x, r.step.y); expect(r.count == 3 && NEAR(r.step.x, 0.3) && r.step.y == 0 && NEAR(c[0], -0.3), "the menu turns it into three, around where it was"); expect(i->history_count == n + 1 && s->shape_count == 2 && i->status.is_valid, "it is still one shape, and it is simulated"); }
+    TYPE(26, 1, "4") if (f == 40) expect(r.count == 4 && NEAR(c[0], -0.45) && fabs(P(shape, 0).x) < 1e-12 && fabs(P(shape, 0).y - 0.2) < 1e-12, "the number of copies can be typed, with the same center");
+    TYPE(41, 2, "0.25") if (f == 55) expect(fabs(r.step.x - 0.25) < 1e-12 && fabs(P(shape, 0).x) < 1e-12, "and the distance");
+    TYPE(56, 3, "90") if (f == 70) expect(fabs(r.step.y - 0.25) < 1e-12 && fabs(r.step.x) < 1e-12 && fabs(alignmentFrame(s, shape).axes[0] - 90) < 1e-9, "and the direction"); if (f == 71) n = i->history_count;
+    // the orange handle, at the last copy
+    { static Vector2 a, first; if (f == 72) { a = {c[0] + 3 * r.step.x, c[1] + 3 * r.step.y}; first = {c[0], c[1]}; } DRAGFROM(73, a.x, a.y, first.x + 0.6, first.y + 0.3) if (f == 86) { expect(NEAR(r.step.x, 0.2) && NEAR(r.step.y, 0.1) && fabs(c[0] - first.x) + fabs(c[1] - first.y) < 1e-9, "the last copy can be dragged, the first one doesn't move"); expect(i->history_count == n + 1, "in one change"); } }
+    // any copy selects it and moves all of them
+    TAP(87, ImGuiKey_Escape) { static Vector2 a; if (f == 91) { expect(i->selection == SELECTION_NONE, "nothing selected"); a = {c[0] + 2 * r.step.x, c[1] + 2 * r.step.y}; } DRAGFROM(92, a.x + 0.03, a.y, a.x + 0.13, a.y - 0.1) if (f == 105) expect(i->selection == SELECTION_SHAPE && i->selected_index == 0 && NEAR(c[0] + 2 * r.step.x, a.x + 0.1) && NEAR(c[1] + 2 * r.step.y, a.y - 0.1), "dragging a copy moves all of them"); }
+    // with 4 copies its center is an empty place between two of them
+    if (f == 106) { KEY(ImGuiKey_A, true); } CLICK(107, c[0], c[1]) { static Vector2 a; if (f == 111) a = P(shape, 0); DRAGFROM(113, -0.7, -0.7, a.x + 0.01, a.y + 0.01) if (f == 126) { expect(i->reference_count == 1 && SAME(P(SHAPE(1), 0), a), "aligned with the center of an even repeater"); } }
+    if (f == 127) KEY(ImGuiKey_A, false); if (f == 130) { s->curves[1].parameters[0] = 0.9; s->curves[1].parameters[1] = -0.9; }
+    // copy, separate and undo
+    TAP(152, ImGuiKey_Escape) TAP(156, ImGuiKey_Escape) CLICK(160, c[0], c[1]) if (f == 166) { expect(i->selection == SELECTION_SHAPE && i->selected_index == 0, "selected"); n = s->shape_count; }
+    CHORD(167, ImGuiKey_D, false) if (f == 171) expect(s->shape_count == n + 1 && s->shapes[n].repeater.count == 4 && s->shapes[n].repeater.step.x == r.step.x, "its duplicate is a repeater"); CHORD(172, ImGuiKey_Z, false)
+    if (f == 176) i->settings.top_down_view = {0, -0.6f, 1}; RIGHTCLICK(177, c[0], c[1]) CLICKMENU(185, 8) if (f == 193) { expect(s->shape_count == n + 3 && r.count == 1 && __builtin_popcountll(i->group.shapes) == 4 && i->selection == SELECTION_GROUP, "separated in 4 shapes"); expect(s->shapes[n].form == FORM_CIRCLE && sceneValidate(s, error, sizeof(error)) && !i->status.error[0], "that are valid"); }
+    CHORD(194, ImGuiKey_Z, false) if (f == 198) { expect(r.count == 4 && s->shape_count == n, "undo joins them"); }
+    TAP(199, ImGuiKey_Escape) RIGHTCLICK(203, c[0], c[1]) { static Vector2 a; if (f == 210) a = P(shape, 0); CLICKMENU(211, 9) if (f == 219) expect(r.count == 1 && hypot(c[0] - a.x, c[1] - a.y) < 1e-9, "Stop repeating leaves one in the center"); }
+    // pulses, whose menu is shorter
+    if (f == 220) i->settings.top_down_view = {0, -0.6f, 1}; RIGHTCLICK(221, 0.4, -0.5) CLICKMENU(229, 5) if (f == 237) { const Pulse* p = &s->pulses[0]; expect(p->repeater.count == 3 && NEAR(p->repeater.step.x, 0.15) && NEAR(P(first_pulse, 0).x, 0.4), "pulses can be repeated"); expect(i->status.is_valid && !i->status.error[0], "and simulated"); }
+    // without space for so many
+    if (f == 238) { s->pulses[0].repeater.count = 40; n = s->pulse_count; } if (f == 240) RIGHTCLICK(240, s->pulses[0].center.x, -0.5) if (f == 241) { i->selection = SELECTION_PULSE; i->selected_index = 0; }
+    if (f == 242) io->AddMouseButtonEvent(1, true); if (f == 244) io->AddMouseButtonEvent(1, false); CLICKMENU(249, 5) if (f == 259) { expect(s->pulse_count == n && s->pulses[0].repeater.count == 40 && MENU_IS_OPEN && i->file_error[0], "a message without space to separate them"); printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
+}
+// T7: rotations with references
+static void testInput7(Interface* i) {
+    ImGuiIO* io = &ImGui::GetIO(); Scene* s = i->scene; static int frame, n; int f = ++frame; char error[256]; i->guides_enabled = false;
+    double* e = s->curves[4].parameters; const SceneItems ellipse = SHAPE(1);
+    #define ELLIPSE_AXES(angle) (fabs(remainder(e[4] - (angle), 90)) < 1e-9)
+    // The handle to rotate, over the box of the shape
+    static Vector2 handle, pivot; const float k = topDownPixelsPerUnit(&i->settings.top_down_view, i->settings.viewport_width / io->DisplayFramebufferScale.x, i->settings.viewport_height / io->DisplayFramebufferScale.y);
+    #define FIND_HANDLE { Vector2 a, b; const double turn = alignmentOrientation(s, selectedItems(i)), c = cos(turn * M_PI / 180), d = sin(turn * M_PI / 180); sceneItemsBounds(s, selectedItems(i), &a, &b, turn); const double x = 0.5 * (a.x + b.x), y = b.y + 32 / k; handle = {c * x - d * y, d * x + c * y}; pivot = P(selectedItems(i), 0); }
+    #define ROTATE(start, angle) { const double c = cos((angle) * M_PI / 180), d = sin((angle) * M_PI / 180), x = handle.x - pivot.x, y = handle.y - pivot.y; DRAGFROM(start, handle.x, handle.y, pivot.x + c * x - d * y, pivot.y + d * x + c * y) }
+    if (f == 5) { i->is_editing = true; s->shape_count = s->curve_count = s->pulse_count = 0; sceneAddRectangle(s, SHAPE_OBSTACLE, 1, {{-0.5, 0}, 0.3, 0.1, 0}); sceneAddEllipse(s, SHAPE_OBSTACLE, 1, {0.4, 0.2}, 0.3, 0.12, 34); sceneAddCircle(s, SHAPE_OBSTACLE, 1, {-0.5, 0.8}, 0.05); }
+    // place it first
+    if (f == 8) KEY(ImGuiKey_A, true); CLICK(10, -0.5, 0) if (f == 16) { expect(i->reference_count == 1, "one reference"); i->alignment_turns = false; } DRAGFROM(17, 0.4, 0.2, 0.42, 0.01)
+    if (f == 30) { expect(fabs(e[1]) < 1e-12 && e[4] == 34, "placed on the axis, without turning"); n = i->history_count; FIND_HANDLE i->alignment_turns = true; }
+    // then rotate it, with the key still down
+    ROTATE(31, -33) if (f == 44) { printf("       rotation %.17g\n", e[4]); expect(ELLIPSE_AXES(0) && fabs(e[4]) < 1, "with the key down it is rotated into alignment"); expect(fabs(e[1]) < 1e-12 && NEAR(e[0], 0.42) && i->reference_count == 1, "in its place"); expect(i->history_count == n + 1, "in one change"); }
+    if (f == 45) { KEY(ImGuiKey_A, false); FIND_HANDLE } ROTATE(46, 40) if (f == 59) expect(fabs(e[4] - 40) < 1 && !ELLIPSE_AXES(40) && i->reference_count == 1, "after releasing the key too, and freely far from the axes");
+    if (f == 60) { FIND_HANDLE KEY(ImGuiMod_Shift, true); } ROTATE(61, 21) if (f == 73) KEY(ImGuiMod_Shift, false); if (f == 75) expect(fabs(e[4] - 60) < 1e-9, "Shift goes in steps from the axis of the reference");
+    // the numbers: Direction to 0 turns it when the checkbox is on, and there is a rotation
+    if (f == 76) { i->was_rotated = false; sceneTranslateItems(s, ellipse, {0, 0.2}); e[4] = 34; } TYPE(80, 1, "0") if (f == 94) { printf("       y %.3g, rotation %.17g\n", e[1], e[4]); expect(fabs(e[1]) < 1e-12 && ELLIPSE_AXES(0), "typing the direction turns it to be parallel"); }
+    TYPE(95, 4, "12.5") if (f == 109) expect(fabs(remainder(e[4] - 12.5, 180)) < 1e-9 && fabs(e[1]) < 1e-12 && i->was_rotated, "the rotation can be typed"); TYPE(110, 0, "0.8") if (f == 124) expect(NEAR(e[0], 0.3) && fabs(remainder(e[4] - 12.5, 180)) < 1e-9, "changing the distance doesn't undo it");
+    // two references
+    if (f == 125) KEY(ImGuiKey_A, true); CLICK(127, -0.5, 0) CLICK(132, -0.5, 0.8) if (f == 138) { expect(i->reference_count == 2 && !i->was_rotated, "two references"); FIND_HANDLE }
+    { static double middle; if (f == 139) middle = alignmentMiddleAngle({-0.5, 0}, {-0.5, 0.8}, pivot) - 90; static double turn; if (f == 139) turn = remainder(middle - e[4], 180) + 1.5; ROTATE(140, turn) if (f == 153) { printf("       rotation %.17g, halfway %.17g\n", e[4], middle); expect(ELLIPSE_AXES(middle), "it is rotated to face halfway between them"); } }
+    if (f == 154) KEY(ImGuiKey_A, false); if (f == 156) expect(sceneValidate(s, error, sizeof(error)) && !i->status.error[0], "it is valid");
+    // the slider moves in whole degrees
+    TAP(157, ImGuiKey_Escape) CLICK(161, e[0], e[1]) if (f == 167) { expect(i->selected_index == 1 && i->reference_count == 0, "without references"); io->AddMousePosEvent(140, 494); } if (f == 169) DOWN; static bool was_zero; if (f > 170 && f <= 190) io->AddMousePosEvent(118.5f - (f - 170), 494); was_zero = was_zero || (f > 171 && e[4] == 0); if (f == 193) UP;
+    if (f == 197) { printf("       rotation %g\n", e[4]); expect(remainder(e[4], 5) == 0 && was_zero, "the slider of an angle goes in steps and through 0"); printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
+}
+// T8: the handle to rotate keeps its place with respect to the shape
+static void testInput8(Interface* i) {
+    ImGuiIO* io = &ImGui::GetIO(); Scene* s = i->scene; static int frame, n; int f = ++frame; if (f < 100) i->guides_enabled = false;
+    static Vector2 handle, pivot, corner; const float k = topDownPixelsPerUnit(&i->settings.top_down_view, i->settings.viewport_width / io->DisplayFramebufferScale.x, i->settings.viewport_height / io->DisplayFramebufferScale.y);
+    // a triangle drawn by hand, and a rectangle
+    if (f == 5) { i->is_editing = true; s->shape_count = s->curve_count = s->pulse_count = 0; const Vector2 p[3] = {{-0.6, 0}, {0, 0.1}, {-0.5, 0.4}}; sceneBeginShape(s, SHAPE_OBSTACLE); for (int j = 0; j < 3; j++) sceneAddCurve(s, 1, curveLine(p[j], p[(j + 1) % 3])); sceneAddRectangle(s, SHAPE_OBSTACLE, 1, {{0.4, -0.5}, 0.3, 0.1, 0}); }
+    CLICK(8, -0.4, 0.15) if (f == 14) { expect(i->selection == SELECTION_SHAPE && i->selected_index == 0, "triangle selected"); FIND_HANDLE corner = curveEvaluate(s->curves, 0); expect(NEAR(handle.x, -0.3) && handle.y > 0.4 && handle.y < 0.6, "at first the handle is over it"); }
+    ROTATE(15, 50) if (f == 28) expect(fabs(s->shapes[0].rotation - 50) < 1, "it rotates");
+    // out of the selection and in again: before, the handle was over it again
+    TAP(29, ImGuiKey_Escape) CLICK(33, pivot.x, pivot.y) if (f == 39) { FIND_HANDLE expect(i->selected_index == 0 && handle.x < pivot.x - 0.15, "the handle is in the same side of the shape"); }
+    if (f == 40) KEY(ImGuiMod_Shift, true); ROTATE(41, -48) if (f == 53) KEY(ImGuiMod_Shift, false);
+    if (f == 55) { Vector2 q = curveEvaluate(s->curves, 0); printf("       rotation %g, out of place %.1e\n", s->shapes[0].rotation, hypot(q.x - corner.x, q.y - corner.y)); expect(fabs(s->shapes[0].rotation) < 1e-9 && hypot(q.x - corner.x, q.y - corner.y) < 1e-9, "Shift takes it back to 0, exactly where it was"); }
+    // its rotation in the panel, under the boundary
+    #define TYPE8(start, y, text) if (f == start) { io->AddMousePosEvent(110, y); KEY(ImGuiMod_Ctrl, true); } if (f == start + 2) DOWN; if (f == start + 3) UP; if (f == start + 5) KEY(ImGuiMod_Ctrl, false); if (f == start + 7) io->AddInputCharactersUTF8(text); TAP(start + 9, ImGuiKey_Enter)
+    TYPE8(56, 234, "33") if (f == 70) { FIND_HANDLE Vector2 q = pivot; expect(fabs(s->shapes[0].rotation - 33) < 1e-9 && NEAR(q.x, -0.3) && NEAR(q.y, 0.2), "it can be typed"); }
+    TYPE8(71, 234, "0") if (f == 85) { Vector2 q = curveEvaluate(s->curves, 0); expect(hypot(q.x - corner.x, q.y - corner.y) < 1e-9, "0 is how it was drawn"); }
+    // groups, while they are selected
+    CHORD(86, ImGuiKey_A, false) static Vector2 low, high; if (f == 90) { n = i->history_count; sceneItemsBounds(s, i->group, &low, &high); pivot = {0.5 * (low.x + high.x), 0.5 * (low.y + high.y)}; handle = {pivot.x, high.y + 32 / k}; } ROTATE(91, 30)
+    if (f == 104) { const double r = sceneGetRectangle(s, 1).rotation; expect(fabs(r - 30) < 1 && i->history_count == n + 1, "a group rotates"); const double x = handle.x - pivot.x, y = handle.y - pivot.y, c = cos(r * M_PI / 180), d = sin(r * M_PI / 180); handle = {pivot.x + c * x - d * y, pivot.y + d * x + c * y}; i->guides_enabled = true; }
+    // the guides stop at 0 too, without any key
+    ROTATE(105, -29.5) if (f == 118) { Vector2 q = curveEvaluate(s->curves, 0); Rectangle r = sceneGetRectangle(s, 1); printf("       rotation %g\n", r.rotation); expect(fabs(r.rotation) < 1e-9 && hypot(q.x - corner.x, q.y - corner.y) < 1e-9 && fabs(r.center.x - 0.4) < 1e-9, "and goes back from its handle, that turned with it"); }
+    if (f == 120) { printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
+}
+// T9: editing a repeater with alignments
+static void testInput9(Interface* i) {
+    ImGuiIO* io = &ImGui::GetIO(); Scene* s = i->scene; static int frame, n; int f = ++frame; char error[256];
+    const SceneItems set = SHAPE(1), circle = SHAPE(0); const float k = topDownPixelsPerUnit(&i->settings.top_down_view, i->settings.viewport_width / io->DisplayFramebufferScale.x, i->settings.viewport_height / io->DisplayFramebufferScale.y);
+    #define COPY(j) alignmentFrame(s, set, j).points[0]
+    static Vector2 handle, pivot, before, a; static Repeater r;
+    if (f == 5) { i->is_editing = true; s->shape_count = s->curve_count = s->pulse_count = 0; sceneAddCircle(s, SHAPE_OBSTACLE, 1, {0.4, 0.5}, 0.08); sceneAddRectangle(s, SHAPE_OBSTACLE, 1, {{-0.7, -0.4}, 0.16, 0.06, 0}); s->shapes[1].repeater = {{0.24, 0.13}, 3}; }
+    CLICK(8, -0.7, -0.4) if (f == 14) { expect(i->selection == SELECTION_SHAPE && i->selected_index == 1, "repeater selected"); pivot = COPY(0); before = P(set, 0); r = s->shapes[1].repeater; handle = {-0.7, -0.4 + 0.03 + 32 / k}; n = i->history_count; }
+    // the violet handle, over the first copy: freely, and along the line with the guides
+    ROTATE(15, 60) if (f == 28) { expect(fabs(sceneGetRectangle(s, 1).rotation - 60) < 1, "the base can be rotated"); expect(s->shapes[1].repeater.step.x == r.step.x && s->shapes[1].repeater.step.y == r.step.y && hypot(P(set, 0).x - before.x, P(set, 0).y - before.y) < 1e-12, "the line doesn't change"); expect(i->history_count == n + 1 && !i->status.error[0], "in one change");
+        const double t = sceneGetRectangle(s, 1).rotation * M_PI / 180, L = 0.03 + 32 / k; handle = {pivot.x - L * sin(t), pivot.y + L * cos(t)}; }
+    { static double line, turn; if (f == 29) { line = alignmentFrame(s, set).axes[0]; turn = line + 1 - sceneGetRectangle(s, 1).rotation; } ROTATE(30, turn) if (f == 43) { printf("       base %.17g, line %.17g\n", sceneGetRectangle(s, 1).rotation, line); expect(fabs(sceneGetRectangle(s, 1).rotation - line) < 1e-9, "it stops parallel to its own line"); } }
+    // the base from its center: along its own line, passing by the circle that is not marked
+    static Vector2 u; if (f == 44) { a = COPY(0); const double L = hypot(r.step.x, r.step.y); u = {r.step.x / L, r.step.y / L}; } DRAGFROM(45, a.x, a.y, a.x + 0.45 * u.x - 0.012 * u.y, a.y + 0.45 * u.y + 0.012 * u.x)
+    if (f == 58) { const Vector2 q = {COPY(0).x - a.x, COPY(0).y - a.y}; printf("       along %g, across %.1e\n", q.x * u.x + q.y * u.y, q.x * u.y - q.y * u.x); expect(fabs(q.x * u.y - q.y * u.x) < 1e-9 && fabs(q.x * u.x + q.y * u.y - 0.45) < 0.01, "the base stays on its own line"); }
+    // from another copy it is the whole set, as any other thing
+    if (f == 59) a = COPY(1); DRAGFROM(60, a.x + 0.025, a.y + 0.014, 0.408 + 0.025, 0.506 + 0.014) if (f == 73) expect(SAME(COPY(1), P(circle, 0)), "from another copy, its center is aligned");
+    CHORD(74, ImGuiKey_Z, false) CHORD(78, ImGuiKey_Z, false)
+    // with a reference, after releasing the key: the orange handle puts the center of the set on it
+    if (f == 82) KEY(ImGuiKey_A, true); CLICK(83, 0.4, 0.5) if (f == 89) { KEY(ImGuiKey_A, false); expect(i->reference_count == 1, "reference"); a = COPY(2); before = COPY(0); }
+    if (f == 91) i->guides_enabled = false; if (f == 91) i->settings.top_down_view = {0.6f, 0.4f, 0.6f}; if (f == 93) a = COPY(2); DRAGFROM(95, a.x, a.y, 2 * 0.4 - before.x + 0.01, 2 * 0.5 - before.y - 0.01)
+    if (f == 108) { printf("       center %.17g %.17g\n", P(set, 0).x, P(set, 0).y); expect(SAME(P(set, 0), P(circle, 0)) && SAME(COPY(0), before), "changing the distance aligns the center, and the first copy stays"); expect(i->reference_count == 1 && sceneValidate(s, error, sizeof(error)), "the reference stays too"); }
+    // the base with the reference and without guides
+    if (f == 109) i->settings.top_down_view = {0, 0, 1}; if (f == 110) a = COPY(0); DRAGFROM(111, a.x, a.y, 0.41, 0.49) if (f == 124) { expect(SAME(COPY(0), P(circle, 0)), "handles are aligned with the references"); a = COPY(0); }
+    DRAGFROM(125, a.x + 0.044, a.y + 0.024, 0.1 + 0.044, 0.51 + 0.024) if (f == 138) { expect(fabs(COPY(0).x - 0.1) < 0.005 && fabs(COPY(0).y - 0.5) < 1e-9, "from inside of the base too"); s->shapes[1].repeater.step = {-0.3, -0.3}; }
+    // but not from another copy
+    if (f == 141) { a = COPY(1); expect(i->reference_count == 1, "still marked"); } DRAGFROM(142, a.x + 0.044, a.y + 0.024, -0.1 + 0.044, 0.51 + 0.024)
+    if (f == 155) { printf("       center %g %g\n", COPY(1).x, COPY(1).y); expect(fabs(COPY(1).x + 0.1) < 0.005 && fabs(COPY(1).y - 0.51) < 0.005, "from another copy it is dragged freely"); printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
 }

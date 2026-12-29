@@ -230,6 +230,10 @@ int main() {
             {"boundary a neumann\nboundary p periodic\nedges p a a a\n", "both opposite edges"},
             {"boundary p periodic\nedges p p p p\nshape obstacle\nellipse p 0 0 1 1 0\n", "only allowed at the edges"},
             {"boundary a neumann\nedges a a a a\npulse 0 0 0 1\n", "positive radius"},
+            {"repeat 3 1 0\n", "must come after"},
+            {"boundary a neumann\nedges a a a a\npulse 0 0 1 1\nrepeat 2.5 1 0\n", "copies"},
+            {"boundary a neumann\nedges a a a a\npulse 0 0 1 1\nrepeat 3 0 0\n", "needs a distance"},
+            {"boundary a neumann\nedges a a a a\nshape obstacle\nrepeat 50 1 0\nellipse a 0 0 0.1 0.1 0\n", "too far"},
             {"a a a a a a a a a a a a a a a a a a a a\n", "too many words"},
         };
         for (const BadFile& bad_file : bad_files) {
@@ -573,6 +577,208 @@ int main() {
         sceneSetRectangle(scene, 1, {{0.3, -0.3}, 0.3, 0.2, 10.0});
         alignmentSnap(scene, {2, 0}, nullptr, 0, true, 0.05, &guides);
         check(guides.line_count == 0 && !guides.has_point && fabs(sceneGetRectangle(scene, 1).center.x - 0.3) < 1e-12, "it moves without anything near");
+    }
+
+    // The box of a shape turns with it: its center and size don't depend on the rotation
+    {
+        printf("\norientation\n");
+        Scene* scenes = memoryArenaPushArray<Scene>(&arena, 2);
+        Scene* scene = &scenes[0];
+        char path[64], error[256] = "";
+        snprintf(path, sizeof(path), "/tmp/ondas_test_%d.scene", (int)getpid());
+        scene->wave_speed = 1.0;
+        sceneAddBoundaryCondition(scene, {BOUNDARY_NEUMANN, 0.0, 0.0, 0.0, 0.0, "wall"});
+        const Vector2 points[3] = {{0.0, 0.0}, {0.6, 0.1}, {0.1, 0.4}};
+        sceneBeginShape(scene, SHAPE_OBSTACLE);
+        for (int i = 0; i < 3; i++) sceneAddCurve(scene, 0, curveLine(points[i], points[(i + 1) % 3]));
+        const Vector2 center = alignmentFrame(scene, {1, 0}).points[0];
+        for (int i = 1; i <= 7; i++) {
+            sceneRotateAndScaleShape(scene, 0, center, 25.0, 1.0);
+            const Vector2 rotated_center = alignmentFrame(scene, {1, 0}).points[0];
+            Vector2 low, high;
+            sceneItemsBounds(scene, {1, 0}, &low, &high, alignmentOrientation(scene, {1, 0}));
+            check(fabs(alignmentOrientation(scene, {1, 0}) - 25.0 * i) < 1e-9, "wrong orientation");
+            check(hypot(rotated_center.x - center.x, rotated_center.y - center.y) < 1e-12, "the center moves when rotating");
+            check(fabs(high.x - low.x - 0.6) + fabs(high.y - low.y - 0.4) < 1e-12, "the box changes when rotating");
+        }
+        bool is_saved = sceneFileSave(scene, path, error, sizeof(error)) && sceneFileLoad(&scenes[1], path, &arena, error, sizeof(error));
+        remove(path);
+        check(is_saved && scenes[1].shapes[0].rotation == scene->shapes[0].rotation, "the orientation is not read as it was written");
+        // It is kept when the form is not
+        sceneAddRectangle(scene, SHAPE_OBSTACLE, 0, {{0.0, 0.0}, 0.3, 0.1, 40.0});
+        sceneFreeForm(scene, 1);
+        sceneRotateAndScaleShape(scene, 1, {0.0, 0.0}, 5.0, 1.0);
+        check(fabs(alignmentOrientation(scene, {2, 0}) - 45.0) < 1e-9, "a free rectangle forgets its orientation");
+    }
+
+    // Rotations into alignment, without moving what is rotated
+    {
+        printf("\naligned rotations\n");
+        Scene* scene = memoryArenaPushArray<Scene>(&arena, 1);
+        sceneAddBoundaryCondition(scene, {BOUNDARY_NEUMANN, 0.0, 0.0, 0.0, 0.0, "wall"});
+        sceneAddRectangle(scene, SHAPE_OBSTACLE, 0, {{-0.5, 0.0}, 0.3, 0.1, 25.0});
+        sceneAddEllipse(scene, SHAPE_OBSTACLE, 0, {0.0, -0.5}, 0.3, 0.1, 80.0);
+        sceneAddCircle(scene, SHAPE_OBSTACLE, 0, {0.5, 0.0}, 0.1);
+        const SceneItems references[2] = {{1, 0}, {4, 0}};
+        struct RotationTest {
+            int reference_count;
+            double rotation, step, tolerance, expected;
+            bool is_aligned;
+        };
+        // The ellipse starts at 80 degrees, and its other axis at 170
+        const RotationTest tests[] = {
+            {1, -53.0, 0.0, 3.0, -55.0, true}, // parallel to the rectangle
+            {1, 33.0, 0.0, 3.0, 35.0, true}, // the same with its other axis
+            {1, 56.0, 0.0, 3.0, 55.0, true}, // towards it, at 135 degrees
+            {1, -40.0, 0.0, 3.0, -40.0, false},
+            {1, -42.0, 15.0, 3.0, -40.0, false}, // 15 degrees from the rectangle
+            {2, 9.0, 0.0, 3.0, 10.0, true}, // halfway between both
+        };
+        for (const RotationTest& test : tests) {
+            const AlignedRotation result = alignmentRotation(scene, {2, 0}, references, test.reference_count, test.rotation, test.step, test.tolerance);
+            const bool is_right = fabs(result.rotation - test.expected) < 1e-9 && (result.description != nullptr) == test.is_aligned;
+            if (!is_right) printf("expected %g, got %g, %s\n", test.expected, result.rotation, result.description ? result.description : "not aligned");
+            check(is_right, "wrong aligned rotation");
+        }
+    }
+
+    // Alignments of a part of a repeater
+    {
+        printf("\naligned repeaters\n");
+        Scene* scene = memoryArenaPushArray<Scene>(&arena, 1);
+        sceneAddBoundaryCondition(scene, {BOUNDARY_NEUMANN, 0.0, 0.0, 0.0, 0.0, "wall"});
+        sceneAddCircle(scene, SHAPE_OBSTACLE, 0, {0.5, 0.45}, 0.1);
+        sceneAddRectangle(scene, SHAPE_OBSTACLE, 0, {{0.0, 0.0}, 0.1, 0.05, 10.0});
+        const SceneItems references[1] = {{1, 0}}, item = {2, 0};
+        AlignmentGuides guides;
+        Scene* previous = memoryArenaPushArray<Scene>(&arena, 1);
+        memcpy(previous, scene, sizeof(Scene));
+        previous->shapes[1].repeater = {{0.1, 0.3}, 4};
+        struct StepTest {
+            const char* name;
+            Vector2 last; // copy of 4, the first one is at -0.6 -0.3
+            Vector2 expected;
+        };
+        const StepTest tests[] = {
+            {"last copy", {0.51, 0.44}, {0.5, 0.45}},
+            {"center", {1.61, 1.19}, {1.6, 1.2}},
+            {"direction towards it", {0.2, 0.25}, {0.0, 0.0}},
+            {"not horizontal", {0.2, -0.29}, {0.2, -0.29}},
+            {"nothing", {0.1, 0.05}, {0.1, 0.05}},
+        };
+        for (const StepTest& test : tests) {
+            sceneSetRectangle(scene, 1, {{-0.6, -0.3}, 0.1, 0.05, 10.0});
+            scene->shapes[1].repeater = {{(test.last.x + 0.6) / 3.0, (test.last.y + 0.3) / 3.0}, 4};
+            alignmentSnapStep(scene, previous, item, references, 1, 0.03, &guides);
+            const Vector2 first = alignmentFrame(scene, item, 0).points[0], last = alignmentFrame(scene, item, 3).points[0];
+            check(hypot(first.x + 0.6, first.y + 0.3) < 1e-12, "the first copy moves");
+            bool is_right = hypot(last.x - test.expected.x, last.y - test.expected.y) < 1e-9;
+            // This one is only checked by its angle
+            if (strcmp(test.name, "direction towards it") == 0) is_right = fabs((last.x + 0.6) * 0.75 - (last.y + 0.3) * 1.1) < 1e-9 && hypot(last.x - 0.2, last.y - 0.25) < 0.03;
+            if (!is_right) printf("%s: last copy at %g %g\n", test.name, last.x, last.y);
+            check(is_right, "wrong alignment of a step");
+        }
+
+        // Without references: its previous direction, and the axes of the first copy
+        const double directions[3] = {atan2(0.3, 0.1) * 180.0 / M_PI, 10.0, 100.0};
+        for (double direction : directions) {
+            sceneSetRectangle(scene, 1, {{-0.6, -0.3}, 0.1, 0.05, 10.0});
+            const double angle = (direction + 1.0) * M_PI / 180.0;
+            scene->shapes[1].repeater = {{0.2 * cos(angle), 0.2 * sin(angle)}, 4};
+            alignmentSnapStep(scene, previous, item, nullptr, 0, 0.03, &guides);
+            check(fabs(alignmentFrame(scene, item).axes[0] - direction) < 1e-9, "the line is not aligned with its repeater");
+        }
+
+        // The first copy, only with its own line and with references
+        sceneSetRectangle(scene, 1, {{0.2, 0.1}, 0.1, 0.05, 10.0});
+        scene->shapes[1].repeater = {{0.15, 0.2}, 3};
+        memcpy(previous, scene, sizeof(Scene));
+        sceneTranslateItems(scene, item, {0.3 + 0.008, 0.4 - 0.006});
+        alignmentSnapBase(scene, previous, item, nullptr, 0, 0.03, &guides);
+        Vector2 base = alignmentFrame(scene, item, 0).points[0];
+        check(hypot(base.x - 0.5, base.y - 0.5) < 1e-12, "the first copy is not aligned with its line");
+        sceneTranslateItems(scene, item, {0.49 - base.x, 0.44 - base.y});
+        memcpy(previous, scene, sizeof(Scene));
+        sceneTranslateItems(scene, item, {0.1, 0.0});
+        alignmentSnapBase(scene, previous, item, nullptr, 0, 0.03, &guides);
+        base = alignmentFrame(scene, item, 0).points[0];
+        check(hypot(base.x - 0.59, base.y - 0.44) < 1e-12 && guides.line_count == 0, "the first copy is aligned with something that is not a reference");
+        alignmentSnapBase(scene, previous, item, references, 1, 0.03, &guides);
+        base = alignmentFrame(scene, item, 0).points[0];
+        check(hypot(base.x - 0.59, base.y - 0.45) < 1e-12, "the first copy is not aligned with the reference");
+
+        // Drawn shapes don't have axes, but they are also turned to their line
+        sceneFreeForm(scene, 1);
+        scene->shapes[1].rotation = 10.0;
+        check(alignmentRotation(scene, item, nullptr, 0, alignmentFrame(scene, item).axes[0] - 9.0, 0.0, 3.0, 0).description, "drawn copies are not aligned with their line");
+        sceneSetRectangle(scene, 1, {{0.2, 0.1}, 0.1, 0.05, 10.0});
+        scene->shapes[1].form = FORM_RECTANGLE;
+
+        // Each copy in its place, parallel to its line
+        const AlignmentFrame before = alignmentFrame(scene, item);
+        const AlignedRotation rotation = alignmentRotation(scene, item, nullptr, 0, before.axes[0] - 10.0 + 1.0, 0.0, 3.0, 0);
+        sceneRotateCopies(scene, 1, alignmentFrame(scene, item, 0).points[0], rotation.rotation);
+        const AlignmentFrame after = alignmentFrame(scene, item);
+        check(rotation.description && fabs(sceneGetRectangle(scene, 1).rotation - after.axes[0]) < 1e-9, "the copies are not along their line");
+        check(after.axes[0] == before.axes[0] && hypot(after.points[0].x - before.points[0].x, after.points[0].y - before.points[0].y) < 1e-12, "rotating the copies moves the set");
+    }
+
+    // Repeaters are the same as separate shapes, also when their copies overlap
+    {
+        printf("\nrepeaters\n");
+        Scene* scenes = memoryArenaPushArray<Scene>(&arena, 3);
+        char error[256] = "", path[64];
+        snprintf(path, sizeof(path), "/tmp/ondas_test_%d.scene", (int)getpid());
+        const Vector2 step = {0.31, 0.12}, small_step = {0.05, -0.02};
+        for (int i = 0; i < 2; i++) {
+            Scene* scene = &scenes[i];
+            scene->wave_speed = 1.0;
+            sceneAddBoundaryCondition(scene, {BOUNDARY_NEUMANN, 0.0, 0.0, 0.0, 0.0, "wall"});
+            for (int copy = 0; copy < (i == 0 ? 1 : 5); copy++) {
+                sceneAddEllipse(scene, SHAPE_CONTAINER, 0, {-0.7 + copy * step.x, -0.3 + copy * step.y}, 0.25, 0.2, 20.0);
+                // A contour that crosses itself has parts with opposite windings
+                sceneBeginShape(scene, SHAPE_OBSTACLE);
+                const Vector2 corner = {-0.8 + copy * small_step.x, -0.35 + copy * small_step.y};
+                const Vector2 points[4] = {corner, {corner.x + 0.2, corner.y + 0.1}, {corner.x + 0.2, corner.y}, {corner.x, corner.y + 0.1}};
+                for (int j = 0; j < 4; j++) sceneAddCurve(scene, 0, curveLine(points[j], points[(j + 1) % 4]));
+                sceneAddPulse(scene, {copy * step.x, copy * step.y}, 0.1, 1.0);
+            }
+        }
+        for (int j = 0; j < 2; j++) scenes[0].shapes[j].repeater = {j == 0 ? step : small_step, 5};
+        scenes[0].pulses[0].repeater = {step, 5};
+        check(sceneValidate(&scenes[0], error, sizeof(error)), "a repeater is not valid");
+        const size_t used = arena.used;
+        CutCells cells[2];
+        for (int i = 0; i < 2; i++) check(cutCellsCompute(&cells[i], &arena, pool, core_count, &scenes[i], 64), "the cut cells could not be computed");
+        double max_difference = 0.0, total = 0.0;
+        for (int i = 0; i < cells[0].stride * cells[0].stride; i++) {
+            max_difference = fmax(max_difference, fabs(cells[0].volume[i] - cells[1].volume[i]));
+            total += cells[0].volume[i];
+        }
+        printf("max difference with separate shapes %.1e\n", max_difference);
+        check(max_difference < 1e-9 && total > 100.0, "a repeater is not the same as separate shapes");
+        arena.used = used;
+
+        bool is_saved = sceneFileSave(&scenes[0], path, error, sizeof(error)) && sceneFileLoad(&scenes[2], path, &arena, error, sizeof(error));
+        remove(path);
+        check(is_saved && memcmp(&scenes[0].shapes[1].repeater, &scenes[2].shapes[1].repeater, sizeof(Repeater)) == 0
+                  && memcmp(&scenes[0].pulses[0].repeater, &scenes[2].pulses[0].repeater, sizeof(Repeater)) == 0, "a repeater is not read as it was written");
+
+        // Its axes go through the center of the set, that doesn't change with the count
+        Scene* scene = &scenes[0];
+        scene->shape_count = scene->curve_count = scene->pulse_count = 0;
+        sceneAddRectangle(scene, SHAPE_OBSTACLE, 0, {{0.1, 0.2}, 0.1, 0.05, 70.0});
+        for (int count = 1; count <= 7; count++) {
+            sceneSetRepeater(scene, {1, 0}, {{0.2 * cos(M_PI / 6.0), 0.2 * sin(M_PI / 6.0)}, count});
+            const AlignmentFrame frame = alignmentFrame(scene, {1, 0});
+            const Vector2 first = sceneGetRectangle(scene, 0).center;
+            check(hypot(frame.points[0].x - 0.1, frame.points[0].y - 0.2) < 1e-12, "the center of a repeater moves");
+            check(fabs(hypot(first.x - 0.1, first.y - 0.2) - 0.1 * (count - 1)) < 1e-12, "the copies are not around the center");
+            check(frame.axis_count == 2 && fabs(frame.axes[0] - (count == 1 ? 70.0 : 30.0)) < 1e-9 && fabs(frame.axes[1] - frame.axes[0] - 90.0) < 1e-9, "wrong axes of a repeater");
+        }
+        sceneRotateAndScaleItems(scene, {1, 0}, {0.1, 0.2}, 15.0, 2.0);
+        const Repeater repeater = sceneGetRepeater(scene, {1, 0});
+        check(fabs(hypot(repeater.step.x, repeater.step.y) - 0.4) < 1e-12 && fabs(alignmentFrame(scene, {1, 0}).axes[0] - 45.0) < 1e-9, "a repeater is not rotated and resized as a whole");
     }
 
     // Copies between scenes

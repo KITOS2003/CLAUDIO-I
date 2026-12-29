@@ -52,6 +52,7 @@ bool sceneFileLoad(Scene* scene, const char* path, MemoryArena* scratch, char* e
     loaded->wave_speed = 1.0;
     char message[256] = "";
     bool has_edges = false;
+    Repeater* repeater = nullptr; // of the last pulse or shape
     int line_number = 0;
     char* line = text;
     while (line && !message[0]) {
@@ -93,9 +94,12 @@ bool sceneFileLoad(Scene* scene, const char* path, MemoryArena* scratch, char* e
             first_number = 2;
             max_numbers = format->parameter_count + (format->has_range ? 2 : 0);
             min_numbers = format->range_is_optional ? format->parameter_count : max_numbers;
-        } else if (strcmp(keyword, "wave_speed") == 0 || strcmp(keyword, "damping") == 0) {
+        } else if (strcmp(keyword, "wave_speed") == 0 || strcmp(keyword, "damping") == 0 || strcmp(keyword, "rotated") == 0) {
             first_number = 1;
             min_numbers = max_numbers = 1;
+        } else if (strcmp(keyword, "repeat") == 0) {
+            first_number = 1;
+            min_numbers = max_numbers = 3;
         } else if (strcmp(keyword, "pulse") == 0) {
             first_number = 1;
             min_numbers = max_numbers = 4;
@@ -159,11 +163,19 @@ bool sceneFileLoad(Scene* scene, const char* path, MemoryArena* scratch, char* e
             }
         } else if (strcmp(keyword, "wave_speed") == 0) {
             loaded->wave_speed = numbers[0];
+        } else if (strcmp(keyword, "rotated") == 0) {
+            if (loaded->shape_count == 0) snprintf(message, sizeof(message), "'rotated' must come after a shape");
+            else loaded->shapes[loaded->shape_count - 1].rotation = numbers[0];
         } else if (strcmp(keyword, "damping") == 0) {
             loaded->damping = numbers[0];
         } else if (strcmp(keyword, "pulse") == 0) {
             if (loaded->pulse_count == MAX_PULSES) snprintf(message, sizeof(message), "there are more than %d pulses", MAX_PULSES);
             else sceneAddPulse(loaded, {numbers[0], numbers[1]}, numbers[2], numbers[3]);
+            if (!message[0]) repeater = &loaded->pulses[loaded->pulse_count - 1].repeater;
+        } else if (strcmp(keyword, "repeat") == 0) {
+            if (!repeater) snprintf(message, sizeof(message), "'repeat' must come after a pulse or a shape");
+            else if (!(numbers[0] >= 1.0 && numbers[0] <= MAX_COPIES) || numbers[0] != floor(numbers[0])) snprintf(message, sizeof(message), "there can be from 1 to %d copies", MAX_COPIES);
+            else *repeater = {{numbers[1], numbers[2]}, (int64_t)numbers[0]};
         } else if (strcmp(keyword, "edges") == 0) {
             memcpy(loaded->edge_conditions, boundaries, sizeof(boundaries));
             has_edges = true;
@@ -202,7 +214,10 @@ bool sceneFileLoad(Scene* scene, const char* path, MemoryArena* scratch, char* e
             else if (word_count == 3 && form == FORM_FREE) snprintf(message, sizeof(message), "'%.60s' is not a form of shape", words[2]);
             else if (loaded->shape_count == MAX_SHAPES) snprintf(message, sizeof(message), "there are more than %d shapes", MAX_SHAPES);
             else sceneBeginShape(loaded, (ShapeType)type);
-            if (!message[0]) loaded->shapes[loaded->shape_count - 1].form = (ShapeForm)form;
+            if (!message[0]) {
+                loaded->shapes[loaded->shape_count - 1].form = (ShapeForm)form;
+                repeater = &loaded->shapes[loaded->shape_count - 1].repeater;
+            }
         }
     }
 
@@ -270,10 +285,27 @@ bool sceneFileSave(const Scene* scene, const char* path, char* error, size_t err
         fputs("pulse", file);
         for (double value : values) writeNumber(file, value);
         fputc('\n', file);
+        if (pulse->repeater.count > 1) {
+            fprintf(file, "repeat %d", (int)pulse->repeater.count);
+            writeNumber(file, pulse->repeater.step.x);
+            writeNumber(file, pulse->repeater.step.y);
+            fputc('\n', file);
+        }
     }
     for (int i = 0; i < scene->shape_count; i++) {
         const Shape* shape = &scene->shapes[i];
         fprintf(file, "\nshape %s%s%s\n", SHAPE_TYPE_KEYWORDS[shape->type], shape->form == FORM_FREE ? "" : " ", SHAPE_FORM_KEYWORDS[shape->form]);
+        if (shape->repeater.count > 1) {
+            fprintf(file, "    repeat %d", (int)shape->repeater.count);
+            writeNumber(file, shape->repeater.step.x);
+            writeNumber(file, shape->repeater.step.y);
+            fputc('\n', file);
+        }
+        if (shape->rotation != 0.0) {
+            fputs("    rotated", file);
+            writeNumber(file, shape->rotation);
+            fputc('\n', file);
+        }
         for (int j = 0; j < shape->curve_count; j++) {
             const Curve* curve = &scene->curves[shape->first_curve + j];
             const CurveFormat* format = &CURVE_FORMATS[curve->type];

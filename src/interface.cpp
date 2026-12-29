@@ -53,6 +53,8 @@ static bool boundaryCombo(const char* label, const Scene* scene, int* condition,
 // others, from min to max.
 static bool numberSlider(const char* label, double* value, double low, double high, double min, double max, const char* format, ImGuiSliderFlags flags = 0) {
     bool has_changed = ImGui::SliderScalar(label, ImGuiDataType_Double, value, &low, &high, format, flags);
+    // With the mouse each pixel is around two degrees, without steps it could jump over 0 or 90
+    if (has_changed && strstr(format, "deg") && ImGui::IsMouseDown(ImGuiMouseButton_Left)) *value = round(*value / 5.0) * 5.0;
     if (has_changed) *value = fmin(fmax(*value, min), max);
     ImGui::SetItemTooltip("Ctrl+click to type a value");
     return has_changed;
@@ -261,7 +263,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
     bool wants_open_dialog = false, wants_save = false, wants_save_as = false;
     bool wants_undo = false, wants_redo = false, wants_delete = false, wants_duplicate = false;
     bool wants_copy = false, wants_cut = false, wants_paste = false, wants_select_all = false;
-    bool pastes_at_menu = false;
+    bool pastes_at_menu = false, wants_separate = false;
     Vector2 paste_center = {settings->top_down_view.center_x, settings->top_down_view.center_y}; // or the mouse, if it is over the view
     bool shows_error = false;
     bool wants_next_scene = false;
@@ -304,7 +306,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         if (ImGui::IsKeyPressed(ImGuiKey_Backspace) && interface->drawn_point_count > 0) interface->drawn_point_count--;
         if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
             const DragType drag = interface->drag;
-            if (drag == DRAG_SELECTION || drag == DRAG_HANDLE || drag == DRAG_ROTATION || drag == DRAG_SCALE) {
+            if (drag == DRAG_SELECTION || drag == DRAG_HANDLE || drag == DRAG_ROTATION || drag == DRAG_SCALE || drag == DRAG_SPACING || drag == DRAG_COPY_ROTATION) {
                 memcpy(scene, &interface->history[interface->history_position], sizeof(Scene));
                 interface->drag = DRAG_NONE;
             } else if (drag == DRAG_AREA) {
@@ -320,7 +322,10 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
 
     // While this key is down, clicks choose what to align with
     const bool picks_references = interface->is_editing && accepts_shortcuts && interface->tool == TOOL_SELECT && ImGui::IsKeyDown(ImGuiKey_A) && !io->KeyCtrl;
-    if (picks_references && ImGui::IsKeyPressed(ImGuiKey_A, false) && interface->drag == DRAG_NONE) interface->reference_count = 0;
+    if (picks_references && ImGui::IsKeyPressed(ImGuiKey_A, false) && interface->drag == DRAG_NONE) {
+        interface->reference_count = 0;
+        interface->was_rotated = false;
+    }
     if (picks_references || (interface->drag == DRAG_SELECTION && interface->drag_aligns)) {
         interface->aligned_items = selectedItems(interface);
     } else {
@@ -380,13 +385,19 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                                    "  Right click  menu of a shape or of the selected group\n"
                                    "  Arrows  move it a little (Shift: more)\n"
                                    "  Drag the white squares to move its points, and the circles to bend its curves\n"
-                                   "  Drag the green circle to rotate it (Shift: in steps of 15 degrees),\n"
+                                   "  Drag the green circle to rotate it (Shift: to multiples of 15 degrees). It turns with the shape,\n"
                                    "  and the green square to change its size\n"
                                    "  Double click on a curve to add a point there (rectangles and circles must be turned into free lines\n"
                                    "  or ellipses before)\n"
                                    "  Ctrl+click on a slider to type a value\n"
+                                   "  Right click, Turn into a repeater: equidistant copies along a line. Drag the orange circle\n"
+                                   "  to change their distance and direction (Shift: in steps of 15 degrees), and the violet one to\n"
+                                   "  rotate every copy in its place. The green circle rotates the whole set\n"
+                                   "  Its first copy and these circles are only aligned with the repeater itself and with what was\n"
+                                   "  marked with A\n"
                                    "  Hold A to align: click one or two things and drag another. With one it follows its center,\n"
                                    "  focus and axes, with two the angle between them. The exact numbers are in the panel\n"
+                                   "  Then the green circle rotates it in its place until its axes match (Alt: freely)\n"
                                    "  Guides: align with the rest while moving something (Alt: move it freely)\n"
                                    "  Snap: points to multiples of 0.05, rotations to multiples of 15 degrees\n"
                                    "  Hold Alt to break a smooth joint          Right drag  move the view\n"
@@ -516,6 +527,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             const Vector2 position = frame.points[0], a = other.points[0];
             Vector2 new_position = position;
             bool has_changed = false;
+            bool turns = interface->alignment_turns && !interface->was_rotated;
             ImGui::PushID("alignment");
             ImGui::SeparatorText("Alignment");
             if (interface->reference_count == 1) {
@@ -523,7 +535,8 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 double distance = hypot(position.x - a.x, position.y - a.y);
                 double direction = distance > 1e-9 ? remainder(atan2(position.y - a.y, position.x - a.x) * 180.0 / M_PI - base, 360.0) : 0.0;
                 has_changed |= numberSlider("Distance", &distance, 0.0, 2.0, 0.0, 5.0, "%.4g");
-                has_changed |= numberSlider("Direction", &direction, -180.0, 180.0, -360.0, 360.0, "%.4g deg");
+                const bool direction_has_changed = numberSlider("Direction", &direction, -180.0, 180.0, -360.0, 360.0, "%.4g deg");
+                has_changed |= direction_has_changed;
                 if (ImGui::IsItemHovered() && other.axis_count > 0) ImGui::SetTooltip("From the axis of 1. Ctrl+click to type a value");
                 const double angle = (direction + base) * M_PI / 180.0;
                 if (has_changed) new_position = {a.x + distance * cos(angle), a.y + distance * sin(angle)};
@@ -543,10 +556,19 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                     ImGui::SameLine();
                 }
                 double axis_angle;
-                if (other.axis_count > 0 && ImGui::Button("On its axis")) alignmentShareAxis(scene, selected, references[0], interface->alignment_turns, INFINITY, &axis_angle);
+                if (other.axis_count > 0 && ImGui::Button("On its axis")) alignmentShareAxis(scene, selected, references[0], turns, INFINITY, &axis_angle);
                 if (other.axis_count == 0) ImGui::NewLine();
                 if (has_changed) sceneTranslateItems(scene, selected, {new_position.x - position.x, new_position.y - position.y});
-                if (frame.axis_count > 0 && other.axis_count > 0) ImGui::Checkbox("Turn to be parallel", &interface->alignment_turns);
+                if (frame.axis_count > 0 && other.axis_count > 0) {
+                    const bool was_checked = ImGui::Checkbox("Turn to be parallel", &turns);
+                    ImGui::SetItemTooltip("When it is on an axis of 1");
+                    if (was_checked) {
+                        interface->alignment_turns = turns;
+                        interface->was_rotated = false;
+                    }
+                    // Only if it is already on an axis
+                    if (turns && (was_checked || direction_has_changed)) alignmentShareAxis(scene, selected, references[0], true, 1e-9, &axis_angle);
+                }
             } else {
                 const Vector2 b = alignmentFrame(scene, references[1]).points[0];
                 const double reference_distance = hypot(b.x - a.x, b.y - a.y);
@@ -578,12 +600,53 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                         sceneTranslateItems(scene, selected, {new_position.x - position.x, new_position.y - position.y});
                     }
                     if (frame.axis_count > 0) {
-                        has_changed |= ImGui::Checkbox("Face halfway between them", &interface->alignment_turns);
+                        if (ImGui::Checkbox("Face halfway between them", &turns)) {
+                            interface->alignment_turns = turns;
+                            interface->was_rotated = false;
+                            has_changed = true;
+                        }
                         ImGui::SetItemTooltip("A flat side or a mirror sends the waves from one to the other");
-                        if (has_changed && interface->alignment_turns) alignmentFace(scene, selected, a, b);
+                        if (has_changed && turns) alignmentFace(scene, selected, a, b);
                     }
                 }
             }
+            // Around its first point, that stays in its place
+            if (frame.axis_count > 0) {
+                const AlignmentFrame current = alignmentFrame(scene, selected);
+                const bool has_two = interface->reference_count == 2;
+                const double base = has_two ? alignmentMiddleAngle(a, alignmentFrame(scene, references[1]).points[0], current.points[0]) : other.axis_count > 0 ? other.axes[0] : 0.0;
+                double rotation = remainder(current.axes[has_two ? current.facing_axis : 0] - base, 360.0);
+                const double previous = rotation;
+                if (numberSlider("Rotation", &rotation, -180.0, 180.0, -360.0, 360.0, "%.4g deg")) {
+                    sceneRotateAndScaleItems(scene, selected, current.points[0], rotation - previous, 1.0);
+                    interface->was_rotated = true;
+                }
+                ImGui::SetItemTooltip("%s. Ctrl+click to type a value", has_two ? "At 0 it faces halfway between 1 and 2" : other.axis_count > 0 ? "From the axis of 1" : "From horizontal");
+            }
+            ImGui::PopID();
+        }
+
+        // Copies along a line. Everything here keeps the center of the set, except moving it
+        if ((interface->selection == SELECTION_SHAPE || interface->selection == SELECTION_PULSE) && sceneGetRepeater(scene, selected).count > 1) {
+            Repeater repeater = sceneGetRepeater(scene, selected);
+            ImGui::PushID("repeater");
+            ImGui::SeparatorText("Repeater");
+            const Vector2 previous_center = alignmentFrame(scene, selected).points[0];
+            // Without the rounding errors around zero, that are ugly to read
+            Vector2 center = {fabs(previous_center.x) < 1e-12 ? 0.0 : previous_center.x, fabs(previous_center.y) < 1e-12 ? 0.0 : previous_center.y};
+            if (pointSlider("Center", &center.x)) sceneTranslateItems(scene, selected, {center.x - previous_center.x, center.y - previous_center.y});
+            double count = (double)repeater.count, distance = hypot(repeater.step.x, repeater.step.y);
+            double direction = atan2(repeater.step.y, repeater.step.x) * 180.0 / M_PI;
+            bool has_changed = numberSlider("Copies", &count, 2.0, 20.0, 2.0, MAX_COPIES, "%.0f");
+            has_changed |= numberSlider("Distance", &distance, 0.01, 1.0, 0.001, 5.0, "%.4g");
+            ImGui::SetItemTooltip("Between the centers of two copies. Ctrl+click to type a value");
+            has_changed |= numberSlider("Direction", &direction, -180.0, 180.0, -360.0, 360.0, "%.4g deg");
+            if (has_changed) sceneSetRepeater(scene, selected, {{distance * cos(direction * M_PI / 180.0), distance * sin(direction * M_PI / 180.0)}, (int64_t)round(count)});
+            if (ImGui::Button("Stop repeating")) sceneSetRepeater(scene, selected, {{0.0, 0.0}, 1});
+            ImGui::SetItemTooltip("Leaves only one, in the center");
+            ImGui::SameLine();
+            if (ImGui::Button("Separate")) wants_separate = true;
+            ImGui::SetItemTooltip("Turns every copy into an independent object");
             ImGui::PopID();
         }
 
@@ -605,6 +668,22 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             shapeTypeButtons(scene, shape_bit);
             int common_condition = commonCondition(scene, shape_bit);
             if (boundaryCombo("Boundary", scene, &common_condition, false)) setCondition(scene, shape_bit, common_condition);
+            bool has_custom_curves = false;
+            for (int i = 0; i < shape->curve_count; i++) has_custom_curves = has_custom_curves || scene->curves[shape->first_curve + i].type == CURVE_CUSTOM;
+            if (shape->form == FORM_FREE && !sceneIsEllipse(scene, shape_index) && !has_custom_curves) {
+                // The others have it with their sizes. Copies are rotated each one in its place
+                const Repeater repeater = shape->repeater;
+                shape->repeater = {{0.0, 0.0}, 1};
+                const double previous = alignmentOrientation(scene, {shape_bit, 0});
+                double rotation = previous;
+                if (numberSlider("Rotation##shape", &rotation, -180.0, 180.0, -360.0, 360.0, "%.4g deg")) {
+                    Vector2 low, high;
+                    sceneItemsBounds(scene, {shape_bit, 0}, &low, &high, previous);
+                    const double x = 0.5 * (low.x + high.x), y = 0.5 * (low.y + high.y), c = cos(previous * M_PI / 180.0), d = sin(previous * M_PI / 180.0);
+                    sceneRotateCopies(scene, shape_index, {c * x - d * y, d * x + c * y}, rotation - previous);
+                }
+                shape->repeater = repeater;
+            }
             if (ImGui::Button("Duplicate")) wants_duplicate = true;
             ImGui::SameLine();
             if (ImGui::Button("Delete")) wants_delete = true;
@@ -618,7 +697,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 has_changed |= numberSlider("Height", &rectangle.height, 0.01, 2.0, 0.005, 10.0, "%.4g");
                 has_changed |= numberSlider("Rotation", &rectangle.rotation, -180.0, 180.0, -360.0, 360.0, "%.4g deg");
                 if (has_changed) sceneSetRectangle(scene, shape_index, rectangle);
-                if (ImGui::Button("Turn into free lines")) shape->form = FORM_FREE;
+                if (ImGui::Button("Turn into free lines")) sceneFreeForm(scene, shape_index);
                 ImGui::SetItemTooltip("To move each corner on its own, bend the sides or add points");
             }
 
@@ -647,6 +726,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                     // Any curve can be turned into the ones with free ends
                     for (int i = CURVE_LINE; i <= CURVE_CUBIC_BEZIER; i++) {
                         if (!ImGui::Selectable(CURVE_TYPE_NAMES[i], (int)curve->type == i) || (int)curve->type == i) continue;
+                        sceneFreeForm(scene, shape_index);
                         *curve = curveApproximate(curve, (CurveType)i, curve->t_start, curve->t_end);
                     }
                     ImGui::EndCombo();
@@ -812,6 +892,8 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             const char* type_name = shape->type == SHAPE_OBSTACLE ? "Obstacle" : "Inside out";
             if (shape->form != FORM_FREE) snprintf(label, sizeof(label), "%d  %s, %s", i + 1, type_name, shape->form == FORM_CIRCLE ? "circle" : "rectangle");
             else snprintf(label, sizeof(label), "%d  %s, %d curve%s", i + 1, type_name, shape->curve_count, shape->curve_count == 1 ? "" : "s");
+            const size_t length = strlen(label);
+            if (shape->repeater.count > 1) snprintf(label + length, sizeof(label) - length, ", x%d", (int)shape->repeater.count);
             if (ImGui::Selectable(label, selectedItems(interface).shapes >> i & 1)) {
                 if (io->KeyCtrl) toggleItem(interface, SELECTION_SHAPE, i);
                 else selectItems(interface, {(uint64_t)1 << i, 0});
@@ -822,7 +904,8 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         if (scene->pulse_count == 0) ImGui::TextDisabled("None");
         for (int i = 0; i < scene->pulse_count; i++) {
             char label[64];
-            snprintf(label, sizeof(label), "Pulse %d", i + 1);
+            const int copy_count = (int)scene->pulses[i].repeater.count;
+            snprintf(label, sizeof(label), copy_count > 1 ? "Pulse %d, x%d" : "Pulse %d", i + 1, copy_count);
             if (ImGui::Selectable(label, selectedItems(interface).pulses >> i & 1)) {
                 if (io->KeyCtrl) toggleItem(interface, SELECTION_PULSE, i);
                 else selectItems(interface, {0, (uint64_t)1 << i});
@@ -967,7 +1050,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             bool is_control;
         };
         const int max_handles = 1024;
-        const int rotation_handle = -1, scale_handle = -2; // instead of the curve
+        const int rotation_handle = -1, scale_handle = -2, spacing_handle = -3, copy_rotation_handle = -4; // instead of the curve
         Handle handles[max_handles];
         int handle_count = 0;
         if (interface->is_editing && interface->selection == SELECTION_PULSE) {
@@ -1011,12 +1094,29 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 }
             }
         }
+        // References of the selection, if it is not one of them
+        int aligned_count = interface->reference_count;
+        for (int i = 0; i < interface->reference_count; i++) {
+            const SceneItems items = selectedItems(interface);
+            if ((items.shapes & interface->references[i].shapes) || (items.pulses & interface->references[i].pulses)) aligned_count = 0;
+        }
         // Rotation over the selection and scale at its lower right corner, inside of the view
-        Vector2 selection_low = {}, selection_high = {};
-        if (interface->is_editing && (interface->selection == SELECTION_SHAPE || interface->selection == SELECTION_GROUP)) {
+        Vector2 selection_low = {}, selection_high = {}, selection_corners[4] = {};
+        double selection_orientation = 0.0, copy_orientation = 0.0; // of the first copy of a repeater
+        Vector2 copy_center = {};
+        if (interface->selection != SELECTION_GROUP) interface->oriented_group = {};
+        const bool is_repeater = interface->is_editing && (interface->selection == SELECTION_SHAPE || interface->selection == SELECTION_PULSE)
+            && sceneGetRepeater(scene, selectedItems(interface)).count > 1;
+        if (is_repeater) {
+            // At the center of the last copy
+            const Repeater repeater = sceneGetRepeater(scene, selectedItems(interface));
+            const Vector2 center = alignmentFrame(scene, selectedItems(interface)).points[0];
+            const double half = 0.5 * (double)(repeater.count - 1);
+            handles[handle_count++] = {spacing_handle, 0, {center.x + half * repeater.step.x, center.y + half * repeater.step.y}, true};
+        }
+        if (interface->is_editing && (interface->selection == SELECTION_SHAPE || interface->selection == SELECTION_GROUP || is_repeater)) {
             const SceneItems items = selectedItems(interface);
             sceneItemsBounds(scene, items, &selection_low, &selection_high);
-            const Vector2 low = selection_low, high = selection_high;
             bool has_custom_curves = false;
             for (int i = 0; i < scene->shape_count; i++) {
                 for (int j = 0; j < scene->shapes[i].curve_count && (items.shapes >> i & 1); j++) {
@@ -1024,27 +1124,72 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 }
             }
             if (!has_custom_curves) {
-                if (interface->drag != DRAG_ROTATION && interface->drag != DRAG_SCALE) interface->drag_center = {0.5 * (low.x + high.x), 0.5 * (low.y + high.y)};
+                // The handles and the center belong to a box that is rotated with the
+                // selection, so they are always in the same place with respect to it
+                if (interface->selection == SELECTION_GROUP) {
+                    const double first_orientation = items.shapes ? alignmentOrientation(scene, {items.shapes & -items.shapes, 0}) : 0.0;
+                    if (items.shapes != interface->oriented_group.shapes || items.pulses != interface->oriented_group.pulses) interface->group_orientation = first_orientation;
+                    interface->oriented_group = items;
+                    selection_orientation = remainder(first_orientation - interface->group_orientation, 360.0);
+                } else {
+                    selection_orientation = alignmentOrientation(scene, items);
+                }
+                Vector2 low, high;
+                sceneItemsBounds(scene, items, &low, &high, selection_orientation);
+                const double c = cos(selection_orientation * M_PI / 180.0), d = sin(selection_orientation * M_PI / 180.0);
                 const double margin = 16.0 / pixels_per_unit;
+                // Its corners, its center, and the handles over it and at its lower right corner
+                Vector2 points[7] = {{low.x, low.y}, {high.x, low.y}, {high.x, high.y}, {low.x, high.y}, {0.5 * (low.x + high.x), 0.5 * (low.y + high.y)},
+                                     {0.5 * (low.x + high.x), high.y + 2.0 * margin}, {high.x + margin, low.y - margin}};
+                for (Vector2& point : points) point = {c * point.x - d * point.y, d * point.x + c * point.y};
+                memcpy(selection_corners, points, sizeof(selection_corners));
+                const Vector2 center = points[4];
+                Vector2* const positions = &points[5];
+                if (interface->drag != DRAG_ROTATION && interface->drag != DRAG_SCALE && interface->drag != DRAG_COPY_ROTATION) {
+                    // With references it keeps its place with respect to them
+                    interface->drag_center = aligned_count > 0 ? alignmentFrame(scene, items).points[0] : center;
+                }
                 const double half_width = 0.5 * view_size.x / pixels_per_unit - margin, half_height = 0.5 * view_size.y / pixels_per_unit - margin;
-                Vector2 positions[2] = {{0.5 * (low.x + high.x), high.y + 2.0 * margin}, {high.x + margin, low.y - margin}};
                 // Rotating a circle does nothing
-                const bool is_circle = interface->selection == SELECTION_SHAPE && scene->shapes[interface->selected_index].form == FORM_CIRCLE;
+                const bool is_circle = interface->selection == SELECTION_SHAPE && scene->shapes[interface->selected_index].form == FORM_CIRCLE && !is_repeater;
                 for (int i = is_circle ? 1 : 0; i < 2; i++) {
-                    positions[i].x = fmin(fmax(positions[i].x, top_down_view->center_x - half_width), top_down_view->center_x + half_width);
-                    positions[i].y = fmin(fmax(positions[i].y, top_down_view->center_y - half_height), top_down_view->center_y + half_height);
+                    // If it is out of the view, move it towards the center
+                    const double center_x = center.x - top_down_view->center_x, center_y = center.y - top_down_view->center_y;
+                    if (fabs(center_x) < half_width && fabs(center_y) < half_height) {
+                        const double x = positions[i].x - center.x, y = positions[i].y - center.y;
+                        double t = 1.0;
+                        if (x != 0.0) t = fmin(t, (half_width - (x > 0.0 ? center_x : -center_x)) / fabs(x));
+                        if (y != 0.0) t = fmin(t, (half_height - (y > 0.0 ? center_y : -center_y)) / fabs(y));
+                        positions[i] = {center.x + t * x, center.y + t * y};
+                    } else {
+                        positions[i].x = fmin(fmax(positions[i].x, top_down_view->center_x - half_width), top_down_view->center_x + half_width);
+                        positions[i].y = fmin(fmax(positions[i].y, top_down_view->center_y - half_height), top_down_view->center_y + half_height);
+                    }
                     if (interface->drag == (i == 0 ? DRAG_ROTATION : DRAG_SCALE)) positions[i] = mouse;
                     handles[handle_count++] = {i == 0 ? rotation_handle : scale_handle, 0, positions[i], i == 0};
+                }
+                if (is_repeater && interface->selection == SELECTION_SHAPE && scene->shapes[interface->selected_index].form != FORM_CIRCLE) {
+                    // The same over the first copy, as if it was alone
+                    Repeater* repeater = &scene->shapes[interface->selected_index].repeater;
+                    const Repeater previous = *repeater;
+                    *repeater = {{0.0, 0.0}, 1};
+                    copy_center = alignmentFrame(scene, items).points[0];
+                    copy_orientation = alignmentOrientation(scene, items);
+                    sceneItemsBounds(scene, items, &low, &high, copy_orientation);
+                    *repeater = previous;
+                    const double cosine = cos(copy_orientation * M_PI / 180.0), sine = sin(copy_orientation * M_PI / 180.0);
+                    const double x = 0.5 * (low.x + high.x), y = high.y + 2.0 * margin;
+                    handles[handle_count++] = {copy_rotation_handle, 0, interface->drag == DRAG_COPY_ROTATION ? mouse : Vector2{cosine * x - sine * y, sine * x + cosine * y}, true};
                 }
             }
         }
 
         int hovered_handle = -1;
-        if (view_is_hovered && interface->tool == TOOL_SELECT && !io->KeyCtrl && !picks_references) { // those clicks are for whole shapes
+        if (view_is_hovered && interface->tool == TOOL_SELECT && !io->KeyCtrl) { // those clicks are for whole shapes
             double closest = pick_distance;
             for (int i = 0; i < handle_count; i++) {
                 double distance = hypot(handles[i].position.x - mouse.x, handles[i].position.y - mouse.y);
-                if (distance >= closest) continue;
+                if (distance >= closest || (picks_references && (handles[i].curve >= 0 || handles[i].curve == scale_handle))) continue;
                 closest = distance;
                 hovered_handle = i;
             }
@@ -1056,45 +1201,57 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
 
         // What a click would select: pulses, then outlines, then the inside of obstacles
         SelectionType picked = SELECTION_NONE;
-        int picked_index = 0, picked_curve = 0;
+        int picked_index = 0, picked_curve = 0, picked_copy = 0;
         double picked_position = -1.0; // in the curve, from 0 to 1. Negative if it is not over an outline
         if (view_is_hovered && interface->is_editing && interface->tool == TOOL_SELECT && (opens_menu || (hovered_handle < 0 && interface->drag == DRAG_NONE))) {
             for (int i = 0; i < scene->pulse_count; i++) {
-                if (hypot(scene->pulses[i].center.x - mouse.x, scene->pulses[i].center.y - mouse.y) > 1.5 * pick_distance) continue;
-                picked = SELECTION_PULSE;
-                picked_index = i;
+                const Pulse* pulse = &scene->pulses[i];
+                for (int copy = 0; copy < pulse->repeater.count; copy++) {
+                    if (hypot(pulse->center.x + copy * pulse->repeater.step.x - mouse.x, pulse->center.y + copy * pulse->repeater.step.y - mouse.y) > 1.5 * pick_distance) continue;
+                    picked = SELECTION_PULSE;
+                    picked_index = i;
+                    picked_copy = copy;
+                }
             }
             double closest = pick_distance;
-            int inside_shape = -1, inside_container = -1;
+            int inside_shape = -1, inside_container = -1, inside_copy = 0;
             for (int i = 0; i < scene->shape_count && picked != SELECTION_PULSE; i++) {
                 const Shape* shape = &scene->shapes[i];
-                int winding = 0;
+                int windings[MAX_COPIES] = {};
                 for (int j = 0; j < shape->curve_count; j++) {
                     const Curve* curve = &scene->curves[shape->first_curve + j];
                     const int segment_count = 64;
                     Vector2 a = curveEvaluate(curve, curve->t_start);
                     for (int k = 1; k <= segment_count; k++) {
                         Vector2 b = curveEvaluate(curve, curve->t_start + (curve->t_end - curve->t_start) * k / segment_count);
-                        Vector2 side = {b.x - a.x, b.y - a.y}, offset = {mouse.x - a.x, mouse.y - a.y};
-                        double length_squared = side.x * side.x + side.y * side.y;
-                        double t = length_squared > 0.0 ? (side.x * offset.x + side.y * offset.y) / length_squared : 0.0;
-                        t = fmin(fmax(t, 0.0), 1.0);
-                        double distance = hypot(offset.x - t * side.x, offset.y - t * side.y);
-                        if (distance < closest) {
-                            closest = distance;
-                            picked = SELECTION_SHAPE;
-                            picked_index = i;
-                            picked_curve = j;
-                            picked_position = (k - 1 + t) / segment_count;
-                        }
-                        if ((a.y <= mouse.y) != (b.y <= mouse.y)) {
-                            bool is_right = a.x + side.x * (mouse.y - a.y) / side.y > mouse.x;
-                            if (is_right) winding += b.y > a.y ? 1 : -1;
+                        const Vector2 side = {b.x - a.x, b.y - a.y};
+                        const double length_squared = side.x * side.x + side.y * side.y;
+                        for (int copy = 0; copy < shape->repeater.count; copy++) {
+                            const Vector2 offset = {mouse.x - copy * shape->repeater.step.x - a.x, mouse.y - copy * shape->repeater.step.y - a.y};
+                            double t = length_squared > 0.0 ? (side.x * offset.x + side.y * offset.y) / length_squared : 0.0;
+                            t = fmin(fmax(t, 0.0), 1.0);
+                            double distance = hypot(offset.x - t * side.x, offset.y - t * side.y);
+                            if (distance < closest) {
+                                closest = distance;
+                                picked = SELECTION_SHAPE;
+                                picked_index = i;
+                                picked_curve = j;
+                                picked_copy = copy;
+                                picked_position = (k - 1 + t) / segment_count;
+                            }
+                            if ((offset.y >= 0.0) != (offset.y >= side.y)) {
+                                bool is_right = side.x * offset.y / side.y > offset.x;
+                                if (is_right) windings[copy] += side.y > 0.0 ? 1 : -1;
+                            }
                         }
                         a = b;
                     }
                 }
-                if (winding != 0) (shape->type == SHAPE_OBSTACLE ? inside_shape : inside_container) = i;
+                for (int copy = 0; copy < shape->repeater.count; copy++) {
+                    if (windings[copy] == 0) continue;
+                    (shape->type == SHAPE_OBSTACLE ? inside_shape : inside_container) = i;
+                    if (shape->type == SHAPE_OBSTACLE || inside_shape < 0) inside_copy = copy;
+                }
             }
             // The inside of the others is only for the menu, there has to be a place
             // to start an area
@@ -1104,6 +1261,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             if (picked == SELECTION_NONE && inside_shape >= 0) {
                 picked = SELECTION_SHAPE;
                 picked_index = inside_shape;
+                picked_copy = inside_copy;
                 bool was_selected = interface->selection == SELECTION_SHAPE && interface->selected_index == inside_shape;
                 picked_curve = was_selected ? interface->selected_curve : 0;
             }
@@ -1142,8 +1300,12 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 interface->drag_start = snapped_mouse;
             } else if (uses_editor && hovered_handle >= 0) {
                 const Handle* handle = &handles[hovered_handle];
-                interface->drag = handle->curve == rotation_handle ? DRAG_ROTATION : handle->curve == scale_handle ? DRAG_SCALE : DRAG_HANDLE;
+                interface->drag = handle->curve == rotation_handle ? DRAG_ROTATION : handle->curve == scale_handle ? DRAG_SCALE : handle->curve == spacing_handle ? DRAG_SPACING
+                    : handle->curve == copy_rotation_handle ? DRAG_COPY_ROTATION : DRAG_HANDLE;
                 interface->drag_start = handle->position;
+                interface->drag_orientation = interface->drag == DRAG_COPY_ROTATION ? copy_orientation : selection_orientation;
+                if (interface->drag == DRAG_COPY_ROTATION) interface->drag_center = copy_center;
+                interface->drag_copy = 0;
                 if (interface->drag == DRAG_HANDLE) {
                     interface->drag_curve = handle->curve;
                     interface->drag_point = handle->point;
@@ -1160,6 +1322,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 toggleItem(interface, picked, picked_index);
             } else if (uses_editor) {
                 interface->drag = DRAG_SELECTION;
+                interface->drag_copy = picked_copy;
                 interface->pressed = SELECTION_NONE;
                 if (picks_references) {
                     // If it is only a click, the selection goes back to this
@@ -1239,26 +1402,69 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 if (shape_low.x >= low.x && shape_low.y >= low.y && shape_high.x <= high.x && shape_high.y <= high.y) items.shapes |= (uint64_t)1 << i;
             }
             for (int i = 0; i < scene->pulse_count; i++) {
-                const Vector2 center = scene->pulses[i].center;
-                if (center.x >= low.x && center.y >= low.y && center.x <= high.x && center.y <= high.y) items.pulses |= (uint64_t)1 << i;
+                const Pulse* pulse = &scene->pulses[i];
+                const double copies = (double)(pulse->repeater.count - 1);
+                const Vector2 centers[2] = {pulse->center, {pulse->center.x + copies * pulse->repeater.step.x, pulse->center.y + copies * pulse->repeater.step.y}};
+                bool is_inside = true;
+                for (Vector2 center : centers) is_inside = is_inside && center.x >= low.x && center.y >= low.y && center.x <= high.x && center.y <= high.y;
+                if (is_inside) items.pulses |= (uint64_t)1 << i;
             }
             selectItems(interface, items);
         }
         char drag_label[96] = "";
-        if ((interface->drag == DRAG_ROTATION || interface->drag == DRAG_SCALE) && is_dragging) {
+        Vector2 aligned_line[2] = {}; // axis of what is being rotated
+        bool has_aligned_line = false;
+        const bool rotates_copies = interface->drag == DRAG_COPY_ROTATION;
+        if ((interface->drag == DRAG_ROTATION || interface->drag == DRAG_SCALE || rotates_copies) && is_dragging) {
             memcpy(scene, &interface->history[interface->history_position], sizeof(Scene));
             Vector2 center = interface->drag_center;
             Vector2 before = {interface->drag_start.x - center.x, interface->drag_start.y - center.y}, after = {mouse.x - center.x, mouse.y - center.y};
-            if (interface->drag == DRAG_ROTATION) {
+            if (interface->drag != DRAG_SCALE) {
                 double rotation = remainder((atan2(after.y, after.x) - atan2(before.y, before.x)) * 180.0 / M_PI, 360.0);
-                if (snaps || io->KeyShift) rotation = round(rotation / 15.0) * 15.0;
-                sceneRotateAndScaleItems(scene, selectedItems(interface), center, rotation, 1.0);
-                snprintf(drag_label, sizeof(drag_label), "%.1f deg", rotation);
+                const bool has_steps = snaps || io->KeyShift;
+                const double tolerance = fmin(pick_distance / fmax(hypot(after.x, after.y), 1e-6) * 180.0 / M_PI, 5.0);
+                const bool is_attracted = !io->KeyAlt && !has_steps && (aligned_count > 0 || interface->guides_enabled);
+                const AlignedRotation aligned = alignmentRotation(scene, selectedItems(interface), interface->references, aligned_count, rotation,
+                                                                  has_steps ? 15.0 : 0.0, is_attracted ? tolerance : 0.0, rotates_copies ? 0 : -1);
+                if (aligned.description || (has_steps && aligned_count > 0)) {
+                    rotation = aligned.rotation;
+                } else {
+                    // The steps are of the whole angle, to be able to go back to a round one
+                    const double orientation = interface->drag_orientation + rotation;
+                    const double step = has_steps ? 15.0 : 90.0, correction = round(orientation / step) * step - orientation;
+                    if (has_steps || (is_attracted && !rotates_copies && interface->guides_enabled && fabs(correction) < tolerance)) rotation += correction;
+                }
+                if (aligned.description) {
+                    const double angle = aligned.direction * M_PI / 180.0, length = 4.0; // more than the domain
+                    aligned_line[0] = {center.x - length * cos(angle), center.y - length * sin(angle)};
+                    aligned_line[1] = {center.x + length * cos(angle), center.y + length * sin(angle)};
+                    has_aligned_line = true;
+                }
+                if (rotates_copies) sceneRotateCopies(scene, interface->selected_index, center, rotation);
+                else sceneRotateAndScaleItems(scene, selectedItems(interface), center, rotation, 1.0);
+                if (aligned_count > 0 && !rotates_copies) interface->was_rotated = true;
+                snprintf(drag_label, sizeof(drag_label), "%.1f deg%s%s", remainder(interface->drag_orientation + rotation, 360.0), aligned.description ? ", " : "",
+                         aligned.description ? aligned.description : "");
             } else {
                 double scale = fmin(fmax(hypot(after.x, after.y) / hypot(before.x, before.y), 0.05), 20.0);
                 sceneRotateAndScaleItems(scene, selectedItems(interface), center, 0.0, scale);
                 snprintf(drag_label, sizeof(drag_label), "%.0f%%", scale * 100.0);
             }
+        }
+        if (interface->drag == DRAG_SPACING && is_dragging) {
+            // The last copy follows the mouse and the first one stays in its place
+            memcpy(scene, &interface->history[interface->history_position], sizeof(Scene));
+            const SceneItems item = selectedItems(interface);
+            Repeater repeater = sceneGetRepeater(scene, item);
+            const double copies = (double)(repeater.count - 1);
+            const Vector2 center = alignmentFrame(scene, item).points[0];
+            const Vector2 first = {center.x - 0.5 * copies * repeater.step.x, center.y - 0.5 * copies * repeater.step.y};
+            const double distance = fmax(hypot(snapped_mouse.x - first.x, snapped_mouse.y - first.y) / copies, 0.001);
+            double direction = atan2(snapped_mouse.y - first.y, snapped_mouse.x - first.x) * 180.0 / M_PI;
+            if (io->KeyShift) direction = round(direction / 15.0) * 15.0;
+            repeater.step = {distance * cos(direction * M_PI / 180.0), distance * sin(direction * M_PI / 180.0)};
+            sceneSetRepeater(scene, item, repeater);
+            sceneTranslateItems(scene, item, {first.x + 0.5 * copies * repeater.step.x - center.x, first.y + 0.5 * copies * repeater.step.y - center.y});
         }
         if (interface->drag == DRAG_HANDLE && is_dragging) {
             memcpy(scene, &interface->history[interface->history_position], sizeof(Scene));
@@ -1362,6 +1568,11 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
 
         // Align what was moved with the references, or with everything else
         AlignmentGuides guides = {};
+        if (has_aligned_line) {
+            guides.lines[0][0] = aligned_line[0];
+            guides.lines[0][1] = aligned_line[1];
+            guides.line_count = 1;
+        }
         if (is_dragging) {
             bool moves_everything = interface->drag == DRAG_SELECTION;
             if (interface->drag == DRAG_HANDLE) {
@@ -1371,26 +1582,44 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 moves_everything = interface->drag_point == center_point && (!is_shape || center_point == 2 || sceneIsEllipse(scene, interface->selected_index));
             }
             const SceneItems items = selectedItems(interface);
-            const bool aligns = interface->drag == DRAG_SELECTION && interface->drag_aligns;
-            for (int i = interface->reference_count - 1; i >= 0 && aligns; i--) {
+            const bool chooses = interface->drag == DRAG_SELECTION && interface->drag_aligns;
+            int reference_count = interface->reference_count;
+            for (int i = interface->reference_count - 1; i >= 0; i--) {
                 // The one that is dragged is not a reference
                 if (!(interface->references[i].shapes & items.shapes) && !(interface->references[i].pulses & items.pulses)) continue;
+                reference_count = 0;
+                if (!chooses) continue;
                 if (i == 0) interface->references[0] = interface->references[1];
                 interface->reference_count--;
             }
-            const int reference_count = aligns ? interface->reference_count : 0;
-            if (moves_everything && (reference_count > 0 || (interface->guides_enabled && !snaps && !io->KeyShift && !io->KeyAlt))) {
-                alignmentSnap(scene, items, interface->references, reference_count, interface->alignment_turns, pick_distance, &guides);
+            // Without the key the first copy of a repeater still uses the references, and
+            // dragging it from another copy is like dragging any other thing
+            const bool moves_base = moves_everything && !chooses && interface->selection != SELECTION_GROUP && interface->drag_copy == 0 && sceneGetRepeater(scene, items).count > 1;
+            if (chooses) reference_count = interface->reference_count;
+            else if (interface->drag == DRAG_SELECTION && !moves_base) reference_count = 0;
+            const bool changes_step = interface->drag == DRAG_SPACING;
+            const bool has_steps = snaps || io->KeyShift;
+            const bool aligns = !io->KeyAlt && ((chooses && reference_count > 0) || (!has_steps && (reference_count > 0 || interface->guides_enabled)));
+            if (aligns && changes_step) {
+                alignmentSnapStep(scene, &interface->history[interface->history_position], items, interface->references, reference_count, pick_distance, &guides);
+            } else if (aligns && moves_everything) {
+                if (moves_base) alignmentSnapBase(scene, &interface->history[interface->history_position], items, interface->references, reference_count, pick_distance, &guides);
+                else alignmentSnap(scene, items, interface->references, reference_count, interface->alignment_turns && !interface->was_rotated, pick_distance, &guides);
                 if (reference_count == 1) {
-                    const Vector2 a = alignmentFrame(scene, interface->references[0]).points[0], b = alignmentFrame(scene, items).points[0];
+                    const Vector2 a = alignmentFrame(scene, interface->references[0]).points[0], b = alignmentFrame(scene, items, moves_base ? 0 : -1).points[0];
                     snprintf(drag_label, sizeof(drag_label), "distance %.3f", hypot(b.x - a.x, b.y - a.y));
                 } else if (reference_count == 2) {
                     snprintf(drag_label, sizeof(drag_label), "%.1f deg%s", guides.angle, guides.is_same_distance ? ", same distance" : "");
                 }
             }
+            if (changes_step) {
+                const Vector2 step = sceneGetRepeater(scene, items).step;
+                snprintf(drag_label, sizeof(drag_label), "distance %.3f, %.1f deg", hypot(step.x, step.y), atan2(step.y, step.x) * 180.0 / M_PI);
+            }
         } else if (picks_references && view_is_hovered) {
             const char* const hints[3] = {"Click what to align with", "Drag something to align it with 1, or click another", "Drag something to choose its angle with 1 and 2"};
-            snprintf(drag_label, sizeof(drag_label), "%s", hints[interface->reference_count]);
+            const bool can_rotate = hovered_handle >= 0 && aligned_count > 0;
+            snprintf(drag_label, sizeof(drag_label), "%s", can_rotate ? handles[hovered_handle].curve == spacing_handle ? "Drag to align the last copy, the center or the line" : "Drag to rotate it into alignment" : hints[interface->reference_count]);
         }
 
         // Small moves with the arrows, in one change until they are released
@@ -1530,15 +1759,24 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 bool is_hovered = picked == SELECTION_SHAPE && picked_index == i;
                 for (int j = 0; j < shape->curve_count; j++) {
                     const Curve* curve = &scene->curves[shape->first_curve + j];
-                    const int segment_count = 64;
-                    ImVec2 points[segment_count + 1];
+                    const int max_segment_count = 64;
+                    const int segment_count = curve->type == CURVE_LINE ? 1 : max_segment_count;
+                    ImVec2 points[max_segment_count + 1];
                     for (int k = 0; k <= segment_count; k++) {
                         Vector2 point = curveEvaluate(curve, curve->t_start + (curve->t_end - curve->t_start) * k / segment_count);
                         points[k] = ImVec2(origin.x + (float)point.x * pixels_per_unit, origin.y - (float)point.y * pixels_per_unit);
                     }
-                    if (is_selected) draw_list->AddPolyline(points, segment_count + 1, is_group || j == interface->selected_curve ? selected_color : white, 8.0f);
-                    else if (is_hovered) draw_list->AddPolyline(points, segment_count + 1, IM_COL32(40, 120, 235, 130), 8.0f);
-                    draw_list->AddPolyline(points, segment_count + 1, boundaryColor(curve->boundary_condition), 3.5f);
+                    for (int copy = 0; copy < shape->repeater.count; copy++) {
+                        if (copy > 0) {
+                            for (int k = 0; k <= segment_count; k++) {
+                                points[k].x += (float)shape->repeater.step.x * pixels_per_unit;
+                                points[k].y -= (float)shape->repeater.step.y * pixels_per_unit;
+                            }
+                        }
+                        if (is_selected) draw_list->AddPolyline(points, segment_count + 1, is_group || j == interface->selected_curve ? selected_color : white, 8.0f);
+                        else if (is_hovered) draw_list->AddPolyline(points, segment_count + 1, IM_COL32(40, 120, 235, 130), 8.0f);
+                        draw_list->AddPolyline(points, segment_count + 1, boundaryColor(curve->boundary_condition), 3.5f);
+                    }
                 }
                 // Lines from the control points to their ends
                 for (int j = 0; j < shape->curve_count && is_selected && !is_group; j++) {
@@ -1556,13 +1794,17 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             for (int i = 0; i < scene->pulse_count; i++) {
                 const Pulse* pulse = &scene->pulses[i];
                 bool is_selected = selected.pulses >> i & 1;
-                ImVec2 position = ImVec2(origin.x + (float)pulse->center.x * pixels_per_unit, origin.y - (float)pulse->center.y * pixels_per_unit);
-                draw_list->AddCircle(position, (float)pulse->radius * pixels_per_unit, is_selected ? selected_color : black, 0, is_selected ? 3.0f : 1.5f);
-                draw_list->AddCircleFilled(position, 4.0f, is_selected ? selected_color : black);
+                for (int copy = 0; copy < pulse->repeater.count; copy++) {
+                    const Vector2 center = {pulse->center.x + copy * pulse->repeater.step.x, pulse->center.y + copy * pulse->repeater.step.y};
+                    ImVec2 position = ImVec2(origin.x + (float)center.x * pixels_per_unit, origin.y - (float)center.y * pixels_per_unit);
+                    draw_list->AddCircle(position, (float)pulse->radius * pixels_per_unit, is_selected ? selected_color : black, 0, is_selected ? 3.0f : 1.5f);
+                    draw_list->AddCircleFilled(position, 4.0f, is_selected ? selected_color : black);
+                }
             }
             if (is_group && interface->tool == TOOL_SELECT) {
-                draw_list->AddRect(ImVec2(origin.x + (float)selection_low.x * pixels_per_unit, origin.y - (float)selection_high.y * pixels_per_unit),
-                                   ImVec2(origin.x + (float)selection_high.x * pixels_per_unit, origin.y - (float)selection_low.y * pixels_per_unit), selected_color, 0.0f, 1.5f);
+                ImVec2 corners[4];
+                for (int i = 0; i < 4; i++) corners[i] = ImVec2(origin.x + (float)selection_corners[i].x * pixels_per_unit, origin.y - (float)selection_corners[i].y * pixels_per_unit);
+                draw_list->AddQuad(corners[0], corners[1], corners[2], corners[3], selected_color, 1.5f);
             }
             if (interface->drag == DRAG_AREA && is_dragging) {
                 ImVec2 a = ImVec2(origin.x + (float)interface->drag_start.x * pixels_per_unit, origin.y - (float)interface->drag_start.y * pixels_per_unit), b = io->MousePos;
@@ -1571,10 +1813,11 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 draw_list->AddRect(low, high, selected_color, 0.0f, 1.5f);
             }
             for (int i = 0; i < handle_count && interface->tool == TOOL_SELECT; i++) {
+                if (picks_references && (handles[i].curve >= 0 || handles[i].curve == scale_handle)) continue; // they can't be used now
                 // While dragging they are one frame old, but the mouse is over the moving one
                 ImVec2 position = ImVec2(origin.x + (float)handles[i].position.x * pixels_per_unit, origin.y - (float)handles[i].position.y * pixels_per_unit);
                 bool is_transform = handles[i].curve < 0;
-                ImU32 fill = i == hovered_handle ? selected_color : is_transform ? IM_COL32(90, 215, 130, 255) : white;
+                ImU32 fill = i == hovered_handle ? selected_color : handles[i].curve == spacing_handle ? IM_COL32(250, 175, 50, 255) : handles[i].curve == copy_rotation_handle ? IM_COL32(185, 125, 255, 255) : is_transform ? IM_COL32(90, 215, 130, 255) : white;
                 if (handles[i].is_control) {
                     draw_list->AddCircleFilled(position, 5.0f, fill);
                     draw_list->AddCircle(position, 5.0f, black, 0, 1.5f);
@@ -1676,7 +1919,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             for (int i = 0; i < scene->shape_count; i++) {
                 if (!(items.shapes >> i & 1)) continue;
                 if (turns) scene->shapes[i].type = are_containers ? SHAPE_OBSTACLE : SHAPE_CONTAINER;
-                if (frees && scene->shapes[i].form == FORM_RECTANGLE) scene->shapes[i].form = FORM_FREE;
+                if (frees && scene->shapes[i].form == FORM_RECTANGLE) sceneFreeForm(scene, i);
                 if (stretches && scene->shapes[i].form == FORM_CIRCLE) scene->shapes[i].form = FORM_FREE;
                 if (rounds && scene->shapes[i].form == FORM_FREE && sceneIsEllipse(scene, i)) sceneTurnIntoCircle(scene, i);
             }
@@ -1698,6 +1941,19 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 if (ImGui::MenuItem("Add a point here", "Double click", false, scene->curve_count < MAX_CURVES)) split_position = position;
             }
         }
+        if (interface->selection == SELECTION_SHAPE || interface->selection == SELECTION_PULSE) {
+            if (!items.shapes) ImGui::Separator();
+            if (sceneGetRepeater(scene, items).count > 1) {
+                if (ImGui::MenuItem("Separate the copies")) wants_separate = true;
+                if (ImGui::MenuItem("Stop repeating")) sceneSetRepeater(scene, items, {{0.0, 0.0}, 1});
+            } else if (ImGui::MenuItem("Turn into a repeater")) {
+                // With half of its size between them, in multiples of 0.05
+                Vector2 low, high;
+                sceneItemsBounds(scene, items, &low, &high);
+                sceneSetRepeater(scene, items, {{ceil(1.5 * (high.x - low.x) / 0.05 - 1e-6) * 0.05, 0.0}, 3});
+            }
+            ImGui::SetItemTooltip("Equidistant copies along a line");
+        }
         ImGui::Separator();
         if (ImGui::MenuItem("Select all", "Ctrl+A")) wants_select_all = true;
         if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) ImGui::CloseCurrentPopup();
@@ -1717,6 +1973,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
     // Changes to the selection
     if (split_position >= 0.0 && interface->selection == SELECTION_SHAPE && scene->curve_count < MAX_CURVES) {
         const int curve_index = interface->selected_curve;
+        sceneFreeForm(scene, interface->selected_index);
         Curve* curve = &scene->curves[scene->shapes[interface->selected_index].first_curve + curve_index];
         double middle = curve->t_start + split_position * (curve->t_end - curve->t_start);
         Curve second = *curve;
@@ -1767,6 +2024,33 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 shows_error = true;
             }
             scratch->used = scratch_start;
+        }
+        if (wants_separate && has_items) {
+            // One stays, the others are pasted
+            Repeater repeater = sceneGetRepeater(scene, items);
+            const int copies = (int)repeater.count - 1;
+            const int curve_count = items.shapes ? scene->shapes[interface->selected_index].curve_count : 0;
+            if (scene->shape_count + (items.shapes ? copies : 0) > MAX_SHAPES || scene->curve_count + copies * curve_count > MAX_CURVES
+                || scene->pulse_count + (items.pulses ? copies : 0) > MAX_PULSES) {
+                snprintf(interface->file_error, sizeof(interface->file_error), "There is no space to separate them in the scene. It can have %d shapes, %d curves and %d pulses.",
+                         MAX_SHAPES, MAX_CURVES, MAX_PULSES);
+                shows_error = true;
+            } else {
+                if (items.shapes) scene->shapes[interface->selected_index].repeater = {{0.0, 0.0}, 1};
+                else scene->pulses[interface->selected_index].repeater = {{0.0, 0.0}, 1};
+                const size_t scratch_start = scratch->used;
+                Scene* object = memoryArenaPushArrayUncleared<Scene>(scratch, 1);
+                sceneCopyItems(object, scene, items);
+                SceneItems all = items;
+                for (int i = 1; i <= copies; i++) {
+                    SceneItems pasted;
+                    scenePasteItems(scene, object, {i * repeater.step.x, i * repeater.step.y}, &pasted);
+                    all.shapes |= pasted.shapes;
+                    all.pulses |= pasted.pulses;
+                }
+                scratch->used = scratch_start;
+                selectItems(interface, all);
+            }
         }
         if ((wants_delete || wants_cut) && has_items) {
             sceneRemoveItems(scene, items);
