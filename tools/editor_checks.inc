@@ -57,13 +57,13 @@ static void testInput(Interface* i, GLFWwindow*) {
     if (f == 144) s->damping = 0.5; CHORD(147, ImGuiKey_Q, false)
     if (f == 151) { expect(!i->should_quit && ImGui::IsPopupOpen("Unsaved changes", ImGuiPopupFlags_AnyPopup), "quitting with changes asks first"); }
     TAP(152, ImGuiKey_Escape) if (f == 156) expect(!i->should_quit && i->pending_action == FILE_ACTION_NONE && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup), "Esc cancels");
-    CHORD(157, ImGuiKey_O, false) if (f == 161) { expect(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup) && i->files->count == 5, "open dialog lists the scenes"); } TAP(162, ImGuiKey_Escape)
+    CHORD(157, ImGuiKey_O, false) if (f == 161) { expect(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup) && i->files->count == 6, "open dialog lists the scenes"); } TAP(162, ImGuiKey_Escape)
     if (f == 166) { memcpy(i->saved_scene, s, sizeof(Scene)); } TAP(167, ImGuiKey_N) if (f == 171) expect(strstr(i->path, "/scenes/") != nullptr, "N opens the next scene");
     if (f == 172) { i->settings.grid_size = 256; i->cells_per_vertex = 2; i->should_restart = true; } if (f == 176) expect(i->status.cells_per_side == 512, "the resolution can change while running");
     CHORD(178, ImGuiKey_N, false) if (f == 182) expect(s->shape_count == 0 && !i->path[0] && i->status.is_valid && i->is_editing, "new scene");
     // buttons of the toolbar, by position, and a click in the view for each
-    if (f >= 184 && f < 184 + 96) { int k = (f - 184) / 16, r = (f - 184) % 16; static const float xs[6] = {160, 242, 331, 417, 484, 558}; if (r == 0) io->AddMousePosEvent(i->settings.viewport_x / io->DisplayFramebufferScale.x + xs[k], i->settings.viewport_y / io->DisplayFramebufferScale.y - 23); if (r == 2 || r == 10) DOWN; if (r == 4 || r == 12) UP;
-        if (r == 7) { expect(i->tool == TOOL_CIRCLE + k, "toolbar button chooses the tool"); expect(s->shape_count + s->pulse_count == k, "and adds nothing yet"); }
+    if (f >= 184 && f < 184 + 96) { int k = (f - 184) / 16, r = (f - 184) % 16; static const float xs[6] = {160, 242, 331, 417, 484, 629}; if (r == 0) io->AddMousePosEvent(i->settings.viewport_x / io->DisplayFramebufferScale.x + xs[k], i->settings.viewport_y / io->DisplayFramebufferScale.y - 23); if (r == 2 || r == 10) DOWN; if (r == 4 || r == 12) UP;
+        if (r == 7) { expect(i->tool == (k == 5 ? TOOL_PULSE : TOOL_CIRCLE + k), "toolbar button chooses the tool"); expect(s->shape_count + s->pulse_count == k, "and adds nothing yet"); }
         if (r == 8) MOVE(-0.6 + 0.25 * k, 0.4 - 0.2 * k); if (r == 15) expect(s->shape_count + s->pulse_count == k + 1 && i->tool == TOOL_SELECT, "a click in the view places it"); }
     if (f == 282) { printf("       %d shapes, %d pulses\n", s->shape_count, s->pulse_count); expect(s->shape_count == 5 && s->pulse_count == 1, "toolbar tools add shapes"); expect(!i->status.error[0], "the new shapes are valid");
         expect(fabs(s->curves[0].parameters[0] + 0.6) < 0.005 && fabs(s->pulses[0].center.x - 0.65) < 0.005, "where the mouse was"); }
@@ -174,10 +174,10 @@ static void testInput3(Interface* i) {
     // the menu, with space for it below: its position comes from the style
     static ImVec2 menu;
     if (f == 282) { i->settings.top_down_view = {0, -0.4f, 1}; } if (f == 283) { n = i->history_count; menu = at(i, -0.2, 0.25); io->AddMousePosEvent(menu.x, menu.y); } if (f == 285) io->AddMouseButtonEvent(1, true); if (f == 287) io->AddMouseButtonEvent(1, false);
-    if (f == 291) io->AddMousePosEvent(menu.x + 40, menu.y + 20 + 23 * 6 + 8); if (f == 293) DOWN; if (f == 295) UP;
+    if (f == 291) io->AddMousePosEvent(menu.x + 40, menu.y + 20 + 23 * 7 + 8); if (f == 293) DOWN; if (f == 295) UP;
     if (f == 299) { expect(FORM == FORM_FREE && i->history_count == n + 1, "the menu turns it into an ellipse"); c[2] = 0.4; c[3] = 0.1; }
     if (f == 303) { io->AddMousePosEvent(menu.x, menu.y); n = i->history_count; } if (f == 305) io->AddMouseButtonEvent(1, true); if (f == 307) io->AddMouseButtonEvent(1, false);
-    if (f == 311) io->AddMousePosEvent(menu.x + 40, menu.y + 20 + 23 * 6 + 8); if (f == 313) DOWN; if (f == 315) UP;
+    if (f == 311) io->AddMousePosEvent(menu.x + 40, menu.y + 20 + 23 * 7 + 8); if (f == 313) DOWN; if (f == 315) UP;
     if (f == 319) { expect(FORM == FORM_CIRCLE && fabs(c[2] - 0.2) < 1e-9 && c[2] == c[3] && i->history_count == n + 1, "and back into a circle"); printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
 }
 // T4: groups, clipboard and the menu
@@ -282,7 +282,7 @@ static void testInput6(Interface* i) {
     #define TYPE(start, line, text) if (f == start) { PANEL_LINE(line); KEY(ImGuiMod_Ctrl, true); } if (f == start + 2) DOWN; if (f == start + 3) UP; if (f == start + 5) KEY(ImGuiMod_Ctrl, false); if (f == start + 7) io->AddInputCharactersUTF8(text); TAP(start + 9, ImGuiKey_Enter)
     #define CLICKMENU(start, line) if (f == start) io->AddMousePosEvent(menu.x + 40, MENU_LINE(line)); if (f == start + 2) DOWN; if (f == start + 4) UP;
     if (f == 5) { i->is_editing = true; s->shape_count = s->curve_count = s->pulse_count = 0; sceneAddCircle(s, SHAPE_OBSTACLE, 1, {0, 0.2}, 0.1); sceneAddCircle(s, SHAPE_OBSTACLE, 1, {-0.7, -0.7}, 0.05); sceneAddPulse(s, {0.4, -0.5}, 0.05, 1); }
-    if (f == 8) n = i->history_count; RIGHTCLICK(9, 0.0, 0.2) CLICKMENU(17, 8)
+    if (f == 8) n = i->history_count; RIGHTCLICK(9, 0.0, 0.2) CLICKMENU(17, 9)
     if (f == 25) { printf("       %d copies, step %g %g\n", (int)r.count, r.step.x, r.step.y); expect(r.count == 3 && NEAR(r.step.x, 0.3) && r.step.y == 0 && NEAR(c[0], -0.3), "the menu turns it into three, around where it was"); expect(i->history_count == n + 1 && s->shape_count == 2 && i->status.is_valid, "it is still one shape, and it is simulated"); }
     TYPE(26, 1, "4") if (f == 40) expect(r.count == 4 && NEAR(c[0], -0.45) && fabs(P(shape, 0).x) < 1e-12 && fabs(P(shape, 0).y - 0.2) < 1e-12, "the number of copies can be typed, with the same center");
     TYPE(41, 2, "0.25") if (f == 55) expect(fabs(r.step.x - 0.25) < 1e-12 && fabs(P(shape, 0).x) < 1e-12, "and the distance");
@@ -297,9 +297,9 @@ static void testInput6(Interface* i) {
     // copy, separate and undo
     TAP(152, ImGuiKey_Escape) TAP(156, ImGuiKey_Escape) CLICK(160, c[0], c[1]) if (f == 166) { expect(i->selection == SELECTION_SHAPE && i->selected_index == 0, "selected"); n = s->shape_count; }
     CHORD(167, ImGuiKey_D, false) if (f == 171) expect(s->shape_count == n + 1 && s->shapes[n].repeater.count == 4 && s->shapes[n].repeater.step.x == r.step.x, "its duplicate is a repeater"); CHORD(172, ImGuiKey_Z, false)
-    if (f == 176) i->settings.top_down_view = {0, -0.6f, 1}; RIGHTCLICK(177, c[0], c[1]) CLICKMENU(185, 8) if (f == 193) { expect(s->shape_count == n + 3 && r.count == 1 && __builtin_popcountll(i->group.shapes) == 4 && i->selection == SELECTION_GROUP, "separated in 4 shapes"); expect(s->shapes[n].form == FORM_CIRCLE && sceneValidate(s, error, sizeof(error)) && !i->status.error[0], "that are valid"); }
+    if (f == 176) i->settings.top_down_view = {0, -0.6f, 1}; RIGHTCLICK(177, c[0], c[1]) CLICKMENU(185, 9) if (f == 193) { expect(s->shape_count == n + 3 && r.count == 1 && __builtin_popcountll(i->group.shapes) == 4 && i->selection == SELECTION_GROUP, "separated in 4 shapes"); expect(s->shapes[n].form == FORM_CIRCLE && sceneValidate(s, error, sizeof(error)) && !i->status.error[0], "that are valid"); }
     CHORD(194, ImGuiKey_Z, false) if (f == 198) { expect(r.count == 4 && s->shape_count == n, "undo joins them"); }
-    TAP(199, ImGuiKey_Escape) RIGHTCLICK(203, c[0], c[1]) { static Vector2 a; if (f == 210) a = P(shape, 0); CLICKMENU(211, 9) if (f == 219) expect(r.count == 1 && hypot(c[0] - a.x, c[1] - a.y) < 1e-9, "Stop repeating leaves one in the center"); }
+    TAP(199, ImGuiKey_Escape) RIGHTCLICK(203, c[0], c[1]) { static Vector2 a; if (f == 210) a = P(shape, 0); CLICKMENU(211, 10) if (f == 219) expect(r.count == 1 && hypot(c[0] - a.x, c[1] - a.y) < 1e-9, "Stop repeating leaves one in the center"); }
     // pulses, whose menu is shorter
     if (f == 220) i->settings.top_down_view = {0, -0.6f, 1}; RIGHTCLICK(221, 0.4, -0.5) CLICKMENU(229, 5) if (f == 237) { const Pulse* p = &s->pulses[0]; expect(p->repeater.count == 3 && NEAR(p->repeater.step.x, 0.15) && NEAR(P(first_pulse, 0).x, 0.4), "pulses can be repeated"); expect(i->status.is_valid && !i->status.error[0], "and simulated"); }
     // without space for so many
@@ -385,4 +385,41 @@ static void testInput9(Interface* i) {
     // but not from another copy
     if (f == 141) { a = COPY(1); expect(i->reference_count == 1, "still marked"); } DRAGFROM(142, a.x + 0.044, a.y + 0.024, -0.1 + 0.044, 0.51 + 0.024)
     if (f == 155) { printf("       center %g %g\n", COPY(1).x, COPY(1).y); expect(fabs(COPY(1).x + 0.1) < 0.005 && fabs(COPY(1).y - 0.51) < 0.005, "from another copy it is dragged freely"); printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
+}
+// T10: mirrors keep their shape
+static void testInput10(Interface* i) {
+    ImGuiIO* io = &ImGui::GetIO(); Scene* s = i->scene; static int frame, n; int f = ++frame; char error[256]; i->guides_enabled = false;
+    static ImVec2 menu; Mirror m = {}; if (f > 5 && s->shape_count) m = sceneGetMirror(s, 0);
+    #define IS_MIRROR (s->shapes[0].form == FORM_MIRROR && sceneIsMirror(s, 0) && sceneValidate(s, error, sizeof(error)))
+    if (f == 5) { i->is_editing = true; s->shape_count = s->curve_count = s->pulse_count = 0; i->tool = TOOL_MIRROR; }
+    CLICK(6, -0.2, 0.0) if (f == 12) { expect(IS_MIRROR && NEAR(m.width, 1.0) && NEAR(m.thickness, 0.1) && i->selected_index == 0, "a new mirror"); n = i->history_count; }
+    // the ends of the opening, that are at (0.1, +-0.5)
+    DRAGFROM(13, 0.1, 0.5, 0.0, 0.4) if (f == 25) { Vector2 a = curveEvaluate(s->curves, s->curves[0].t_start), b = curveEvaluate(s->curves, s->curves[0].t_end); printf("       width %g, focus %g\n", m.width, m.focus); expect(IS_MIRROR && NEAR(a.x, 0.0) && NEAR(a.y, 0.4) && NEAR(b.x, 0.0) && NEAR(b.y, -0.4) && NEAR(m.vertex.x, -0.2), "the end follows the mouse, and the other one too"); expect(i->history_count == n + 1, "in one change"); }
+    static double focus, width; if (f == 26) { focus = m.focus; KEY(ImGuiMod_Shift, true); } DRAGFROM(27, 0.0, -0.4, 0.1, -0.3) if (f == 38) KEY(ImGuiMod_Shift, false); if (f == 40) expect(IS_MIRROR && fabs(m.focus - focus) < 1e-12 && NEAR(m.width, 0.6), "Shift keeps the focus");
+    DRAGFROM(41, -0.3, 0.0, -0.5, 0.1) if (f == 53) { expect(IS_MIRROR && NEAR(m.thickness, 0.3) && NEAR(m.width, 0.6) && NEAR(m.vertex.x, -0.2), "the back changes the thickness"); width = m.width; }
+    DRAGFROM(54, m.vertex.x, m.vertex.y, 0.1, 0.2) if (f == 66) expect(IS_MIRROR && NEAR(m.vertex.x, 0.1) && NEAR(m.vertex.y, 0.2) && fabs(m.width - width) < 1e-12 && fabs(m.focus - focus) < 1e-12, "the vertex moves everything");
+    // the back is at x = -0.2
+    if (f == 67) MOVE(-0.2, 0.35); if (f == 69) DOWN; if (f == 70) UP; if (f == 72) DOWN; if (f == 73) UP; if (f == 76) expect(IS_MIRROR && s->shapes[0].curve_count == 4, "a double click doesn't break it");
+    // free lines and back, from the menu
+    RIGHTCLICK(100, 0.0, 0.3) CLICKMENU(108, 7) if (f == 116) expect(s->shapes[0].form == FORM_FREE, "free lines"); RIGHTCLICK(117, 0.0, 0.3) CLICKMENU(125, 7) if (f == 133) expect(IS_MIRROR, "and a mirror again");
+    RIGHTCLICK(134, 0.0, 0.3) CLICKMENU(142, 7) DRAGFROM(150, -0.2, -0.1, -0.3, -0.3) if (f == 162) { expect(s->shapes[0].form == FORM_FREE && !sceneIsMirror(s, 0) && i->status.is_valid && !i->status.error[0], "free corners can be moved"); printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
+}
+// T11: lenses
+static void testInput11(Interface* i) {
+    ImGuiIO* io = &ImGui::GetIO(); Scene* s = i->scene; static int frame, n; int f = ++frame; char error[256]; i->guides_enabled = false;
+    static ImVec2 menu; Biconvex b = {}; const bool is_lens = s->shape_count && s->shapes[0].form == FORM_BICONVEX && sceneIsBiconvex(s, 0) && s->shapes[0].type == SHAPE_LENS; if (is_lens) b = sceneGetBiconvex(s, 0);
+    if (f == 5) { i->is_editing = true; s->shape_count = s->curve_count = s->pulse_count = 0; }
+    if (f == 6) io->AddMousePosEvent(i->settings.viewport_x / io->DisplayFramebufferScale.x + 555, i->settings.viewport_y / io->DisplayFramebufferScale.y - 23); if (f == 8) DOWN; if (f == 10) UP; if (f == 13) expect(i->tool == TOOL_LENS, "its button");
+    DRAGFROM(14, -0.5, 0.6, -0.2, -0.4) if (f == 27) { expect(is_lens && NEAR(b.height, 1.0) && NEAR(b.thickness, 0.3) && NEAR(b.center.x, -0.35) && b.rotation == 0, "a lens from corner to corner"); expect(i->status.is_valid && !i->status.error[0] && fabs(s->wave_speed / s->shapes[0].wave_speed - 1.5) < 1e-12, "it is simulated, with index 1.5"); n = i->history_count; }
+    DRAGFROM(28, -0.35, 0.6, -0.3, 0.5) if (f == 40) expect(is_lens && NEAR(b.height, 0.8) && NEAR(b.thickness, 0.3) && NEAR(b.center.y, 0.1) && NEAR(b.center.x, -0.35), "its ends change the height");
+    DRAGFROM(41, -0.2, 0.1, -0.15, 0.3) if (f == 53) expect(is_lens && NEAR(b.thickness, 0.4) && NEAR(b.height, 0.8), "its sides change the thickness");
+    DRAGFROM(54, -0.35, 0.1, 0.0, 0.0) if (f == 66) expect(is_lens && NEAR(b.center.x, 0.0) && NEAR(b.center.y, 0.0) && i->history_count == n + 3, "its center moves it");
+    // the panel: section, type, speed, index
+    TYPE(67, 2, "2") if (f == 80) expect(is_lens && fabs(s->shapes[0].wave_speed - 0.5 * s->wave_speed) < 1e-12, "the index can be typed");
+    TYPE(81, 1, "0.8") if (f == 94) expect(is_lens && fabs(s->shapes[0].wave_speed - 0.8) < 1e-12, "and the speed");
+    // copy, undo, other shapes
+    CHORD(95, ImGuiKey_D, false) if (f == 99) expect(s->shape_count == 2 && s->shapes[1].wave_speed == s->shapes[0].wave_speed && s->shapes[1].form == FORM_BICONVEX, "its copy has the same speed"); CHORD(100, ImGuiKey_Z, false)
+    if (f == 104) { s->shape_count = s->curve_count = 0; sceneAddRectangle(s, SHAPE_OBSTACLE, 1, {{0, 0}, 0.4, 0.3, 0}); }
+    RIGHTCLICK(107, 0.1, 0.1) CLICKMENU(115, 6) if (f == 123) expect(s->shapes[0].type == SHAPE_LENS && s->shapes[0].form == FORM_RECTANGLE && s->shapes[0].wave_speed > 0 && i->status.is_valid && !i->status.error[0], "the menu turns a rectangle into a lens");
+    RIGHTCLICK(124, 0.1, 0.1) CLICKMENU(132, 6) if (f == 140) { expect(s->shapes[0].type == SHAPE_OBSTACLE && s->shapes[0].wave_speed == 0 && sceneValidate(s, error, sizeof(error)), "and back"); printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
 }

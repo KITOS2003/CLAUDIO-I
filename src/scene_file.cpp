@@ -10,8 +10,8 @@
 #include <unistd.h>
 
 static const char* const BOUNDARY_TYPE_KEYWORDS[] = {"dirichlet", "neumann", "absorbing", "periodic"}; // indexed by BoundaryType
-static const char* const SHAPE_TYPE_KEYWORDS[] = {"obstacle", "container"};                            // indexed by ShapeType
-static const char* const SHAPE_FORM_KEYWORDS[] = {"", "rectangle", "circle"}; // by ShapeForm
+static const char* const SHAPE_TYPE_KEYWORDS[] = {"obstacle", "container", "lens"};                           // indexed by ShapeType
+static const char* const SHAPE_FORM_KEYWORDS[] = {"", "rectangle", "circle", "mirror", "biconvex"}; // by ShapeForm
 
 // The numbers of a curve are its parameters and then, if it has one, its range
 struct CurveFormat {
@@ -94,7 +94,7 @@ bool sceneFileLoad(Scene* scene, const char* path, MemoryArena* scratch, char* e
             first_number = 2;
             max_numbers = format->parameter_count + (format->has_range ? 2 : 0);
             min_numbers = format->range_is_optional ? format->parameter_count : max_numbers;
-        } else if (strcmp(keyword, "wave_speed") == 0 || strcmp(keyword, "damping") == 0 || strcmp(keyword, "rotated") == 0) {
+        } else if (strcmp(keyword, "wave_speed") == 0 || strcmp(keyword, "damping") == 0 || strcmp(keyword, "rotated") == 0 || strcmp(keyword, "speed") == 0) {
             first_number = 1;
             min_numbers = max_numbers = 1;
         } else if (strcmp(keyword, "repeat") == 0) {
@@ -163,6 +163,9 @@ bool sceneFileLoad(Scene* scene, const char* path, MemoryArena* scratch, char* e
             }
         } else if (strcmp(keyword, "wave_speed") == 0) {
             loaded->wave_speed = numbers[0];
+        } else if (strcmp(keyword, "speed") == 0) {
+            if (loaded->shape_count == 0 || loaded->shapes[loaded->shape_count - 1].type != SHAPE_LENS) snprintf(message, sizeof(message), "'speed' must come after a lens");
+            else loaded->shapes[loaded->shape_count - 1].wave_speed = numbers[0];
         } else if (strcmp(keyword, "rotated") == 0) {
             if (loaded->shape_count == 0) snprintf(message, sizeof(message), "'rotated' must come after a shape");
             else loaded->shapes[loaded->shape_count - 1].rotation = numbers[0];
@@ -295,6 +298,11 @@ bool sceneFileSave(const Scene* scene, const char* path, char* error, size_t err
     for (int i = 0; i < scene->shape_count; i++) {
         const Shape* shape = &scene->shapes[i];
         fprintf(file, "\nshape %s%s%s\n", SHAPE_TYPE_KEYWORDS[shape->type], shape->form == FORM_FREE ? "" : " ", SHAPE_FORM_KEYWORDS[shape->form]);
+        if (shape->type == SHAPE_LENS) {
+            fputs("    speed", file);
+            writeNumber(file, shape->wave_speed);
+            fputc('\n', file);
+        }
         if (shape->repeater.count > 1) {
             fprintf(file, "    repeat %d", (int)shape->repeater.count);
             writeNumber(file, shape->repeater.step.x);

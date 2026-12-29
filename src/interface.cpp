@@ -126,7 +126,100 @@ static void setCondition(Scene* scene, uint64_t shapes, int condition) {
     }
 }
 
-// Selector of which side of some shapes is solid.
+static const ImU32 LENS_COLOR = IM_COL32(0, 150, 136, 255);
+
+// Fills the current path with the rule of the simulation: the inside is where the
+// contour goes around some times, in any direction. The one of ImGui needs points in
+// clockwise order and without crossings.
+static void fillPath(ImDrawList* draw_list, MemoryArena* scratch, ImU32 color) {
+    const size_t scratch_start = scratch->used;
+    const int count = draw_list->_Path.Size;
+    struct Side {
+        float middle, low, high; // x at the heights of the slice
+        int winding;
+    };
+    Side* sides = memoryArenaPushArray<Side>(scratch, count);
+    ImVec2* points = memoryArenaPushArray<ImVec2>(scratch, count);
+    memcpy(points, draw_list->_Path.Data, count * sizeof(ImVec2));
+    draw_list->PathClear();
+
+    // Between the heights of the points and of the crossings, sides don't cross
+    float* heights = memoryArenaPushArray<float>(scratch, count);
+    int height_count = count;
+    for (int i = 0; i < count; i++) {
+        const ImVec2 a = points[i], b = points[(i + 1) % count];
+        heights[i] = a.y;
+        for (int j = 0; j < i; j++) {
+            const ImVec2 c = points[j], d = points[j + 1];
+            const float cross = (b.x - a.x) * (d.y - c.y) - (b.y - a.y) * (d.x - c.x);
+            if (cross == 0.0f) continue;
+            const float t = ((c.x - a.x) * (d.y - c.y) - (c.y - a.y) * (d.x - c.x)) / cross, s = ((c.x - a.x) * (b.y - a.y) - (c.y - a.y) * (b.x - a.x)) / cross;
+            if (!(t > 0.0f && t < 1.0f && s > 0.0f && s < 1.0f)) continue;
+            *memoryArenaPushArray<float>(scratch, 1) = a.y + t * (b.y - a.y); // contiguous with the previous ones
+            height_count++;
+        }
+    }
+    qsort(heights, height_count, sizeof(float), [](const void* a, const void* b) { return (*(const float*)a > *(const float*)b) - (*(const float*)a < *(const float*)b); });
+
+    // Smooth edges would leave lines between the slices
+    const ImDrawFlags flags = draw_list->Flags;
+    draw_list->Flags &= ~ImDrawFlags_AAFill;
+    for (int i = 0; i + 1 < height_count; i++) {
+        const float low = heights[i], high = heights[i + 1], middle = 0.5f * (low + high);
+        if (!(low < middle && middle < high)) continue;
+        int side_count = 0;
+        for (int j = 0; j < count; j++) {
+            const ImVec2 a = points[j], b = points[(j + 1) % count];
+            if ((a.y <= middle) == (b.y <= middle)) continue;
+            const float slope = (b.x - a.x) / (b.y - a.y);
+            const Side side = {a.x + (middle - a.y) * slope, a.x + (low - a.y) * slope, a.x + (high - a.y) * slope, b.y > a.y ? 1 : -1};
+            int k = side_count++;
+            for (; k > 0 && sides[k - 1].middle > side.middle; k--) sides[k] = sides[k - 1];
+            sides[k] = side;
+        }
+        int winding = 0, first = 0;
+        for (int j = 0; j < side_count; j++) {
+            if (winding == 0) first = j;
+            winding += sides[j].winding;
+            if (winding != 0) continue;
+            draw_list->AddQuadFilled(ImVec2(sides[first].low, low), ImVec2(sides[j].low, low), ImVec2(sides[j].high, high), ImVec2(sides[first].high, high), color);
+        }
+    }
+    draw_list->Flags = flags;
+    scratch->used = scratch_start;
+}
+
+// Shows where the lenses are over the simulation, that only has the waves.
+static void drawLenses(ImDrawList* draw_list, MemoryArena* scratch, const Scene* scene, const Matrix4* view_projection, ImVec2 view_position, ImVec2 view_size, bool has_outline) {
+    draw_list->PushClipRect(view_position, ImVec2(view_position.x + view_size.x, view_position.y + view_size.y), true);
+    for (int i = 0; i < scene->shape_count; i++) {
+        const Shape* shape = &scene->shapes[i];
+        for (int copy = 0; copy < shape->repeater.count && shape->type == SHAPE_LENS; copy++) {
+            for (int pass = 0; pass < (has_outline ? 2 : 1); pass++) {
+                bool is_visible = true; // all of it is in front of the camera
+                for (int j = 0; j < shape->curve_count; j++) {
+                    const Curve* curve = &scene->curves[shape->first_curve + j];
+                    const int segment_count = curve->type == CURVE_LINE ? 1 : 32;
+                    for (int k = 0; k < segment_count; k++) {
+                        const Vector2 point = curveEvaluate(curve, curve->t_start + (curve->t_end - curve->t_start) * k / segment_count);
+                        const float x = (float)(point.x + copy * shape->repeater.step.x), y = (float)(point.y + copy * shape->repeater.step.y);
+                        float clip[4]; // the height is 0
+                        for (int l = 0; l < 4; l++) clip[l] = view_projection->elements[0][l] * x + view_projection->elements[1][l] * y + view_projection->elements[3][l];
+                        is_visible = is_visible && clip[3] > 0.01f;
+                        if (!is_visible) continue;
+                        draw_list->PathLineTo(ImVec2(view_position.x + (0.5f + 0.5f * clip[0] / clip[3]) * view_size.x, view_position.y + (0.5f + 0.5f * clip[1] / clip[3]) * view_size.y));
+                    }
+                }
+                if (!is_visible) draw_list->PathClear();
+                else if (pass == 0) fillPath(draw_list, scratch, IM_COL32(0, 150, 136, 45));
+                else draw_list->PathStroke(LENS_COLOR, 2.0f, ImDrawFlags_Closed);
+            }
+        }
+    }
+    draw_list->PopClipRect();
+}
+
+// Selector of what is inside of some shapes.
 static void shapeTypeButtons(Scene* scene, uint64_t shapes) {
     int type = -2;
     for (int i = 0; i < scene->shape_count; i++) {
@@ -137,8 +230,11 @@ static void shapeTypeButtons(Scene* scene, uint64_t shapes) {
     ImGui::SameLine();
     has_changed |= ImGui::RadioButton("Inside out", &type, SHAPE_CONTAINER);
     ImGui::SetItemTooltip("Only the inside is free. With several, the inside of all of them");
+    ImGui::SameLine();
+    has_changed |= ImGui::RadioButton("Lens", &type, SHAPE_LENS);
+    ImGui::SetItemTooltip("The waves go through it with other speed");
     for (int i = 0; i < scene->shape_count && has_changed; i++) {
-        if (shapes >> i & 1) scene->shapes[i].type = (ShapeType)type;
+        if (shapes >> i & 1) sceneSetShapeType(scene, i, (ShapeType)type);
     }
 }
 
@@ -385,9 +481,10 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                                    "  Right click  menu of a shape or of the selected group\n"
                                    "  Arrows  move it a little (Shift: more)\n"
                                    "  Drag the white squares to move its points, and the circles to bend its curves\n"
+                                   "  Lenses are shapes where the waves have other speed: + Lens, or turn any other into one\n"
                                    "  Drag the green circle to rotate it (Shift: to multiples of 15 degrees). It turns with the shape,\n"
                                    "  and the green square to change its size\n"
-                                   "  Double click on a curve to add a point there (rectangles and circles must be turned into free lines\n"
+                                   "  Double click on a curve to add a point there (rectangles, mirrors and circles must be turned into free lines\n"
                                    "  or ellipses before)\n"
                                    "  Ctrl+click on a slider to type a value\n"
                                    "  Right click, Turn into a repeater: equidistant copies along a line. Drag the orange circle\n"
@@ -667,7 +764,16 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             const uint64_t shape_bit = (uint64_t)1 << shape_index;
             shapeTypeButtons(scene, shape_bit);
             int common_condition = commonCondition(scene, shape_bit);
-            if (boundaryCombo("Boundary", scene, &common_condition, false)) setCondition(scene, shape_bit, common_condition);
+            const bool is_lens = shape->type == SHAPE_LENS;
+            if (is_lens) {
+                const double outside = scene->wave_speed;
+                double index = outside / shape->wave_speed;
+                numberSlider("Wave speed##lens", &shape->wave_speed, 0.1 * outside, 5.0 * outside, 0.001 * outside, 10.0 * outside, "%.4g", ImGuiSliderFlags_Logarithmic);
+                if (numberSlider("Refractive index", &index, 0.5, 3.0, 0.1, 1000.0, "%.4g")) shape->wave_speed = outside / index;
+                ImGui::SetItemTooltip("Wave speed outside divided by the one inside");
+            } else if (boundaryCombo("Boundary", scene, &common_condition, false)) {
+                setCondition(scene, shape_bit, common_condition);
+            }
             bool has_custom_curves = false;
             for (int i = 0; i < shape->curve_count; i++) has_custom_curves = has_custom_curves || scene->curves[shape->first_curve + i].type == CURVE_CUSTOM;
             if (shape->form == FORM_FREE && !sceneIsEllipse(scene, shape_index) && !has_custom_curves) {
@@ -688,8 +794,8 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             ImGui::SameLine();
             if (ImGui::Button("Delete")) wants_delete = true;
 
-            const bool is_rectangle = shape->form == FORM_RECTANGLE;
-            if (is_rectangle) {
+            const bool has_fixed_sides = shape->form == FORM_RECTANGLE || shape->form == FORM_MIRROR || shape->form == FORM_BICONVEX;
+            if (shape->form == FORM_RECTANGLE) {
                 Rectangle rectangle = sceneGetRectangle(scene, shape_index);
                 ImGui::SeparatorText("Rectangle");
                 bool has_changed = pointSlider("Center", &rectangle.center.x);
@@ -697,8 +803,38 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 has_changed |= numberSlider("Height", &rectangle.height, 0.01, 2.0, 0.005, 10.0, "%.4g");
                 has_changed |= numberSlider("Rotation", &rectangle.rotation, -180.0, 180.0, -360.0, 360.0, "%.4g deg");
                 if (has_changed) sceneSetRectangle(scene, shape_index, rectangle);
+            } else if (shape->form == FORM_MIRROR) {
+                // It can't be deeper than two times its width
+                Mirror mirror = sceneGetMirror(scene, shape_index);
+                ImGui::SeparatorText("Mirror");
+                bool has_changed = pointSlider("Vertex", &mirror.vertex.x);
+                has_changed |= numberSlider("Focal distance", &mirror.focus, 0.01, 2.0, mirror.width / 32.0, 100.0, "%.4g");
+                ImGui::SetItemTooltip("From the vertex. The focus stays when the width changes");
+                has_changed |= numberSlider("Width", &mirror.width, 0.01, 2.0, 0.01, fmin(32.0 * mirror.focus, 10.0), "%.4g");
+                has_changed |= numberSlider("Thickness", &mirror.thickness, 0.01, 0.5, 0.005, 5.0, "%.4g");
+                has_changed |= numberSlider("Rotation", &mirror.rotation, -180.0, 180.0, -360.0, 360.0, "%.4g deg");
+                if (has_changed) sceneSetMirror(scene, shape_index, mirror);
+            } else if (shape->form == FORM_BICONVEX) {
+                Biconvex biconvex = sceneGetBiconvex(scene, shape_index);
+                ImGui::SeparatorText("Biconvex");
+                bool has_changed = pointSlider("Center", &biconvex.center.x);
+                has_changed |= numberSlider("Height", &biconvex.height, 0.01, 2.0, fmax(biconvex.thickness, 0.01), 10.0, "%.4g");
+                has_changed |= numberSlider("Thickness", &biconvex.thickness, 0.005, fmin(biconvex.height, 1.0), 0.005, biconvex.height, "%.4g");
+                has_changed |= numberSlider("Rotation", &biconvex.rotation, -180.0, 180.0, -360.0, 360.0, "%.4g deg");
+                if (has_changed) sceneSetBiconvex(scene, shape_index, biconvex);
+                if (is_lens) {
+                    const double focus = sceneFocalDistance(scene, shape_index);
+                    if (isinf(focus)) ImGui::TextDisabled("Without focus");
+                    else ImGui::Text("Focus at %.4g from the center%s", fabs(focus), focus < 0.0 ? ", diverging" : "");
+                    ImGui::SetItemTooltip("For waves much shorter than the lens, close to its axis");
+                }
+            }
+            if (has_fixed_sides) {
                 if (ImGui::Button("Turn into free lines")) sceneFreeForm(scene, shape_index);
                 ImGui::SetItemTooltip("To move each corner on its own, bend the sides or add points");
+            } else if (shape->form == FORM_FREE && sceneIsMirror(scene, shape_index)) {
+                if (ImGui::Button("Turn into a mirror")) shape->form = FORM_MIRROR;
+                ImGui::SetItemTooltip("To keep its shape when it is edited");
             }
 
             if (shape->form == FORM_CIRCLE) {
@@ -711,7 +847,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 ImGui::SetItemTooltip("To change each radius on its own or add points");
             } else {
                 if (interface->selected_curve >= shape->curve_count) interface->selected_curve = shape->curve_count - 1;
-                ImGui::SeparatorText(is_rectangle ? "Side" : "Curve");
+                ImGui::SeparatorText(has_fixed_sides ? "Side" : "Curve");
                 ImGui::SetNextItemWidth(130.0f);
                 int curve_number = interface->selected_curve + 1;
                 if (ImGui::InputInt("##number", &curve_number)) {
@@ -722,7 +858,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
 
                 const int curve_index = interface->selected_curve;
                 Curve* curve = &scene->curves[shape->first_curve + curve_index];
-                if (!is_rectangle && ImGui::BeginCombo("Type", CURVE_TYPE_NAMES[curve->type])) {
+                if (!has_fixed_sides && ImGui::BeginCombo("Type", CURVE_TYPE_NAMES[curve->type])) {
                     // Any curve can be turned into the ones with free ends
                     for (int i = CURVE_LINE; i <= CURVE_CUBIC_BEZIER; i++) {
                         if (!ImGui::Selectable(CURVE_TYPE_NAMES[i], (int)curve->type == i) || (int)curve->type == i) continue;
@@ -731,10 +867,10 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                     }
                     ImGui::EndCombo();
                 }
-                boundaryCombo("Boundary##curve", scene, &curve->boundary_condition, false);
+                if (!is_lens) boundaryCombo("Boundary##curve", scene, &curve->boundary_condition, false);
 
                 bool has_changed = false;
-                if (is_rectangle) {
+                if (has_fixed_sides) {
                     // Its sides only change together
                 } else if (curveHasFreeEnds(curve)) {
                     for (int i = 0; i < curvePointCount(curve); i++) {
@@ -760,7 +896,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 }
                 if (has_changed) sceneJoinCurves(scene, shape_index, curve_index);
 
-                if (!is_rectangle) {
+                if (!has_fixed_sides) {
                     ImGui::BeginDisabled(scene->curve_count == MAX_CURVES || curve->type == CURVE_CUSTOM);
                     if (ImGui::Button("Split in two")) split_position = 0.5;
                     ImGui::EndDisabled();
@@ -798,7 +934,9 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             if (shape_count > 0) {
                 shapeTypeButtons(scene, group.shapes);
                 int condition = commonCondition(scene, group.shapes);
-                if (boundaryCombo("Boundary", scene, &condition, false)) setCondition(scene, group.shapes, condition);
+                bool has_solids = false;
+                for (int i = 0; i < scene->shape_count; i++) has_solids = has_solids || ((group.shapes >> i & 1) && scene->shapes[i].type != SHAPE_LENS);
+                if (has_solids && boundaryCombo("Boundary", scene, &condition, false)) setCondition(scene, group.shapes, condition);
             }
             if (ImGui::Button("Copy")) wants_copy = true;
             ImGui::SameLine();
@@ -889,8 +1027,10 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         for (int i = 0; i < scene->shape_count; i++) {
             const Shape* shape = &scene->shapes[i];
             char label[64];
-            const char* type_name = shape->type == SHAPE_OBSTACLE ? "Obstacle" : "Inside out";
-            if (shape->form != FORM_FREE) snprintf(label, sizeof(label), "%d  %s, %s", i + 1, type_name, shape->form == FORM_CIRCLE ? "circle" : "rectangle");
+            const char* const type_names[] = {"Obstacle", "Inside out", "Lens"}; // by ShapeType
+            const char* type_name = type_names[shape->type];
+            const char* const form_names[] = {"", "rectangle", "circle", "mirror", "biconvex"}; // by ShapeForm
+            if (shape->form != FORM_FREE) snprintf(label, sizeof(label), "%d  %s, %s", i + 1, type_name, form_names[shape->form]);
             else snprintf(label, sizeof(label), "%d  %s, %d curve%s", i + 1, type_name, shape->curve_count, shape->curve_count == 1 ? "" : "s");
             const size_t length = strlen(label);
             if (shape->repeater.count > 1) snprintf(label + length, sizeof(label) - length, ", x%d", (int)shape->repeater.count);
@@ -936,14 +1076,15 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f, 9.0f));
         ImGui::Begin("Toolbar", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus);
         ImGui::PopStyleVar();
-        const int button_count = 8;
-        const char* const labels[button_count] = {"Select", "Draw", "+ Circle", "+ Ellipse", "+ Rectangle", "+ Blob", "+ Mirror", "+ Pulse"};
+        const int button_count = 9;
+        const char* const labels[button_count] = {"Select", "Draw", "+ Circle", "+ Ellipse", "+ Rectangle", "+ Blob", "+ Mirror", "+ Lens", "+ Pulse"};
         const char* const tooltips[button_count] = {
             "Select, move and reshape.\nDrag from an empty place to select an area", "Draw a contour point by point.\nClick the first point or press Enter to close it",
             "Circle.\nClick to place it, or drag from its center to choose its radius",
             "Ellipse.\nClick to place it, or drag from corner to corner", "Rectangle.\nClick to place it, or drag from corner to corner",
             "Smooth contour of Bezier curves.\nClick to place it, or drag from corner to corner",
-            "Parabolic mirror.\nClick to place it, or drag towards where it opens", "Pulse in the initial state.\nClick to place it, or drag to choose its radius",
+            "Parabolic mirror.\nClick to place it, or drag towards where it opens",
+            "Lens, where the waves have other speed.\nClick to place it, or drag from corner to corner. Any other shape can be turned into a lens", "Pulse in the initial state.\nClick to place it, or drag to choose its radius",
         };
         for (int i = 0; i < button_count; i++) {
             bool is_active = (int)interface->tool == i;
@@ -1023,6 +1164,8 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             if (ImGui::IsKeyDown(ImGuiKey_UpArrow)) interface->height_scale = fminf(interface->height_scale * expf(io->DeltaTime), 1.0f);
             if (ImGui::IsKeyDown(ImGuiKey_DownArrow)) interface->height_scale = fmaxf(interface->height_scale * expf(-io->DeltaTime), 0.005f);
         }
+        const Matrix4 view_projection = cameraViewProjection(camera, view_size.x / view_size.y);
+        drawLenses(draw_list, scratch, scene, &view_projection, view_position, view_size, true);
     } else {
         // Zoom around the mouse
         if (view_is_hovered && io->MouseWheel != 0.0f) {
@@ -1066,6 +1209,22 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                     handles[handle_count++] = {i, 0, curveEvaluate(side, 0.0), false};
                     handles[handle_count++] = {i, 1, curveEvaluate(side, 0.5), true};
                 }
+            }
+            if (shape->form == FORM_MIRROR) {
+                const Curve *parabola = &scene->curves[shape->first_curve], *back = &parabola[2];
+                handles[handle_count++] = {0, 1, curveEvaluate(parabola, parabola->t_start), false};
+                handles[handle_count++] = {0, 2, curveEvaluate(parabola, parabola->t_end), false};
+                handles[handle_count++] = {0, 3, curveEvaluate(back, 0.5), true};
+                handles[handle_count++] = {0, 0, {parabola->parameters[0], parabola->parameters[1]}, false};
+            }
+            if (shape->form == FORM_BICONVEX) {
+                const Biconvex biconvex = sceneGetBiconvex(scene, interface->selected_index);
+                const double c = cos(biconvex.rotation * M_PI / 180.0), d = sin(biconvex.rotation * M_PI / 180.0);
+                const double points[4][2] = {{0.0, 0.5 * biconvex.height}, {0.0, -0.5 * biconvex.height}, {0.5 * biconvex.thickness, 0.0}, {-0.5 * biconvex.thickness, 0.0}};
+                for (int i = 0; i < 4; i++) {
+                    handles[handle_count++] = {0, i + 1, {biconvex.center.x + c * points[i][0] - d * points[i][1], biconvex.center.y + d * points[i][0] + c * points[i][1]}, i >= 2};
+                }
+                handles[handle_count++] = {0, 0, biconvex.center, false};
             }
             if (shape->form == FORM_CIRCLE) {
                 const double* p = scene->curves[shape->first_curve].parameters;
@@ -1249,8 +1408,8 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 }
                 for (int copy = 0; copy < shape->repeater.count; copy++) {
                     if (windings[copy] == 0) continue;
-                    (shape->type == SHAPE_OBSTACLE ? inside_shape : inside_container) = i;
-                    if (shape->type == SHAPE_OBSTACLE || inside_shape < 0) inside_copy = copy;
+                    (shape->type != SHAPE_CONTAINER ? inside_shape : inside_container) = i;
+                    if (shape->type != SHAPE_CONTAINER || inside_shape < 0) inside_copy = copy;
                 }
             }
             // The inside of the others is only for the menu, there has to be a place
@@ -1510,6 +1669,40 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                     rectangle.center = {rectangle.center.x + c * x - d * y, rectangle.center.y + d * x + c * y};
                 }
                 sceneSetRectangle(scene, interface->selected_index, rectangle);
+            } else if (scene->shapes[interface->selected_index].form == FORM_MIRROR) {
+                Mirror mirror = sceneGetMirror(scene, interface->selected_index);
+                if (point == 0) {
+                    mirror.vertex = target;
+                } else {
+                    // From the vertex, in the axes of the mirror. It stays symmetric
+                    const double c = cos(mirror.rotation * M_PI / 180.0), d = sin(mirror.rotation * M_PI / 180.0);
+                    const double dx = snapped_mouse.x - mirror.vertex.x, dy = snapped_mouse.y - mirror.vertex.y;
+                    const double x = c * dx + d * dy, y = c * dy - d * dx;
+                    if (point == 3) {
+                        mirror.thickness = fmax(-x, 0.005);
+                        snprintf(drag_label, sizeof(drag_label), "thickness %.3f", mirror.thickness);
+                    } else {
+                        // The end follows the mouse, or with Shift slides along the parabola
+                        mirror.width = fmax(2.0 * (point == 1 ? y : -y), 0.01);
+                        if (io->KeyShift) mirror.width = fmin(mirror.width, 32.0 * mirror.focus);
+                        else mirror.focus = mirror.width * mirror.width / (16.0 * fmin(fmax(x, 0.0025 * mirror.width), 2.0 * mirror.width));
+                        snprintf(drag_label, sizeof(drag_label), "width %.3f, focal distance %.3f", mirror.width, mirror.focus);
+                    }
+                }
+                sceneSetMirror(scene, interface->selected_index, mirror);
+            } else if (scene->shapes[interface->selected_index].form == FORM_BICONVEX) {
+                Biconvex biconvex = sceneGetBiconvex(scene, interface->selected_index);
+                if (point == 0) {
+                    biconvex.center = target;
+                } else {
+                    // Both sides change, the center stays
+                    const double c = cos(biconvex.rotation * M_PI / 180.0), d = sin(biconvex.rotation * M_PI / 180.0);
+                    const double dx = snapped_mouse.x - biconvex.center.x, dy = snapped_mouse.y - biconvex.center.y, side = point % 2 == 1 ? 2.0 : -2.0;
+                    if (point <= 2) biconvex.height = fmax(side * (c * dy - d * dx), fmax(biconvex.thickness, 0.01));
+                    else biconvex.thickness = fmin(fmax(side * (c * dx + d * dy), 0.005), biconvex.height);
+                }
+                sceneSetBiconvex(scene, interface->selected_index, biconvex);
+                if (point != 0 && scene->shapes[interface->selected_index].type == SHAPE_LENS) snprintf(drag_label, sizeof(drag_label), "focus at %.3f", sceneFocalDistance(scene, interface->selected_index));
             } else {
                 const Shape* shape = &scene->shapes[interface->selected_index];
                 const int count = shape->curve_count;
@@ -1579,7 +1772,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 // Handles in the center are the same as dragging it from any other place
                 const bool is_shape = interface->selection == SELECTION_SHAPE;
                 const int center_point = is_shape && scene->shapes[interface->selected_index].form == FORM_RECTANGLE ? 2 : 0;
-                moves_everything = interface->drag_point == center_point && (!is_shape || center_point == 2 || sceneIsEllipse(scene, interface->selected_index));
+                moves_everything = interface->drag_point == center_point && (!is_shape || center_point == 2 || scene->shapes[interface->selected_index].form == FORM_MIRROR || scene->shapes[interface->selected_index].form == FORM_BICONVEX || sceneIsEllipse(scene, interface->selected_index));
             }
             const SceneItems items = selectedItems(interface);
             const bool chooses = interface->drag == DRAG_SELECTION && interface->drag_aligns;
@@ -1682,12 +1875,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 if (has_size) snprintf(drag_label, sizeof(drag_label), "radius %.3f", radius);
             } else if (tool == TOOL_MIRROR) {
                 const double depth = 0.3, half_height = 0.5, thickness = 0.1;
-                sceneBeginShape(scene, SHAPE_OBSTACLE);
-                sceneAddCurve(scene, new_condition, curveParabolaArc(start, -90.0, depth / (half_height * half_height), -half_height, half_height));
-                sceneAddCurve(scene, new_condition, curveLine({start.x + depth, start.y - half_height}, {start.x - thickness, start.y - half_height}));
-                sceneAddCurve(scene, new_condition, curveLine({start.x - thickness, start.y - half_height}, {start.x - thickness, start.y + half_height}));
-                sceneAddCurve(scene, new_condition, curveLine({start.x - thickness, start.y + half_height}, {start.x + depth, start.y + half_height}));
-                sceneJoinCurves(scene, scene->shape_count - 1, 0);
+                sceneAddMirror(scene, SHAPE_OBSTACLE, new_condition, {start, 0.25 * half_height * half_height / depth, 2.0 * half_height, thickness, 0.0});
                 if (has_size) {
                     // The mouse is at the center of the opening
                     double rotation = atan2(offset.y, offset.x) * 180.0 / M_PI;
@@ -1698,6 +1886,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             } else {
                 Vector2 center = start;
                 Vector2 half_size = {0.25, tool == TOOL_BLOB ? 0.25 : 0.15};
+                if (tool == TOOL_LENS) half_size = {0.15, 0.5};
                 if (has_size) {
                     if (io->KeyShift) {
                         double side = fmax(fabs(offset.x), fabs(offset.y));
@@ -1711,6 +1900,10 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                     sceneAddEllipse(scene, SHAPE_OBSTACLE, new_condition, center, half_size.x, half_size.y, 0.0);
                 } else if (tool == TOOL_RECTANGLE) {
                     sceneAddRectangle(scene, SHAPE_OBSTACLE, new_condition, {center, 2.0 * half_size.x, 2.0 * half_size.y, 0.0});
+                } else if (tool == TOOL_LENS) {
+                    // The axis goes along the short side
+                    const bool is_wide = half_size.x > half_size.y;
+                    sceneAddBiconvex(scene, SHAPE_LENS, new_condition, {center, 2.0 * fmax(half_size.x, half_size.y), 2.0 * fmin(half_size.x, half_size.y), is_wide ? 90.0 : 0.0});
                 } else {
                     sceneBeginShape(scene, SHAPE_OBSTACLE);
                     const double directions[4][2] = {{1.0, 0.0}, {0.0, 1.0}, {-1.0, 0.0}, {0.0, -1.0}};
@@ -1733,6 +1926,8 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         }
 
         // Draw the scene over the simulation
+        const Matrix4 view_projection = topDownViewProjection(top_down_view, view_size.x, view_size.y);
+        drawLenses(draw_list, scratch, scene, &view_projection, view_position, view_size, !interface->is_editing);
         if (interface->is_editing) {
             const ImU32 white = IM_COL32(255, 255, 255, 255), black = IM_COL32(20, 22, 28, 255), selected_color = IM_COL32(40, 120, 235, 255);
             draw_list->PushClipRect(view_position, ImVec2(view_position.x + view_size.x, view_position.y + view_size.y));
@@ -1775,7 +1970,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                         }
                         if (is_selected) draw_list->AddPolyline(points, segment_count + 1, is_group || j == interface->selected_curve ? selected_color : white, 8.0f);
                         else if (is_hovered) draw_list->AddPolyline(points, segment_count + 1, IM_COL32(40, 120, 235, 130), 8.0f);
-                        draw_list->AddPolyline(points, segment_count + 1, boundaryColor(curve->boundary_condition), 3.5f);
+                        draw_list->AddPolyline(points, segment_count + 1, shape->type == SHAPE_LENS ? LENS_COLOR : boundaryColor(curve->boundary_condition), 3.5f);
                     }
                 }
                 // Lines from the control points to their ends
@@ -1903,27 +2098,34 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         }
         if (items.shapes) {
             ImGui::Separator();
-            bool are_containers = true, has_rectangles = false, has_circles = false, has_ellipses = false;
+            bool are_containers = true, are_lenses = true, has_fixed_sides = false, has_free_mirrors = false, has_circles = false, has_ellipses = false;
             for (int i = 0; i < scene->shape_count; i++) {
                 if (!(items.shapes >> i & 1)) continue;
                 are_containers = are_containers && scene->shapes[i].type == SHAPE_CONTAINER;
-                has_rectangles = has_rectangles || scene->shapes[i].form == FORM_RECTANGLE;
+                are_lenses = are_lenses && scene->shapes[i].type == SHAPE_LENS;
+                has_fixed_sides = has_fixed_sides || scene->shapes[i].form == FORM_RECTANGLE || scene->shapes[i].form == FORM_MIRROR || scene->shapes[i].form == FORM_BICONVEX;
+                has_free_mirrors = has_free_mirrors || (scene->shapes[i].form == FORM_FREE && sceneIsMirror(scene, i));
                 has_circles = has_circles || scene->shapes[i].form == FORM_CIRCLE;
                 has_ellipses = has_ellipses || (scene->shapes[i].form == FORM_FREE && sceneIsEllipse(scene, i));
             }
             const bool turns = ImGui::MenuItem("Inside out", nullptr, are_containers);
             ImGui::SetItemTooltip("Only the inside is free. With several, the inside of all of them");
-            const bool frees = has_rectangles && ImGui::MenuItem("Turn into free lines");
+            const bool turns_lens = ImGui::MenuItem("Lens", nullptr, are_lenses);
+            ImGui::SetItemTooltip("The waves go through it with other speed");
+            const bool frees = has_fixed_sides && ImGui::MenuItem("Turn into free lines");
+            const bool fixes = has_free_mirrors && ImGui::MenuItem(items.shapes & (items.shapes - 1) ? "Turn into mirrors" : "Turn into a mirror");
             const bool rounds = has_ellipses && ImGui::MenuItem(items.shapes & (items.shapes - 1) ? "Turn ellipses into circles" : "Turn into a circle");
             const bool stretches = has_circles && ImGui::MenuItem(items.shapes & (items.shapes - 1) ? "Turn circles into ellipses" : "Turn into an ellipse");
             for (int i = 0; i < scene->shape_count; i++) {
                 if (!(items.shapes >> i & 1)) continue;
-                if (turns) scene->shapes[i].type = are_containers ? SHAPE_OBSTACLE : SHAPE_CONTAINER;
-                if (frees && scene->shapes[i].form == FORM_RECTANGLE) sceneFreeForm(scene, i);
+                if (turns) sceneSetShapeType(scene, i, are_containers ? SHAPE_OBSTACLE : SHAPE_CONTAINER);
+                if (turns_lens) sceneSetShapeType(scene, i, are_lenses ? SHAPE_OBSTACLE : SHAPE_LENS);
+                if (frees && scene->shapes[i].form != FORM_CIRCLE) sceneFreeForm(scene, i);
+                if (fixes && scene->shapes[i].form == FORM_FREE && sceneIsMirror(scene, i)) scene->shapes[i].form = FORM_MIRROR;
                 if (stretches && scene->shapes[i].form == FORM_CIRCLE) scene->shapes[i].form = FORM_FREE;
                 if (rounds && scene->shapes[i].form == FORM_FREE && sceneIsEllipse(scene, i)) sceneTurnIntoCircle(scene, i);
             }
-            if (ImGui::BeginMenu("Boundary")) {
+            if (!are_lenses && ImGui::BeginMenu("Boundary")) {
                 const int condition = commonCondition(scene, items.shapes);
                 for (int i = 0; i < scene->boundary_condition_count; i++) {
                     if (scene->boundary_conditions[i].type == BOUNDARY_PERIODIC) continue;

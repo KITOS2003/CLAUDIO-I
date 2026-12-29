@@ -45,6 +45,18 @@ AlignmentFrame alignmentFrame(const Scene* scene, SceneItems items, int copy) {
             frame.points[2] = {p[0] - focus * cos(angle), p[1] - focus * sin(angle)};
             frame.point_count = 3;
         }
+    } else if (shape && shape->form == FORM_BICONVEX) {
+        const Biconvex biconvex = sceneGetBiconvex(scene, shape_index);
+        frame.points[0] = biconvex.center;
+        frame.axes[0] = biconvex.rotation;
+        frame.axes[1] = biconvex.rotation + 90.0;
+        frame.axis_count = 2;
+        const double focus = shape->type == SHAPE_LENS ? sceneFocalDistance(scene, shape_index) : INFINITY, angle = biconvex.rotation / DEGREES_PER_RADIAN;
+        if (fabs(focus) < 10.0) {
+            frame.points[1] = {biconvex.center.x + focus * cos(angle), biconvex.center.y + focus * sin(angle)};
+            frame.points[2] = {biconvex.center.x - focus * cos(angle), biconvex.center.y - focus * sin(angle)};
+            frame.point_count = 3;
+        }
     } else if (parabola_count == 1) {
         const double* p = parabola->parameters;
         frame.axes[0] = p[3] + (p[2] > 0.0 ? 90.0 : -90.0);

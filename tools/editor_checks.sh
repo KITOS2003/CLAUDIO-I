@@ -7,14 +7,14 @@ start_weston
 result=0
 # At the same time, they don't share anything
 jobs=()
-for i in 1 2 3 4 5 6 7 8 9; do
+for i in {1..11}; do
     env T$i=1 timeout 40 build/tools_editor_checks --edit --grid 128 > "$out/checks_$i.log" 2>&1 &
     jobs+=($!)
 done
 for job in "${jobs[@]}"; do wait $job || result=1; done
 rm -f "$out/checks.scene"
-cat "$out"/checks_[123456789].log | grep -E '^FAILED|fatal|^vulkan' || true
+cat "$out"/checks_{1..11}.log | grep -E '^FAILED|fatal|^vulkan' || true
 # The last line of each log is only there if it got to the end
-for i in 1 2 3 4 5 6 7 8 9; do grep -q '^0 failures' "$out/checks_$i.log" || result=1; done
-echo "$(cat "$out"/checks_[123456789].log | grep -c '^ok') checks passed$([ $result = 0 ] || echo ', but something FAILED, see build/tools/checks_*.log')"
+for i in {1..11}; do grep -q '^0 failures' "$out/checks_$i.log" || result=1; done
+echo "$(cat "$out"/checks_{1..11}.log | grep -c '^ok') checks passed$([ $result = 0 ] || echo ', but something FAILED, see build/tools/checks_*.log')"
 exit $result

@@ -1,0 +1,13 @@
+# Plane waves from the left edge that a lens focuses. Inside of it they are slower.
+wave_speed 1
+damping 0
+
+boundary absorbing   absorbing
+boundary oscillating dirichlet 0 0.4 40 0
+
+edges oscillating absorbing absorbing absorbing
+
+shape lens biconvex
+    speed 0.625
+    ellipse absorbing -1.475 0 1.325 1.325 0 -31.890791801845715 31.890791801845715
+    ellipse absorbing 0.775 0 1.325 1.325 0 148.10920819815428 211.89079180184572

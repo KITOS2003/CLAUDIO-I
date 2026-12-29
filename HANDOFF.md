@@ -102,7 +102,29 @@ Ninth round, done:
   copy, and the last copy and the center go to the reference (`alignmentSnapStep`)
 - Dragged from another copy, or with A, a repeater is aligned by its center like any other thing
 
-Without decision: mirrors can be deformed by their corners, like rectangles before.
+Tenth round, done:
+
+- Mirrors keep their shape (`FORM_MIRROR`, `shape obstacle mirror` in the files, `Mirror` in
+  `scene.h`). The ends of the opening change its width and depth (Shift: keeps the focus), the
+  back its thickness. Mirrors of older files are free lines, "Turn into a mirror" is offered for
+  them while they are not deformed (`sceneIsMirror`)
+
+Eleventh round, done: lenses
+
+- `SHAPE_LENS`: any shape can have other wave speed inside (`wave_speed` of `Shape`, `shape lens`
+  and `speed` in the files). Obstacles are over them, and where lenses overlap the last one counts
+- There is no boundary condition in their boundary: u and its slope are continuous there. The
+  cells it crosses have the exact mass of each side (`mass` of `CutCells`), and the fluxes don't
+  change. Second order, checked with exact solutions. With the speed of whole cells the
+  error at 256 cells was from 1.9 to 23 times bigger
+- The fastest lens limits the time step of everything, slow ones don't change it
+- "+ Lens" is a biconvex one that keeps its shape (`FORM_BICONVEX`, `Biconvex`), with its focus
+  in the panel and in the alignments. Turned into free lines, its arcs are Bezier curves
+- Lenses are filled by `fillPath`, with the same rule of the inside as the simulation. The concave
+  fill of ImGui was wrong for contours that are counterclockwise or cross themselves
+- `scenes/lens.scene` is an example
+- Not done: other physics where the slope jumps (as sound between two densities), and changing
+  the speed of several lenses at once
 
 ## Speed
 
@@ -136,7 +158,7 @@ Results must be identical with any number of threads; the tests check it.
 
 ## Check scripts, in `tools`
 
-- `editor_checks.sh`: the editor with scripted mouse and keyboard, 217 checks
+- `editor_checks.sh`: the editor with scripted mouse and keyboard, 238 checks
 - `screenshot.sh NAME [options]`: image of the window with the interface
 - `frame_times.sh [COMMIT]`: time of each part of a frame at 1024 and 2048, 2D and 3D
 - `compare_images.sh COMMIT`: same moments drawn by a commit and by the current source

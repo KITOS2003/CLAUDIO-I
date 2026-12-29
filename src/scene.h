@@ -42,12 +42,15 @@ struct Curve {
 enum ShapeType {
     SHAPE_OBSTACLE,  // the inside is solid
     SHAPE_CONTAINER, // the outside is solid. With several, only what is outside of all of them
+    SHAPE_LENS,      // the waves have other speed inside. Where several overlap, the one of the last
 };
 
 enum ShapeForm {
     FORM_FREE,
     FORM_RECTANGLE, // four lines, with the corners counterclockwise
     FORM_CIRCLE,    // a whole ellipse with equal radii
+    FORM_MIRROR,    // a symmetric parabola and the three lines of its back
+    FORM_BICONVEX,  // two equal circular arcs, the usual section of a lens
 };
 
 // Equidistant copies of an object along a line. The object is the first one.
@@ -62,12 +65,27 @@ struct Shape {
     int first_curve, curve_count;
     ShapeForm form; // the editor keeps it, sceneValidate checks it
     Repeater repeater;
-    double rotation; // how much it has been rotated, in degrees. Not for rectangles and whole ellipses, that have their own
+    double rotation; // how much it has been rotated, in degrees. Only for free forms that are not a whole ellipse, the others have their own
+    double wave_speed; // only for lenses, 0 in the others
 };
 
 struct Rectangle {
     Vector2 center;
     double width, height, rotation;
+};
+
+struct Mirror {
+    Vector2 vertex;
+    double focus;     // distance from the vertex
+    double width;     // of the opening. Its depth is width^2 / (16 focus)
+    double thickness; // behind the vertex
+    double rotation;  // direction where it opens, in degrees
+};
+
+struct Biconvex {
+    Vector2 center;
+    double height, thickness; // the thickness, in the direction of its axis, is not greater
+    double rotation;          // of its axis, in degrees
 };
 
 struct Pulse {
@@ -122,10 +140,13 @@ bool sceneValidate(const Scene* scene, char* error, size_t error_size);
 // Returns the index of the new condition. Without a name it gets a default one.
 int sceneAddBoundaryCondition(Scene* scene, BoundaryCondition condition);
 void sceneBeginShape(Scene* scene, ShapeType type); // adds curves to the last shape
+void sceneSetShapeType(Scene* scene, int shape_index, ShapeType type); // new lenses start with a refractive index of 1.5
 void sceneAddCurve(Scene* scene, int boundary_condition, Curve curve);
 void sceneAddEllipse(Scene* scene, ShapeType type, int boundary_condition, Vector2 center, double radius_x, double radius_y, double rotation);
 void sceneAddCircle(Scene* scene, ShapeType type, int boundary_condition, Vector2 center, double radius);
 void sceneAddRectangle(Scene* scene, ShapeType type, int boundary_condition, Rectangle rectangle);
+void sceneAddMirror(Scene* scene, ShapeType type, int boundary_condition, Mirror mirror);
+void sceneAddBiconvex(Scene* scene, ShapeType type, int boundary_condition, Biconvex biconvex);
 void sceneAddPulse(Scene* scene, Vector2 center, double radius, double height);
 
 // Editing. Indices of curves are relative to their shape. Adding or removing
@@ -158,6 +179,16 @@ void sceneRotateCopies(Scene* scene, int shape_index, Vector2 center, double rot
 // Only for shapes with that form. The lines keep their boundary conditions.
 Rectangle sceneGetRectangle(const Scene* scene, int shape_index);
 void sceneSetRectangle(Scene* scene, int shape_index, Rectangle rectangle);
+Mirror sceneGetMirror(const Scene* scene, int shape_index);
+void sceneSetMirror(Scene* scene, int shape_index, Mirror mirror);
+bool sceneIsMirror(const Scene* scene, int shape_index); // its curves are the ones of a mirror, with any form
+Biconvex sceneGetBiconvex(const Scene* scene, int shape_index);
+void sceneSetBiconvex(Scene* scene, int shape_index, Biconvex biconvex);
+bool sceneIsBiconvex(const Scene* scene, int shape_index);
+// From the center of a biconvex lens to where it focuses the rays close to its axis.
+// Negative if it spreads them, infinite if it does nothing.
+double sceneFocalDistance(const Scene* scene, int shape_index);
+double sceneLensDensity(const Scene* scene, int shape_index); // relative to the one outside: the square of its refractive index
 bool sceneIsEllipse(const Scene* scene, int shape_index); // a single curve, that is a whole ellipse
 void sceneTurnIntoCircle(Scene* scene, int shape_index); // only for whole ellipses, keeps the area
 // Lines and Bezier curves have free ends, they can be moved without changing the

@@ -76,6 +76,26 @@ static double travellingWave(double x, double t) {
     return sin(WAVE_FREQUENCY * (t - x - 1.0));
 }
 
+// Axisymmetric mode of a disc with another one inside where the waves have other speed
+static double lensMode(double x, double y, double t, double lens_radius, double lens_speed, double frequency) {
+    const double r = hypot(x - DISC_X, y - DISC_Y), k = frequency / lens_speed;
+    if (r <= lens_radius) return j0(k * r) * cos(frequency * t);
+    // The value and the slope are continuous. The wronskian is 2 / (pi * lens_radius)
+    const double value = j0(k * lens_radius), slope = -k * j1(k * lens_radius), z = frequency * lens_radius;
+    const double a = 0.5 * M_PI * lens_radius * (-value * frequency * y1(z) - slope * y0(z));
+    const double b = 0.5 * M_PI * lens_radius * (slope * j0(z) + value * frequency * j1(z));
+    return (a * j0(frequency * r) + b * y0(frequency * r)) * cos(frequency * t);
+}
+
+static const double LENS_RADIUS = 0.4127, SLAB_START = 0.1371;
+
+static void createLensScene(Scene* scene, double lens_speed) {
+    emptyScene(scene, {BOUNDARY_NEUMANN});
+    sceneAddEllipse(scene, SHAPE_CONTAINER, 0, {DISC_X, DISC_Y}, DISC_RADIUS, DISC_RADIUS, 17.0);
+    sceneAddEllipse(scene, SHAPE_LENS, 0, {DISC_X, DISC_Y}, LENS_RADIUS, LENS_RADIUS, 5.0);
+    scene->shapes[1].wave_speed = lens_speed;
+}
+
 static const ExactSolution EXACT_SOLUTIONS[] = {
     {"disc, Dirichlet", 1.0,
      [](Scene* scene) { sceneAddEllipse(emptyScene(scene, {BOUNDARY_DIRICHLET}), SHAPE_CONTAINER, 0, {DISC_X, DISC_Y}, DISC_RADIUS, DISC_RADIUS, 17.0); },
@@ -109,6 +129,25 @@ static const ExactSolution EXACT_SOLUTIONS[] = {
          scene->edge_conditions[EDGE_RIGHT] = sceneAddBoundaryCondition(scene, {BOUNDARY_ABSORBING});
      },
      [](double x, double, double t) { return travellingWave(x, t); }},
+    {"slow lens in a disc", 1.0,
+     [](Scene* scene) { createLensScene(scene, 0.5); },
+     [](double x, double y, double t) { return lensMode(x, y, t, LENS_RADIUS, 0.5, 5.81845533696308); }},
+    {"fast lens in a disc", 1.0,
+     [](Scene* scene) { createLensScene(scene, 2.0); },
+     [](double x, double y, double t) { return lensMode(x, y, t, LENS_RADIUS, 2.0, 12.9813511793405); }},
+    {"through a lens to absorbing", 1.0, // the lens goes out of the domain
+     [](Scene* scene) {
+         const double frequency = 2.0 * M_PI, z = frequency * (-1.0 - SLAB_START), a = cos(z), b = -2.0 * sin(z);
+         emptyScene(scene, {BOUNDARY_PERIODIC});
+         scene->edge_conditions[EDGE_LEFT] = sceneAddBoundaryCondition(scene, {BOUNDARY_DIRICHLET, 0.0, hypot(a, b), frequency, atan2(b, a) * 180.0 / M_PI});
+         scene->edge_conditions[EDGE_RIGHT] = sceneAddBoundaryCondition(scene, {BOUNDARY_ABSORBING});
+         sceneAddRectangle(scene, SHAPE_LENS, 1, {{SLAB_START + 1.0, 0.0}, 2.0, 3.0, 0.0});
+         scene->shapes[0].wave_speed = 0.5;
+     },
+     [](double x, double, double t) {
+         const double frequency = 2.0 * M_PI, z = frequency * (x - SLAB_START);
+         return x > SLAB_START ? sin(frequency * t - 2.0 * z) : sin(frequency * t) * cos(z) - 2.0 * cos(frequency * t) * sin(z);
+     }},
 };
 
 static int failure_count = 0;
@@ -216,6 +255,7 @@ int main() {
             {"boundary a dirichlet 1 2\n", "needs 2 or 6 values"},
             {"edges a a a a\n", "no boundary called 'a'"},
             {"boundary a neumann\nedges a a a\n", "'edges' needs 4 values, but there are 3"},
+            {"wave_speed 1\nboundary a neumann\nedges a a a a\nshape obstacle\nspeed 2\n", "after a lens"},
             {"wave_speed fast\n", "'fast' is not a number"},
             {"wave_speed nan\n", "'nan' is not a number"},
             {"wave_speed -1\nboundary a neumann\nedges a a a a", "wave speed must be"},
@@ -257,7 +297,7 @@ int main() {
         printf("\nthreads (%d cores)\n", core_count);
         char directory[MAX_PATH_LENGTH], path[MAX_PATH_LENGTH + 80];
         sceneDirectoryPath(directory, sizeof(directory));
-        const char* const names[] = {"obstacles", "ellipse", "periodic"};
+        const char* const names[] = {"obstacles", "ellipse", "periodic", "lens"};
         const int sizes[] = {8, 17, 48, 100};
         const int thread_counts[] = {1, 2, 3, 7, 8, 16, MAX_THREADS};
         for (const char* name : names) {
@@ -374,6 +414,11 @@ int main() {
                 int condition = sceneAddBoundaryCondition(scene, {types[test < 6 ? test % 2 : i % 3]});
                 sceneAddEllipse(scene, SHAPE_OBSTACLE, condition, {2.0 * r[0] - 1.0, 2.0 * r[1] - 1.0}, 0.05 + 0.3 * r[2], 0.05 + 0.3 * r[3], 180.0 * r[4]);
             }
+            // Fast and slow lenses, one over the other, that go out of the domain
+            for (int i = 0; i < 2 && test % 2 == 1; i++) {
+                sceneAddEllipse(scene, SHAPE_LENS, 1, {0.7 * i, 0.3 * i}, 0.6, 0.5, 20.0);
+                scene->shapes[scene->shape_count - 1].wave_speed = i == 0 ? 2.5 : 0.4;
+            }
             if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, 48, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
 
             // Energy = (v M v + u K u) / 2, with K = -mass * coefficients
@@ -402,9 +447,9 @@ int main() {
                 for (int i = 0; i < simulation->regular_run_count; i++) {
                     for (int j = 0; j < simulation->regular_runs[i].cell_count; j++) {
                         int cell = simulation->regular_runs[i].first_cell + j;
-                        double force = regular * (u[cell - 1] + u[cell + 1] + u[cell - stride] + u[cell + stride] - 4.0 * u[cell]);
-                        energies[moment] += 0.5 * (v[cell] * v[cell] - u[cell] * force);
-                        for (int side = 0; side < 4; side++) asymmetry[4 * cell + side] = regular;
+                        double force = simulation->regular_runs[i].coefficient * (u[cell - 1] + u[cell + 1] + u[cell - stride] + u[cell + stride] - 4.0 * u[cell]);
+                        energies[moment] += 0.5 * simulation->mass[cell] * (v[cell] * v[cell] - u[cell] * force);
+                        for (int side = 0; side < 4; side++) asymmetry[4 * cell + side] = simulation->regular_runs[i].coefficient * simulation->mass[cell];
                     }
                 }
                 for (int i = 0; i < simulation->irregular_cell_count; i++) {
@@ -487,6 +532,92 @@ int main() {
         check(!sceneValidate(scene, error, sizeof(error)), "a deformed rectangle is accepted");
         scene->shapes[0].form = FORM_FREE;
         check(sceneValidate(scene, error, sizeof(error)), "a free contour is not accepted");
+    }
+
+    // Mirrors stay mirrors
+    {
+        printf("\nmirrors\n");
+        Scene* scene = memoryArenaPushArray<Scene>(&arena, 2);
+        char path[64], error[256] = "";
+        snprintf(path, sizeof(path), "/tmp/ondas_test_%d.scene", (int)getpid());
+        scene->wave_speed = 1.0;
+        sceneAddBoundaryCondition(scene, {BOUNDARY_NEUMANN, 0.0, 0.0, 0.0, 0.0, "wall"});
+        sceneAddMirror(scene, SHAPE_OBSTACLE, 0, {{0.1, -0.2}, 0.2, 0.8, 0.1, 30.0});
+        const Vector2 focus = alignmentFrame(scene, {1, 0}).points[1];
+        check(sceneValidate(scene, error, sizeof(error)) && fabs(focus.x - 0.1 - 0.2 * cos(M_PI / 6.0)) + fabs(focus.y + 0.2 - 0.1) < 1e-12, "wrong mirror");
+        for (int i = 0; i < 100; i++) sceneRotateAndScaleShape(scene, 0, {0.3, 0.1}, 37.0, i % 2 ? 1.25 : 0.8);
+        sceneRotateAndScaleShape(scene, 0, {0.1, -0.2}, 100.0, 0.5);
+        const Mirror mirror = sceneGetMirror(scene, 0);
+        const double difference = fabs(mirror.focus - 0.1) + fabs(mirror.width - 0.4) + fabs(mirror.thickness - 0.05) + fabs(remainder(mirror.rotation - 230.0, 360.0));
+        check(difference < 1e-9 && sceneValidate(scene, error, sizeof(error)), "a mirror has changed its form");
+        check(scene->shapes[0].rotation == 0.0, "a mirror has two rotations");
+        bool is_equal = sceneFileSave(scene, path, error, sizeof(error)) && sceneFileLoad(&scene[1], path, &arena, error, sizeof(error)) && scene[1].shapes[0].form == FORM_MIRROR;
+        remove(path);
+        for (int i = 0; i < 4 && is_equal; i++) is_equal = memcmp(scene[0].curves[i].parameters, scene[1].curves[i].parameters, sizeof(Curve::parameters)) == 0;
+        check(is_equal, "a mirror is not read as it was written");
+        sceneFreeForm(scene, 0);
+        check(sceneIsMirror(scene, 0) && fabs(remainder(scene->shapes[0].rotation - 230.0, 360.0)) < 1e-9, "a free mirror is not recognized");
+        scene->curves[1].parameters[2] = scene->curves[2].parameters[0] += 0.01;
+        check(!sceneIsMirror(scene, 0) && sceneValidate(scene, error, sizeof(error)), "a deformed mirror is recognized");
+        scene->shapes[0].form = FORM_MIRROR;
+        check(!sceneValidate(scene, error, sizeof(error)), "a deformed mirror is accepted");
+    }
+
+    // Lenses, and the ones that are biconvex
+    {
+        printf("\nlenses\n");
+        Scene* scene = memoryArenaPushArray<Scene>(&arena, 2);
+        char path[64], error[256] = "";
+        snprintf(path, sizeof(path), "/tmp/ondas_test_%d.scene", (int)getpid());
+        scene->wave_speed = 1.0;
+        sceneAddBoundaryCondition(scene, {BOUNDARY_NEUMANN, 0.0, 0.0, 0.0, 0.0, "wall"});
+        sceneAddBiconvex(scene, SHAPE_LENS, 0, {{0.1, -0.2}, 0.8, 0.2, 30.0});
+        check(sceneValidate(scene, error, sizeof(error)) && scene->shapes[0].wave_speed == 1.0 / 1.5, "wrong lens");
+        sceneRotateAndScaleShape(scene, 0, {0.1, -0.2}, 100.0, 0.5);
+        const Biconvex biconvex = sceneGetBiconvex(scene, 0);
+        check(fabs(biconvex.height - 0.4) + fabs(biconvex.thickness - 0.1) + fabs(biconvex.rotation - 130.0) + fabs(biconvex.center.x - 0.1) < 1e-9, "a biconvex shape has changed its form");
+        scene->shapes[0].wave_speed = 0.37;
+        bool is_equal = sceneFileSave(scene, path, error, sizeof(error)) && sceneFileLoad(&scene[1], path, &arena, error, sizeof(error));
+        remove(path);
+        is_equal = is_equal && scene[1].shapes[0].type == SHAPE_LENS && scene[1].shapes[0].form == FORM_BICONVEX && scene[1].shapes[0].wave_speed == 0.37 && memcmp(scene->curves[0].parameters, scene[1].curves[0].parameters, sizeof(Curve::parameters)) == 0;
+        check(is_equal, "a lens is not read as it was written");
+        // The focus of a whole circle is known: radius * index / (2 * (index - 1))
+        sceneSetBiconvex(scene, 0, {{0.0, 0.0}, 0.6, 0.6, 0.0});
+        scene->shapes[0].wave_speed = 0.8;
+        check(fabs(sceneFocalDistance(scene, 0) - 0.3 * 1.25 / 0.5) < 1e-12, "wrong focal distance");
+        scene->shapes[0].wave_speed = 1.0;
+        check(isinf(sceneFocalDistance(scene, 0)), "something without index has a focus");
+        scene->shapes[0].wave_speed = 20.0;
+        check(!sceneValidate(scene, error, sizeof(error)), "a lens too fast is accepted");
+        sceneSetShapeType(scene, 0, SHAPE_OBSTACLE);
+        sceneFreeForm(scene, 0);
+        double max_error = 0.0;
+        for (int i = 0; i < 4; i++) {
+            for (int j = 0; j <= 10; j++) max_error = fmax(max_error, fabs(hypot(curveEvaluate(&scene->curves[i], 0.1 * j).x, curveEvaluate(&scene->curves[i], 0.1 * j).y) - 0.3));
+        }
+        check(scene->shapes[0].curve_count == 4 && scene->shapes[0].wave_speed == 0.0 && max_error < 1e-4 && sceneValidate(scene, error, sizeof(error)), "a free lens is not almost the same");
+    }
+
+    // The material of a concave lens is only inside of it, in any direction of its contour
+    for (int direction = 0; direction < 2; direction++) {
+        const size_t arena_used = arena.used, scratch_used = scratch.used;
+        const Vector2 corners[4] = {{-0.35, -0.3}, {0.35, -0.3}, {0.35, 0.3}, {-0.35, 0.3}}, control = {0.0, -0.5}; // the top is a parabola 0.4 deep
+        emptyScene(scene, {BOUNDARY_NEUMANN});
+        sceneBeginShape(scene, SHAPE_LENS);
+        for (int i = 0; i < 4; i++) {
+            const int side = direction == 0 ? i : 3 - i;
+            const Vector2 a = corners[direction == 0 ? side : (side + 1) % 4], b = corners[direction == 0 ? (side + 1) % 4 : side];
+            sceneAddCurve(scene, 0, side == 2 ? curveQuadraticBezier(a, control, b) : curveLine(a, b));
+        }
+        scene->shapes[0].wave_speed = 0.5;
+        CutCells cells;
+        if (!cutCellsCompute(&cells, &scratch, pool, core_count, scene, 128)) fatalError("the shapes are too complex");
+        double excess = 0.0;
+        for (int i = 0; i < cells.stride * cells.stride; i++) excess += (cells.mass[i] - cells.volume[i]) / (64.0 * 64.0);
+        const double area = 0.7 * 0.6 - 2.0 / 3.0 * 0.7 * 0.4;
+        check(fabs(excess - 3.0 * area) < 1e-4, "wrong mass of a concave lens");
+        arena.used = arena_used;
+        scratch.used = scratch_used;
     }
 
     // Circles stay circles, and files keep their form

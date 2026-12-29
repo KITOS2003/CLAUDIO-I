@@ -150,6 +150,11 @@ bool sceneValidate(const Scene* scene, char* error, size_t error_size) {
             return false;
         }
         if (!repeaterValidate(&shape->repeater, "shape", i + 1, error, error_size)) return false;
+        // The fastest one limits the time step of everything
+        if (shape->type == SHAPE_LENS && !(shape->wave_speed >= 1e-3 * scene->wave_speed && shape->wave_speed <= 10.0 * scene->wave_speed)) {
+            snprintf(error, error_size, "the wave speed of lens %d must be between 0.001 and 10 times the one outside", i + 1);
+            return false;
+        }
         const Vector2 last_copy = {(double)(shape->repeater.count - 1) * shape->repeater.step.x, (double)(shape->repeater.count - 1) * shape->repeater.step.y};
         if (shape->form == FORM_RECTANGLE) {
             const Curve* sides = &scene->curves[shape->first_curve];
@@ -165,6 +170,14 @@ bool sceneValidate(const Scene* scene, char* error, size_t error_size) {
                 snprintf(error, error_size, "shape %d is not a rectangle of 4 lines with its corners counterclockwise", i + 1);
                 return false;
             }
+        }
+        if (shape->form == FORM_MIRROR && !sceneIsMirror(scene, i)) {
+            snprintf(error, error_size, "shape %d is not a mirror, that is a symmetric parabola and the three lines of its back", i + 1);
+            return false;
+        }
+        if (shape->form == FORM_BICONVEX && !sceneIsBiconvex(scene, i)) {
+            snprintf(error, error_size, "shape %d is not biconvex, that is two equal circular arcs", i + 1);
+            return false;
         }
         if (shape->form == FORM_CIRCLE) {
             const double* p = scene->curves[shape->first_curve].parameters;
@@ -220,7 +233,14 @@ int sceneAddBoundaryCondition(Scene* scene, BoundaryCondition condition) {
 
 void sceneBeginShape(Scene* scene, ShapeType type) {
     if (scene->shape_count == MAX_SHAPES) fatalError("the scene has too many shapes");
-    scene->shapes[scene->shape_count++] = {type, scene->curve_count, 0, FORM_FREE, {{0.0, 0.0}, 1}, 0.0};
+    scene->shapes[scene->shape_count++] = {type, scene->curve_count, 0, FORM_FREE, {{0.0, 0.0}, 1}, 0.0, type == SHAPE_LENS ? scene->wave_speed / 1.5 : 0.0};
+}
+
+void sceneSetShapeType(Scene* scene, int shape_index, ShapeType type) {
+    Shape* shape = &scene->shapes[shape_index];
+    if (type == shape->type) return;
+    shape->type = type;
+    shape->wave_speed = type == SHAPE_LENS ? scene->wave_speed / 1.5 : 0.0;
 }
 
 void sceneAddCurve(Scene* scene, int boundary_condition, Curve curve) {
@@ -239,6 +259,64 @@ void sceneAddEllipse(Scene* scene, ShapeType type, int boundary_condition, Vecto
 void sceneAddCircle(Scene* scene, ShapeType type, int boundary_condition, Vector2 center, double radius) {
     sceneAddEllipse(scene, type, boundary_condition, center, radius, radius, 0.0);
     scene->shapes[scene->shape_count - 1].form = FORM_CIRCLE;
+}
+
+void sceneAddBiconvex(Scene* scene, ShapeType type, int boundary_condition, Biconvex biconvex) {
+    sceneBeginShape(scene, type);
+    for (int i = 0; i < 2; i++) sceneAddCurve(scene, boundary_condition, curveEllipseArc({}, 1.0, 1.0, 0.0, 0.0, 180.0));
+    scene->shapes[scene->shape_count - 1].form = FORM_BICONVEX;
+    sceneSetBiconvex(scene, scene->shape_count - 1, biconvex);
+}
+
+Biconvex sceneGetBiconvex(const Scene* scene, int shape_index) {
+    const Curve* arcs = &scene->curves[scene->shapes[shape_index].first_curve];
+    const double *p = arcs[0].parameters, *q = arcs[1].parameters, half_angle = arcs[0].t_end * RADIANS_PER_DEGREE;
+    Biconvex biconvex = {{0.5 * (p[0] + q[0]), 0.5 * (p[1] + q[1])}, 2.0 * p[2] * sin(half_angle), 4.0 * p[2] * pow(sin(0.5 * half_angle), 2.0), remainder(p[4], 360.0)};
+    // Without the rounding errors around zero, that are ugly to read
+    double* const values[3] = {&biconvex.center.x, &biconvex.center.y, &biconvex.rotation};
+    for (double* value : values) *value = fabs(*value) < 1e-12 ? 0.0 : *value;
+    return biconvex;
+}
+
+void sceneSetBiconvex(Scene* scene, int shape_index, Biconvex biconvex) {
+    const double height = biconvex.height, thickness = fmin(biconvex.thickness, height);
+    const double radius = (height * height + thickness * thickness) / (4.0 * thickness), half_angle = 2.0 * atan(thickness / height) / RADIANS_PER_DEGREE;
+    const double c = cos(biconvex.rotation * RADIANS_PER_DEGREE), d = sin(biconvex.rotation * RADIANS_PER_DEGREE);
+    for (int i = 0; i < 2; i++) {
+        Curve* arc = &scene->curves[scene->shapes[shape_index].first_curve + i];
+        const int boundary_condition = arc->boundary_condition;
+        const double x = (i == 0 ? 1.0 : -1.0) * (0.5 * thickness - radius), middle = 180.0 * i;
+        *arc = curveEllipseArc({biconvex.center.x + c * x, biconvex.center.y + d * x}, radius, radius, biconvex.rotation, middle - half_angle, middle + half_angle);
+        arc->boundary_condition = boundary_condition;
+    }
+}
+
+bool sceneIsBiconvex(const Scene* scene, int shape_index) {
+    const Shape* shape = &scene->shapes[shape_index];
+    const Curve* arcs = &scene->curves[shape->first_curve];
+    if (shape->curve_count != 2 || arcs[0].type != CURVE_ELLIPSE || arcs[1].type != CURVE_ELLIPSE) return false;
+    const double *p = arcs[0].parameters, *q = arcs[1].parameters, angle = arcs[0].t_end, tolerance = 1e-6;
+    if (!(p[2] > 0.0 && angle > 0.0 && angle <= 90.0 + tolerance && fabs(arcs[0].t_start + angle) < tolerance)) return false;
+    if (!(fabs(arcs[1].t_start - 180.0 + angle) < tolerance && fabs(arcs[1].t_end - 180.0 - angle) < tolerance && fabs(remainder(p[4] - q[4], 360.0)) < tolerance)) return false;
+    if (!(fabs(p[3] - p[2]) <= tolerance * p[2] && fabs(q[2] - p[2]) <= tolerance * p[2] && fabs(q[3] - p[2]) <= tolerance * p[2])) return false;
+    // The centers of the arcs are in the axis
+    const double distance = 2.0 * p[2] * cos(angle * RADIANS_PER_DEGREE), rotation = p[4] * RADIANS_PER_DEGREE;
+    return hypot(q[0] - p[0] - distance * cos(rotation), q[1] - p[1] - distance * sin(rotation)) < tolerance;
+}
+
+double sceneFocalDistance(const Scene* scene, int shape_index) {
+    const Biconvex biconvex = sceneGetBiconvex(scene, shape_index);
+    const double index = scene->wave_speed / scene->shapes[shape_index].wave_speed, thickness = biconvex.thickness;
+    const double radius = scene->curves[scene->shapes[shape_index].first_curve].parameters[2];
+    const double power = (index - 1.0) * (2.0 / radius - (index - 1.0) * thickness / (index * radius * radius)); // equation of the lensmaker
+    if (fabs(power) < 1e-6) return INFINITY;
+    // It is measured from the principal plane, that is not in the center
+    return 1.0 / power + 0.5 * thickness - (index - 1.0) * thickness / (power * index * radius);
+}
+
+double sceneLensDensity(const Scene* scene, int shape_index) {
+    const double index = scene->wave_speed / scene->shapes[shape_index].wave_speed;
+    return index * index;
 }
 
 bool sceneIsEllipse(const Scene* scene, int shape_index) {
@@ -284,6 +362,62 @@ void sceneSetRectangle(Scene* scene, int shape_index, Rectangle rectangle) {
     }
 }
 
+void sceneAddMirror(Scene* scene, ShapeType type, int boundary_condition, Mirror mirror) {
+    sceneBeginShape(scene, type);
+    sceneAddCurve(scene, boundary_condition, curveParabolaArc({}, 0.0, 1.0, -1.0, 1.0));
+    for (int i = 0; i < 3; i++) sceneAddCurve(scene, boundary_condition, curveLine({}, {}));
+    scene->shapes[scene->shape_count - 1].form = FORM_MIRROR;
+    sceneSetMirror(scene, scene->shape_count - 1, mirror);
+}
+
+Mirror sceneGetMirror(const Scene* scene, int shape_index) {
+    const Curve* curves = &scene->curves[scene->shapes[shape_index].first_curve];
+    const double *p = curves[0].parameters, *back = curves[2].parameters;
+    Mirror mirror = {{p[0], p[1]}, 0.25 / p[2], curves[0].t_end - curves[0].t_start, 0.0, remainder(p[3] + 90.0, 360.0)};
+    const double x = p[0] - 0.5 * (back[0] + back[2]), y = p[1] - 0.5 * (back[1] + back[3]);
+    mirror.thickness = x * cos(mirror.rotation * RADIANS_PER_DEGREE) + y * sin(mirror.rotation * RADIANS_PER_DEGREE);
+    // Without the rounding errors around zero, that are ugly to read
+    double* const values[3] = {&mirror.vertex.x, &mirror.vertex.y, &mirror.rotation};
+    for (double* value : values) *value = fabs(*value) < 1e-12 ? 0.0 : *value;
+    return mirror;
+}
+
+void sceneSetMirror(Scene* scene, int shape_index, Mirror mirror) {
+    Curve* curves = &scene->curves[scene->shapes[shape_index].first_curve];
+    const int boundary_condition = curves[0].boundary_condition;
+    curves[0] = curveParabolaArc(mirror.vertex, mirror.rotation - 90.0, 0.25 / mirror.focus, -0.5 * mirror.width, 0.5 * mirror.width);
+    curves[0].boundary_condition = boundary_condition;
+    // Corners of the back, first the one after the end of the parabola
+    const double c = cos(mirror.rotation * RADIANS_PER_DEGREE), d = sin(mirror.rotation * RADIANS_PER_DEGREE);
+    for (int i = 0; i < 2; i++) {
+        const double y = i == 0 ? -0.5 * mirror.width : 0.5 * mirror.width;
+        double *end = &curves[1 + i].parameters[2], *start = curves[2 + i].parameters;
+        end[0] = start[0] = mirror.vertex.x - c * mirror.thickness - d * y;
+        end[1] = start[1] = mirror.vertex.y - d * mirror.thickness + c * y;
+    }
+    sceneJoinCurves(scene, shape_index, 0); // the other two ends are the ones of the parabola
+}
+
+bool sceneIsMirror(const Scene* scene, int shape_index) {
+    const Shape* shape = &scene->shapes[shape_index];
+    const Curve* curves = &scene->curves[shape->first_curve];
+    if (shape->curve_count != 4 || curves[0].type != CURVE_PARABOLA) return false;
+    for (int i = 1; i < 4; i++) {
+        if (curves[i].type != CURVE_LINE) return false;
+    }
+    if (!(curves[0].parameters[2] > 0.0 && curves[0].t_end > 0.0 && fabs(curves[0].t_start + curves[0].t_end) < 1e-6)) return false;
+    const Mirror mirror = sceneGetMirror(scene, shape_index);
+    if (!(mirror.thickness > 0.0)) return false;
+    // The parabola is right, and scenes are always closed. Only the back is left
+    const double c = cos(mirror.rotation * RADIANS_PER_DEGREE), d = sin(mirror.rotation * RADIANS_PER_DEGREE);
+    for (int i = 0; i < 2; i++) {
+        const double y = i == 0 ? -0.5 * mirror.width : 0.5 * mirror.width;
+        const double* corner = curves[2 + i].parameters;
+        if (!(hypot(corner[0] - (mirror.vertex.x - c * mirror.thickness - d * y), corner[1] - (mirror.vertex.y - d * mirror.thickness + c * y)) < 1e-6)) return false;
+    }
+    return true;
+}
+
 void sceneAddPulse(Scene* scene, Vector2 center, double radius, double height) {
     if (scene->pulse_count == MAX_PULSES) fatalError("the scene has too many pulses");
     scene->pulses[scene->pulse_count++] = {center, radius, height, {{0.0, 0.0}, 1}};
@@ -292,8 +426,27 @@ void sceneAddPulse(Scene* scene, Vector2 center, double radius, double height) {
 void sceneFreeForm(Scene* scene, int shape_index) {
     Shape* shape = &scene->shapes[shape_index];
     if (shape->form == FORM_RECTANGLE) shape->rotation = sceneGetRectangle(scene, shape_index).rotation;
+    else if (shape->form == FORM_MIRROR) shape->rotation = sceneGetMirror(scene, shape_index).rotation;
+    else if (shape->form == FORM_BICONVEX) shape->rotation = sceneGetBiconvex(scene, shape_index).rotation;
     else if (sceneIsEllipse(scene, shape_index)) shape->rotation = scene->curves[shape->first_curve].parameters[4];
+    const bool has_arcs = shape->form == FORM_BICONVEX;
     shape->form = FORM_FREE;
+    // Arcs can't follow the points next to them. Two Bezier curves are almost the same
+    for (int i = 1; i >= 0 && has_arcs && scene->curve_count < MAX_CURVES; i--) {
+        const Curve arc = scene->curves[shape->first_curve + i];
+        const double middle = 0.5 * (arc.t_start + arc.t_end), half_angle = (middle - arc.t_start) * RADIANS_PER_DEGREE;
+        Curve halves[2];
+        for (int j = 0; j < 2; j++) {
+            const double start = j == 0 ? arc.t_start : middle, end = j == 0 ? middle : arc.t_end;
+            const Vector2 a = curveEvaluate(&arc, start), b = curveEvaluate(&arc, end), da = curveDerivative(&arc, start), db = curveDerivative(&arc, end);
+            const double length = 4.0 / 3.0 * tan(0.25 * half_angle) / RADIANS_PER_DEGREE; // of the closest curve to an arc
+            halves[j] = curveCubicBezier(a, {a.x + length * da.x, a.y + length * da.y}, {b.x - length * db.x, b.y - length * db.y}, b);
+            halves[j].boundary_condition = arc.boundary_condition;
+        }
+        scene->curves[shape->first_curve + i] = halves[0];
+        sceneInsertCurve(scene, shape_index, i + 1, halves[1]);
+    }
+    if (has_arcs) sceneJoinCurves(scene, shape_index, 0);
 }
 
 void sceneInsertCurve(Scene* scene, int shape_index, int curve_index, Curve curve) {
@@ -338,7 +491,7 @@ void sceneTranslateShape(Scene* scene, int shape_index, Vector2 offset) {
 void sceneRotateAndScaleShape(Scene* scene, int shape_index, Vector2 center, double rotation, double scale) {
     Shape* shape = &scene->shapes[shape_index];
     const double c = scale * cos(rotation * RADIANS_PER_DEGREE), d = scale * sin(rotation * RADIANS_PER_DEGREE);
-    if (shape->form != FORM_RECTANGLE && !sceneIsEllipse(scene, shape_index)) shape->rotation = remainder(shape->rotation + rotation, 360.0);
+    if (shape->form == FORM_FREE && !sceneIsEllipse(scene, shape_index)) shape->rotation = remainder(shape->rotation + rotation, 360.0);
     const Vector2 step = shape->repeater.step;
     shape->repeater.step = {c * step.x - d * step.y, d * step.x + c * step.y};
     for (int i = 0; i < shape->curve_count; i++) {
@@ -467,6 +620,7 @@ void sceneCopyItems(Scene* copy, const Scene* scene, SceneItems items) {
         copy->shapes[copy->shape_count - 1].form = shape->form;
         copy->shapes[copy->shape_count - 1].repeater = shape->repeater;
         copy->shapes[copy->shape_count - 1].rotation = shape->rotation;
+        copy->shapes[copy->shape_count - 1].wave_speed = shape->wave_speed;
         for (int j = 0; j < shape->curve_count; j++) {
             const Curve* curve = &scene->curves[shape->first_curve + j];
             sceneAddCurve(copy, curve->boundary_condition, *curve);
@@ -519,6 +673,7 @@ bool scenePasteItems(Scene* scene, const Scene* copy, Vector2 offset, SceneItems
         scene->shapes[scene->shape_count - 1].form = shape->form;
         scene->shapes[scene->shape_count - 1].repeater = shape->repeater;
         scene->shapes[scene->shape_count - 1].rotation = shape->rotation;
+        scene->shapes[scene->shape_count - 1].wave_speed = shape->wave_speed;
         for (int j = 0; j < shape->curve_count; j++) {
             const Curve* curve = &copy->curves[shape->first_curve + j];
             sceneAddCurve(scene, conditions[curve->boundary_condition], *curve);

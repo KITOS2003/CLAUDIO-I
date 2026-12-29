@@ -48,12 +48,12 @@ size_t simulationArenaSize(int cells_per_side, int max_thread_count) {
     size_t cells = (size_t)(cells_per_side + 2) * (cells_per_side + 2);
     size_t row_buffers = (size_t)max_thread_count * BUFFERED_STAGES * 2 * (RING_ROWS + LIMIT_ROWS) * (cells_per_side + 32) * sizeof(Real);
     row_buffers += (size_t)(cells_per_side + 2) * BLOCK_EDGE_STRIDE * sizeof(Real);
-    return row_buffers + cells * (4 * sizeof(Real) + sizeof(double) + 2 + sizeof(IrregularCell) + 2 * sizeof(CellRun) + sizeof(BoundarySource)) + 1024 * 1024;
+    return row_buffers + cells * (4 * sizeof(Real) + sizeof(double) + 2 + sizeof(IrregularCell) + sizeof(RegularRun) + sizeof(CellRun) + sizeof(BoundarySource)) + 1024 * 1024;
 }
 
 size_t simulationScratchSize(int cells_per_side) {
     size_t cells = (size_t)(cells_per_side + 2) * (cells_per_side + 2);
-    return cells * 160 + 64 * 1024 * 1024;
+    return cells * 176 + 64 * 1024 * 1024;
 }
 
 // Fluxes through the faces and the boundary of a cell, in units where the
@@ -76,6 +76,7 @@ static void computeCellFluxes(CellFluxes* fluxes, const Scene* scene, const CutC
     };
     BoundaryPiece pieces[8];
     int piece_count = 0;
+    const double density = cells->mass[cell] / cells->volume[cell];
 
     for (int side = 0; side < 4; side++) {
         double aperture = apertures[side];
@@ -166,8 +167,8 @@ static void computeCellFluxes(CellFluxes* fluxes, const Scene* scene, const CutC
         } else if (condition->type == BOUNDARY_ABSORBING) {
             // The flux is proportional to the velocity in the boundary, which is
             // v - distance / c * u_tt. The second term acts as a negative mass.
-            fluxes->absorption += piece->length;
-            fluxes->absorbed_mass += piece->length * piece->distance;
+            fluxes->absorption += piece->length * sqrt(density);
+            fluxes->absorbed_mass += piece->length * piece->distance * density;
         }
         bool is_homogeneous = condition->offset == 0.0 && condition->amplitude == 0.0;
         if (coefficient != 0.0 && !is_homogeneous) {
@@ -185,6 +186,10 @@ struct PrepareTask {
     uint8_t* states;
     int* main_conditions;
     uint8_t* is_irregular;
+    uint8_t* media; // index of the density of regular cells
+    double densities[MAX_SHAPES + 1]; // different ones, first the one outside of the lenses
+    int density_count;
+    double min_density;
     double* spare_mass; // only in cells with fluid
     uint8_t* row_lacks_mass;
     int* row_first_source;
@@ -268,12 +273,16 @@ static void prepareTask(ThreadPool* pool, int thread_index, int, void* data) {
                 int cell = (row + 1) * stride + column + 1;
                 if (states[cell] != CELL_FLUID) continue;
                 computeCellFluxes(&fluxes, scene, cells, states, main_conditions, column, row);
-                double min_mass = fmax(fluxes.diagonal / MAX_STIFFNESS_RATIO, fluxes.absorption / MAX_ABSORPTION_RATIO);
-                mass[cell] = cells->volume[cell] - fluxes.absorbed_mass;
+                // The time step is already limited by the fastest medium
+                double min_mass = fmax(fluxes.diagonal * task->min_density / MAX_STIFFNESS_RATIO, fluxes.absorption * sqrt(task->min_density) / MAX_ABSORPTION_RATIO);
+                mass[cell] = cells->mass[cell] - fluxes.absorbed_mass;
                 if (fluxes.is_fixed) mass[cell] = fmax(mass[cell], min_mass);
                 spare_mass[cell] = mass[cell] - min_mass;
                 if (spare_mass[cell] < 0.0) task->row_lacks_mass[row] = true;
-                bool is_regular = fabs(mass[cell] - 1.0) < 1e-9 && fluxes.absorption == 0.0 && !fluxes.is_fixed && fluxes.source_count == 0;
+                int medium = 0;
+                while (medium < task->density_count && fabs(mass[cell] / task->densities[medium] - 1.0) >= 1e-9) medium++;
+                task->media[cell] = (uint8_t)medium;
+                bool is_regular = medium < task->density_count && fluxes.absorption == 0.0 && !fluxes.is_fixed && fluxes.source_count == 0;
                 for (double neighbor : fluxes.neighbors) is_regular = is_regular && fabs(neighbor - 1.0) < 1e-9;
                 is_irregular[cell] = !is_regular;
             }
@@ -322,7 +331,7 @@ static void prepareTask(ThreadPool* pool, int thread_index, int, void* data) {
                 if (states[cell] != CELL_FLUID) continue;
                 fluid_run_count += states[cell - 1] != CELL_FLUID;
                 if (!is_irregular[cell]) {
-                    run_count += states[cell - 1] != CELL_FLUID || is_irregular[cell - 1];
+                    run_count += states[cell - 1] != CELL_FLUID || is_irregular[cell - 1] || task->media[cell - 1] != task->media[cell];
                     continue;
                 }
                 CellFluxes fluxes;
@@ -349,7 +358,7 @@ static void prepareTask(ThreadPool* pool, int thread_index, int, void* data) {
         simulation->irregular_cell_count = simulation->row_first_irregular[n + 1];
         simulation->fluid_run_count = simulation->row_first_fluid_run[n + 1];
         simulation->source_count = task->row_first_source[n + 1];
-        simulation->regular_runs = memoryArenaPushArray<CellRun>(task->arena, simulation->regular_run_count);
+        simulation->regular_runs = memoryArenaPushArray<RegularRun>(task->arena, simulation->regular_run_count);
         simulation->irregular_cells = memoryArenaPushArray<IrregularCell>(task->arena, simulation->irregular_cell_count);
         simulation->sources = memoryArenaPushArray<BoundarySource>(task->arena, simulation->source_count);
         simulation->fluid_runs = memoryArenaPushArray<CellRun>(task->arena, simulation->fluid_run_count);
@@ -365,7 +374,7 @@ static void prepareTask(ThreadPool* pool, int thread_index, int, void* data) {
     while (threadPoolNextItems(&task->next_written, n, rows_per_group, &first_row, &last_row)) {
         for (int row = first_row; row < last_row; row++) {
             // Where to write the next one of each
-            CellRun* regular_run = simulation->regular_runs + simulation->row_first_run[row + 1] - 1;
+            RegularRun* regular_run = simulation->regular_runs + simulation->row_first_run[row + 1] - 1;
             CellRun* fluid_run = simulation->fluid_runs + simulation->row_first_fluid_run[row + 1] - 1;
             IrregularCell* irregular = simulation->irregular_cells + simulation->row_first_irregular[row + 1];
             int source_index = task->row_first_source[row + 1];
@@ -385,8 +394,8 @@ static void prepareTask(ThreadPool* pool, int thread_index, int, void* data) {
                 }
 
                 if (!is_irregular[cell]) {
-                    bool continues_run = states[cell - 1] == CELL_FLUID && !is_irregular[cell - 1];
-                    if (!continues_run) (++regular_run)->first_cell = cell;
+                    bool continues_run = states[cell - 1] == CELL_FLUID && !is_irregular[cell - 1] && task->media[cell - 1] == task->media[cell];
+                    if (!continues_run) *++regular_run = {cell, 0, (Real)(simulation->regular_coefficient / task->densities[task->media[cell]])};
                     regular_run->cell_count++;
                     continue;
                 }
@@ -487,7 +496,7 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
             for (int column = 0; column < n; column++) {
                 int cell = (row + 1) * stride + column + 1;
                 if (cells->volume[cell] >= MIN_CELL_VOLUME) continue;
-                cells->volume[cell] = 0.0;
+                cells->volume[cell] = cells->mass[cell] = 0.0;
                 cells->aperture[0][cell] = cells->aperture[0][cell + 1] = 0.0;
                 cells->aperture[1][cell] = cells->aperture[1][cell + stride] = 0.0;
                 if (simulation->is_periodic[0] && column == 0) cells->aperture[0][cell + n] = 0.0;
@@ -507,6 +516,16 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
     task->main_conditions = memoryArenaPushArrayUncleared<int>(scratch, cell_count);
     task->is_irregular = memoryArenaPushArrayUncleared<uint8_t>(scratch, cell_count);
     task->spare_mass = memoryArenaPushArrayUncleared<double>(scratch, cell_count);
+    task->media = memoryArenaPushArrayUncleared<uint8_t>(scratch, cell_count);
+    task->densities[task->density_count++] = task->min_density = 1.0;
+    for (int i = 0; i < scene->shape_count; i++) {
+        if (scene->shapes[i].type != SHAPE_LENS) continue;
+        const double density = sceneLensDensity(scene, i);
+        bool is_new = true;
+        for (int j = 0; j < task->density_count; j++) is_new = is_new && density != task->densities[j];
+        if (is_new) task->densities[task->density_count++] = density;
+        task->min_density = fmin(task->min_density, density);
+    }
     task->row_lacks_mass = memoryArenaPushArray<uint8_t>(scratch, n + 2);
     task->row_first_source = memoryArenaPushArray<int>(scratch, n + 2);
     simulation->row_first_fluid_run = memoryArenaPushArray<int>(arena, n + 2);
@@ -517,7 +536,7 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
         // The time step comes from a bound of the eigenvalues, starting with the
         // Gershgorin circle of a regular cell. Runge-Kutta 4 is stable up to 2.82 in
         // the imaginary axis, and in a half disc of radius 2.6 of the complex plane
-        double max_stiffness = 8.0 * simulation->regular_coefficient;
+        double max_stiffness = 8.0 * simulation->regular_coefficient / task->min_density;
         double max_damping = scene->damping;
         for (int i = 0; i < MAX_THREADS; i++) {
             max_stiffness = fmax(max_stiffness, task->max_stiffness[i]);
@@ -688,9 +707,9 @@ static inline __attribute__((always_inline)) void computeStageRow(const StepCont
         u[n + 1] = u[1];
     }
 
-    const Real coefficient = simulation->regular_coefficient;
     const Real damping = simulation->damping;
     for (int run = simulation->row_first_run[grid_row]; run < simulation->row_first_run[grid_row + 1]; run++) {
+        const Real coefficient = simulation->regular_runs[run].coefficient;
         const int run_start = simulation->regular_runs[run].first_cell - first_cell;
         const int run_end = run_start + simulation->regular_runs[run].cell_count;
         const int first = run_start > first_column ? run_start : first_column;

@@ -29,9 +29,9 @@ m = read(source + "/main.cpp")
 
 if adds_checks:
     a = "void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* window) {\n"
-    u = once(u, a, "static void testInput(Interface*, GLFWwindow*);\nstatic void testInput2(Interface*);\nstatic void testInput3(Interface*);\nstatic void testInput4(Interface*);\nstatic void testInput5(Interface*);\nstatic void testInput6(Interface*);\nstatic void testInput7(Interface*);\nstatic void testInput8(Interface*);\nstatic void testInput9(Interface*);\n" + a)
+    u = once(u, a, "static void testInput(Interface*, GLFWwindow*);\nstatic void testInput2(Interface*);\nstatic void testInput3(Interface*);\nstatic void testInput4(Interface*);\nstatic void testInput5(Interface*);\nstatic void testInput6(Interface*);\nstatic void testInput7(Interface*);\nstatic void testInput8(Interface*);\nstatic void testInput9(Interface*);\nstatic void testInput10(Interface*);\nstatic void testInput11(Interface*);\n" + a)
     a = "    ImGui_ImplGlfw_NewFrame();\n"
-    u = once(u, a, a + '    if (getenv("T2")) testInput2(interface); else if (getenv("T3")) testInput3(interface); else if (getenv("T4")) testInput4(interface); else if (getenv("T5")) testInput5(interface); else if (getenv("T6")) testInput6(interface); else if (getenv("T7")) testInput7(interface); else if (getenv("T8")) testInput8(interface); else if (getenv("T9")) testInput9(interface); else testInput(interface, window);\n')
+    u = once(u, a, a + '    if (getenv("T2")) testInput2(interface); else if (getenv("T3")) testInput3(interface); else if (getenv("T4")) testInput4(interface); else if (getenv("T5")) testInput5(interface); else if (getenv("T6")) testInput6(interface); else if (getenv("T7")) testInput7(interface); else if (getenv("T8")) testInput8(interface); else if (getenv("T9")) testInput9(interface); else if (getenv("T10")) testInput10(interface); else if (getenv("T11")) testInput11(interface); else testInput(interface, window);\n')
     u = "#include <stdlib.h>\n" + u + "\n" + read(tools + "/editor_checks.inc")
     write("renderer.cpp", r); write("interface.cpp", u); write("main.cpp", m)
     sys.exit()

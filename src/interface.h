@@ -23,6 +23,7 @@ enum EditorTool { // in the order of the toolbar
     TOOL_RECTANGLE,
     TOOL_BLOB,
     TOOL_MIRROR,
+    TOOL_LENS,
     TOOL_PULSE,
 };
 

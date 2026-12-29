@@ -8,6 +8,13 @@
 
 // Solves u_tt = c^2 laplacian(u) - damping * u_t with the cut cell method.
 //
+// c changes inside of the lenses. Dividing by c^2, a lens is a place with other mass
+// and the same forces, so u and its slope are continuous through its boundary. It
+// needs no condition there: the fluxes between cells don't change, and the mass of
+// the cells it crosses comes from the exact part of them at each side. With the
+// speed of the center of each cell instead, the boundary would be a staircase and
+// the error of first order.
+//
 // The balance of every cell reads  mass * u_tt = -K u + sources, where K only
 // contains fluxes between neighbors and through the boundary. K is symmetric and
 // positive and mass is diagonal and positive, so the energy can't grow no matter
@@ -46,6 +53,12 @@ struct CellRun {
     int first_cell, cell_count;
 };
 
+// Cells of a single medium far from any boundary.
+struct RegularRun {
+    int first_cell, cell_count;
+    Real coefficient; // c^2 / cell_size^2
+};
+
 struct SimulationFields {
     Real* displacement;
     Real* velocity;
@@ -58,7 +71,7 @@ struct Simulation {
     double time;
     double time_step; // biggest stable one, with some margin
     double damping;
-    double regular_coefficient;
+    double regular_coefficient; // outside of the lenses
     bool is_periodic[2];
 
     // Only change the speed, the result is the same
@@ -82,9 +95,9 @@ struct Simulation {
 
     uint8_t* has_fluid;       // the cell is part of the simulation
     uint8_t* center_is_solid; // the value of the cell is an extrapolation
-    double* mass;             // relative to a full cell
+    double* mass;             // relative to a full cell outside of the lenses
 
-    CellRun* regular_runs;
+    RegularRun* regular_runs;
     int regular_run_count;
     IrregularCell* irregular_cells;
     int irregular_cell_count;

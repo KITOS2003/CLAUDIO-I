@@ -29,6 +29,7 @@ struct CutCells {
     int cells_per_side;
     int stride;
     double* volume;                // fluid fraction of the cell
+    double* mass;                  // integral of the density in the fluid, relative to the one outside of the lenses. The same array as volume without lenses
     double* aperture[2];           // fluid fraction of the left [0] and bottom [1] faces
     CenterCrossing* crossing[2];   // towards the left [0] and bottom [1] neighbors
     uint8_t* center_is_solid;
