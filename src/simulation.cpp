@@ -14,6 +14,13 @@ static const double MAX_STIFFNESS_RATIO = 8.0;
 static const double MAX_ABSORPTION_RATIO = 3.0;
 static const double MIN_CELL_VOLUME = 1e-6;
 
+// Length of the source of a beam, in wavelengths. What it sends backwards is
+// exp(-(4 pi length)^2 / 2) = 3e-6 times the beam
+static const double BEAM_SOURCE_LENGTH = 0.4;
+static const double BEAM_START_PERIODS = 3.0; // it grows during this time. A sudden start sends waves everywhere
+static const int BEAM_VALUES_PER_CELL = 4; // of the grid, for all the beams. One that covered all of it would need 2
+static const int CELLS_PER_BEAM_RUN = 4;
+
 enum CellState {
     CELL_SOLID,
     CELL_FLUID,
@@ -50,7 +57,8 @@ size_t simulationArenaSize(int cells_per_side, int max_thread_count) {
     size_t cells = (size_t)(cells_per_side + 2) * (cells_per_side + 2);
     size_t row_buffers = (size_t)max_thread_count * BUFFERED_STAGES * 2 * (RING_ROWS + LIMIT_ROWS) * (cells_per_side + 32) * sizeof(Real);
     row_buffers += (size_t)(cells_per_side + 2) * BLOCK_EDGE_STRIDE * sizeof(Real);
-    return row_buffers + cells * (4 * sizeof(Real) + sizeof(double) + 2 + sizeof(IrregularCell) + sizeof(RegularRun) + sizeof(CellRun) + sizeof(BoundarySource)) + 1024 * 1024;
+    return row_buffers + cells * (4 * sizeof(Real) + sizeof(double) + 2 + sizeof(IrregularCell) + sizeof(RegularRun) + sizeof(CellRun) + sizeof(BoundarySource)
+        + BEAM_VALUES_PER_CELL * sizeof(Real)) + cells / CELLS_PER_BEAM_RUN * sizeof(BeamRun) + 1024 * 1024;
 }
 
 size_t simulationScratchSize(int cells_per_side) {
@@ -517,6 +525,7 @@ static void prepareTask(ThreadPool* pool, int thread_index, int, void* data) {
                 double x = -1.0 + (column + 0.5) * simulation->cell_size, y = -1.0 + (row + 0.5) * simulation->cell_size;
                 for (int i = 0; i < scene->pulse_count; i++) {
                     const Pulse* pulse = &scene->pulses[i];
+                    if (pulse->angular_frequency > 0.0) continue;
                     for (int copy = 0; copy < pulse->repeater.count; copy++) {
                         double dx = x - (pulse->center.x + copy * pulse->repeater.step.x), dy = y - (pulse->center.y + copy * pulse->repeater.step.y);
                         simulation->fields.displacement[cell] += pulse->height * exp(-(dx * dx + dy * dy) / (pulse->radius * pulse->radius));
@@ -677,6 +686,78 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
         double max_eigenvalue = 0.5 * max_damping + sqrt(0.25 * max_damping * max_damping + max_stiffness);
         simulation->time_step = (max_damping > 0.0 ? 2.5 : 2.7) / max_eigenvalue;
     }
+
+    // Beams: first count what they need, then write it
+    bool has_beams = false;
+    for (int i = 0; i < scene->pulse_count; i++) {
+        simulation->beam_frequencies[i] = scene->pulses[i].angular_frequency;
+        has_beams = has_beams || scene->pulses[i].angular_frequency > 0.0;
+    }
+    if (has_beams) simulation->row_first_beam_run = memoryArenaPushArray<int>(arena, n + 2);
+    for (int pass = 0; pass < 2 && has_beams; pass++) {
+        size_t run_count = 0, value_count = 0;
+        for (int row = 1; row <= n; row++) {
+            simulation->row_first_beam_run[row] = (int)run_count;
+            const double y = -1.0 + (row - 0.5) * simulation->cell_size;
+            for (int i = 0; i < scene->pulse_count; i++) {
+                const Pulse* pulse = &scene->pulses[i];
+                if (pulse->angular_frequency == 0.0) continue;
+                const double c = cos(pulse->direction * M_PI / 180.0), s = sin(pulse->direction * M_PI / 180.0);
+                for (int copy = 0; copy < pulse->repeater.count; copy++) {
+                    const Vector2 center = {pulse->center.x + copy * pulse->repeater.step.x, pulse->center.y + copy * pulse->repeater.step.y};
+                    // The wavelength is the one of the medium in its center
+                    double wave_speed = scene->wave_speed;
+                    const int center_column = (int)floor((center.x + 1.0) / simulation->cell_size), center_row = (int)floor((center.y + 1.0) / simulation->cell_size);
+                    if (center_column >= 0 && center_column < n && center_row >= 0 && center_row < n) {
+                        const int cell = (center_row + 1) * stride + center_column + 1;
+                        const double stiffness = cells->stiffness ? cells->stiffness[cell] : cells->volume[cell];
+                        if (cells->mass[cell] > 0.0) wave_speed *= sqrt(stiffness / cells->mass[cell]);
+                    }
+                    const double wave_number = pulse->angular_frequency / wave_speed, length = BEAM_SOURCE_LENGTH * 2.0 * M_PI / wave_number;
+                    // A layer that pushes with the phase of the wave makes it grow until this height
+                    const double strength = pulse->height * 2.0 * wave_number * wave_speed * wave_speed / (length * sqrt(2.0 * M_PI));
+                    // The exponent is a dx^2 + 2 b dx dy + d dy^2, and it is ignored where it is bigger than this
+                    const double max_exponent = 18.0;
+                    const double p = 0.5 / (length * length), q = 1.0 / (pulse->radius * pulse->radius);
+                    const double a = p * c * c + q * s * s, b = (p - q) * c * s, d = p * s * s + q * c * c;
+
+                    // It also goes through periodic edges
+                    for (int image = 0; image < 9; image++) {
+                        const int image_x = image % 3 - 1, image_y = image / 3 - 1;
+                        if ((image_x != 0 && !simulation->is_periodic[0]) || (image_y != 0 && !simulation->is_periodic[1])) continue;
+                        const double center_x = center.x + 2.0 * image_x, dy = y - center.y - 2.0 * image_y;
+                        const double discriminant = b * b * dy * dy - a * (d * dy * dy - max_exponent);
+                        if (discriminant <= 0.0) continue;
+                        const double low = center_x + (-b * dy - sqrt(discriminant)) / a, high = center_x + (-b * dy + sqrt(discriminant)) / a;
+                        const int first = (int)ceil(fmax((low + 1.0) / simulation->cell_size - 0.5, 0.0)), last = (int)floor(fmin((high + 1.0) / simulation->cell_size - 0.5, n - 1.0));
+                        if (first > last) continue;
+                        if (pass == 1) {
+                            simulation->beam_runs[run_count] = {row * stride + first + 1, last - first + 1, i, (int)value_count};
+                            for (int column = first; column <= last; column++) {
+                                const double dx = -1.0 + (column + 0.5) * simulation->cell_size - center_x;
+                                const double phase = wave_number * (c * dx + s * dy);
+                                const double value = simulation->has_fluid[row * stride + column + 1] ? strength * exp(-(a * dx * dx + 2.0 * b * dx * dy + d * dy * dy)) : 0.0;
+                                Real* values = simulation->beam_values + value_count + 2 * (size_t)(column - first);
+                                values[0] = value * cos(phase);
+                                values[1] = value * sin(phase);
+                            }
+                        }
+                        run_count++;
+                        value_count += 2 * (size_t)(last - first + 1);
+                    }
+                }
+            }
+        }
+        simulation->row_first_beam_run[n + 1] = (int)run_count;
+        if (pass == 1) break;
+        if (value_count > BEAM_VALUES_PER_CELL * cell_count || run_count > cell_count / CELLS_PER_BEAM_RUN) {
+            snprintf(error, error_size, "there are too many beams, or they are too wide");
+            scratch->used = scratch_start;
+            return false;
+        }
+        simulation->beam_runs = memoryArenaPushArray<BeamRun>(arena, run_count);
+        simulation->beam_values = memoryArenaPushArrayUncleared<Real>(arena, value_count);
+    }
     scratch->used = scratch_start;
     return true;
 }
@@ -743,6 +824,7 @@ struct StepContext {
     SimulationFields start, result;
     bool is_streaming;
     double boundary_values[4][MAX_BOUNDARY_CONDITIONS];
+    Real beam_factors[4][MAX_PULSES][2]; // of the two values of each cell
 
     int first_row, last_row; // band of the thread, both included
     Real* ring_rows;
@@ -885,6 +967,20 @@ static inline __attribute__((always_inline)) void computeStageRow(const StepCont
         }
         accumulateStage(i, stage == 0, stage == 3, weight, next_time, acceleration, start_u, start_v, v, sum_u, sum_v, next_u, next_v);
     }
+    // The beams add their acceleration after the rest. Their values are zero in the solid
+    for (int run = simulation->row_first_beam_run ? simulation->row_first_beam_run[grid_row] : 0; simulation->row_first_beam_run && run < simulation->row_first_beam_run[grid_row + 1]; run++) {
+        const BeamRun* beam = &simulation->beam_runs[run];
+        const int run_start = beam->first_cell - first_cell, run_end = run_start + beam->cell_count;
+        const int first = run_start > first_column ? run_start : first_column;
+        const int last = run_end < last_column + 1 ? run_end : last_column + 1;
+        const Real* values = simulation->beam_values + beam->first_value;
+        const Real cosine = context->beam_factors[stage][beam->pulse][0], sine = context->beam_factors[stage][beam->pulse][1];
+        for (int i = first; i < last; i++) {
+            const Real acceleration = cosine * values[2 * (i - run_start)] + sine * values[2 * (i - run_start) + 1];
+            sum_v[i] += weight * acceleration;
+            if (stage < 3) next_v[i] += next_time * acceleration;
+        }
+    }
 
     if (stage < 3) {
         for (int i = 0; has_next_block && i < BLOCK_EDGE_INPUTS; i++) {
@@ -973,6 +1069,12 @@ static void advanceTask(ThreadPool* pool, int thread_index, int thread_count, vo
                 double stage_time = time + stage_times[stage] * time_step;
                 context.boundary_values[stage][i] = condition->offset
                     + condition->amplitude * sin(condition->angular_frequency * stage_time + condition->phase * M_PI / 180.0);
+            }
+            for (int i = 0; i < MAX_PULSES; i++) {
+                const double phase = simulation->beam_frequencies[i] * (time + stage_times[stage] * time_step);
+                const double growth = fmin(phase / (2.0 * M_PI * BEAM_START_PERIODS), 1.0), envelope = growth * growth * (3.0 - 2.0 * growth);
+                context.beam_factors[stage][i][0] = envelope * cos(phase);
+                context.beam_factors[stage][i][1] = envelope * sin(phase);
             }
         }
 

@@ -128,6 +128,12 @@ static void setCondition(Scene* scene, uint64_t shapes, int condition) {
 
 static const ImU32 LENS_COLOR = IM_COL32(0, 150, 136, 255);
 
+// Of the arrow that shows where a beam goes, from the center of any of its copies
+static Vector2 beamArrowTip(const Pulse* pulse, Vector2 center) {
+    const double angle = pulse->direction * M_PI / 180.0, length = 0.2;
+    return {center.x + length * cos(angle), center.y + length * sin(angle)};
+}
+
 // Fills the current path with the rule of the simulation: the inside is where the
 // contour goes around some times, in any direction. The one of ImGui needs points in
 // clockwise order and without crossings.
@@ -749,10 +755,24 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
 
         if (interface->selection == SELECTION_PULSE) {
             Pulse* pulse = &scene->pulses[interface->selected_index];
-            ImGui::SeparatorText("Selected pulse");
+            const bool is_beam = pulse->angular_frequency > 0.0;
+            ImGui::SeparatorText(is_beam ? "Selected beam" : "Selected pulse");
             pointSlider("Center", &pulse->center.x);
             numberSlider("Radius", &pulse->radius, 0.005, 0.5, 0.005, 5.0, "%.4g");
+            if (is_beam) ImGui::SetItemTooltip("Where it is narrowest. The narrower it is, the more it spreads");
             numberSlider("Height", &pulse->height, -2.0, 2.0, -100.0, 100.0, "%.3g");
+            if (is_beam) {
+                numberSlider("Direction##beam", &pulse->direction, -180.0, 180.0, -360.0, 360.0, "%.4g deg");
+                double wavelength = 2.0 * M_PI * scene->wave_speed / pulse->angular_frequency;
+                if (numberSlider("Wavelength", &wavelength, 0.02, 0.5, 0.001, 10.0, "%.4g", ImGuiSliderFlags_Logarithmic)) pulse->angular_frequency = 2.0 * M_PI * scene->wave_speed / wavelength;
+                ImGui::SetItemTooltip("Outside of the lenses. The frequency is what stays the same if the wave speed changes");
+                numberSlider("Frequency##beam", &pulse->angular_frequency, 10.0, 300.0, 1e-3, 1e6, "%.4g", ImGuiSliderFlags_Logarithmic);
+                ImGui::SetItemTooltip("Angular frequency, like the one of the boundaries");
+                const double sine = wavelength / (M_PI * pulse->radius), cells = 0.5 * wavelength * interface->status.cells_per_side;
+                if (sine < 0.5) ImGui::TextDisabled("Spreads %.1f deg to each side", atan(sine) * 180.0 / M_PI);
+                else ImGui::TextDisabled("Too narrow for its wavelength to be a beam");
+                if (interface->status.cells_per_side > 0 && cells < 8.0) ImGui::TextDisabled("Only %.1f cells per wavelength", cells);
+            }
             if (ImGui::Button("Duplicate")) wants_duplicate = true;
             ImGui::SameLine();
             if (ImGui::Button("Delete")) wants_delete = true;
@@ -1052,12 +1072,13 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             }
         }
 
-        ImGui::SeparatorText("Initial pulses");
+        ImGui::SeparatorText("Pulses and beams");
         if (scene->pulse_count == 0) ImGui::TextDisabled("None");
         for (int i = 0; i < scene->pulse_count; i++) {
             char label[64];
             const int copy_count = (int)scene->pulses[i].repeater.count;
-            snprintf(label, sizeof(label), copy_count > 1 ? "Pulse %d, x%d" : "Pulse %d", i + 1, copy_count);
+            const char* const name = scene->pulses[i].angular_frequency > 0.0 ? "Beam" : "Pulse";
+            snprintf(label, sizeof(label), copy_count > 1 ? "%s %d, x%d" : "%s %d", name, i + 1, copy_count);
             if (ImGui::Selectable(label, selectedItems(interface).pulses >> i & 1)) {
                 if (io->KeyCtrl) toggleItem(interface, SELECTION_PULSE, i);
                 else selectItems(interface, {0, (uint64_t)1 << i});
@@ -1088,8 +1109,8 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f, 9.0f));
         ImGui::Begin("Toolbar", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus);
         ImGui::PopStyleVar();
-        const int button_count = 9;
-        const char* const labels[button_count] = {"Select", "Draw", "+ Circle", "+ Ellipse", "+ Rectangle", "+ Blob", "+ Mirror", "+ Lens", "+ Pulse"};
+        const int button_count = 10;
+        const char* const labels[button_count] = {"Select", "Draw", "+ Circle", "+ Ellipse", "+ Rectangle", "+ Blob", "+ Mirror", "+ Lens", "+ Pulse", "+ Beam"};
         const char* const tooltips[button_count] = {
             "Select, move and reshape.\nDrag from an empty place to select an area", "Draw a contour point by point.\nClick the first point or press Enter to close it",
             "Circle.\nClick to place it, or drag from its center to choose its radius",
@@ -1097,10 +1118,11 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             "Smooth contour of Bezier curves.\nClick to place it, or drag from corner to corner",
             "Parabolic mirror.\nClick to place it, or drag towards where it opens",
             "Lens, where the waves have other speed.\nClick to place it, or drag from corner to corner. Any other shape can be turned into a lens", "Pulse in the initial state.\nClick to place it, or drag to choose its radius",
+            "Beam of waves, like a laser.\nClick to place it, or drag towards where it goes",
         };
         for (int i = 0; i < button_count; i++) {
             bool is_active = (int)interface->tool == i;
-            ImGui::BeginDisabled(i == TOOL_PULSE ? !can_add_pulse : i != TOOL_SELECT && !can_add_shape);
+            ImGui::BeginDisabled(i >= TOOL_PULSE ? !can_add_pulse : i != TOOL_SELECT && !can_add_shape);
             if (is_active) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_HeaderActive));
             if (ImGui::Button(labels[i])) {
                 interface->tool = (EditorTool)i;
@@ -1210,7 +1232,9 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         int handle_count = 0;
         if (interface->is_editing && interface->selection == SELECTION_PULSE) {
             const Pulse* pulse = &scene->pulses[interface->selected_index];
-            handles[handle_count++] = {0, 1, {pulse->center.x + pulse->radius, pulse->center.y}, true};
+            // The one of a beam is at its left
+            const double angle = pulse->angular_frequency > 0.0 ? (pulse->direction + 90.0) * M_PI / 180.0 : 0.0;
+            handles[handle_count++] = {0, 1, {pulse->center.x + pulse->radius * cos(angle), pulse->center.y + pulse->radius * sin(angle)}, true};
             handles[handle_count++] = {0, 0, pulse->center, false};
         } else if (interface->is_editing && interface->selection == SELECTION_SHAPE) {
             const Shape* shape = &scene->shapes[interface->selected_index];
@@ -1278,6 +1302,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         if (interface->selection != SELECTION_GROUP) interface->oriented_group = {};
         const bool is_repeater = interface->is_editing && (interface->selection == SELECTION_SHAPE || interface->selection == SELECTION_PULSE)
             && sceneGetRepeater(scene, selectedItems(interface)).count > 1;
+        const bool is_beam = interface->is_editing && interface->selection == SELECTION_PULSE && scene->pulses[interface->selected_index].angular_frequency > 0.0 && !is_repeater;
         if (is_repeater) {
             // At the center of the last copy
             const Repeater repeater = sceneGetRepeater(scene, selectedItems(interface));
@@ -1285,7 +1310,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             const double half = 0.5 * (double)(repeater.count - 1);
             handles[handle_count++] = {spacing_handle, 0, {center.x + half * repeater.step.x, center.y + half * repeater.step.y}, true};
         }
-        if (interface->is_editing && (interface->selection == SELECTION_SHAPE || interface->selection == SELECTION_GROUP || is_repeater)) {
+        if (interface->is_editing && (interface->selection == SELECTION_SHAPE || interface->selection == SELECTION_GROUP || is_repeater || is_beam)) {
             const SceneItems items = selectedItems(interface);
             sceneItemsBounds(scene, items, &selection_low, &selection_high);
             bool has_custom_curves = false;
@@ -1316,6 +1341,8 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 memcpy(selection_corners, points, sizeof(selection_corners));
                 const Vector2 center = points[4];
                 Vector2* const positions = &points[5];
+                // A beam is rotated from the tip of its arrow, and its radius has its own handle
+                if (is_beam) positions[0] = beamArrowTip(&scene->pulses[interface->selected_index], scene->pulses[interface->selected_index].center);
                 if (interface->drag != DRAG_ROTATION && interface->drag != DRAG_SCALE && interface->drag != DRAG_COPY_ROTATION) {
                     // With references it keeps its place with respect to them
                     interface->drag_center = aligned_count > 0 ? alignmentFrame(scene, items).points[0] : center;
@@ -1323,7 +1350,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 const double half_width = 0.5 * view_size.x / pixels_per_unit - margin, half_height = 0.5 * view_size.y / pixels_per_unit - margin;
                 // Rotating a circle does nothing
                 const bool is_circle = interface->selection == SELECTION_SHAPE && scene->shapes[interface->selected_index].form == FORM_CIRCLE && !is_repeater;
-                for (int i = is_circle ? 1 : 0; i < 2; i++) {
+                for (int i = is_circle ? 1 : 0; i < (is_beam ? 1 : 2); i++) {
                     // If it is out of the view, move it towards the center
                     const double center_x = center.x - top_down_view->center_x, center_y = center.y - top_down_view->center_y;
                     if (fabs(center_x) < half_width && fabs(center_y) < half_height) {
@@ -1452,7 +1479,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         }
 
         // Start dragging something
-        const bool can_place = interface->tool >= TOOL_CIRCLE && (interface->tool == TOOL_PULSE ? can_add_pulse : can_add_shape);
+        const bool can_place = interface->tool >= TOOL_CIRCLE && (interface->tool >= TOOL_PULSE ? can_add_pulse : can_add_shape);
         if (view_was_clicked) {
             interface->drag_start = mouse;
             interface->drag = DRAG_VIEW;
@@ -1880,6 +1907,12 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 double radius = has_size ? fmax(hypot(offset.x, offset.y), 0.005) : 0.08;
                 sceneAddPulse(scene, start, radius, 1.0);
                 if (has_size) snprintf(drag_label, sizeof(drag_label), "radius %.3f", radius);
+            } else if (tool == TOOL_BEAM) {
+                double direction = has_size ? atan2(offset.y, offset.x) * 180.0 / M_PI : 0.0;
+                if (io->KeyShift) direction = round(direction / 15.0) * 15.0;
+                const double wavelength = 0.08;
+                sceneAddBeam(scene, start, 0.15, 1.0, direction, 2.0 * M_PI * scene->wave_speed / wavelength);
+                if (has_size) snprintf(drag_label, sizeof(drag_label), "%.1f deg", direction);
             } else if (tool == TOOL_CIRCLE) {
                 double radius = has_size ? fmax(hypot(mouse.x - start.x, mouse.y - start.y), min_size) : 0.2;
                 if (snaps) radius = fmax(round(radius / snap_step), 1.0) * snap_step;
@@ -1930,8 +1963,8 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 }
             }
             if (is_placing) {
-                interface->selection = tool == TOOL_PULSE ? SELECTION_PULSE : SELECTION_SHAPE;
-                interface->selected_index = (tool == TOOL_PULSE ? scene->pulse_count : scene->shape_count) - 1;
+                interface->selection = tool >= TOOL_PULSE ? SELECTION_PULSE : SELECTION_SHAPE;
+                interface->selected_index = (tool >= TOOL_PULSE ? scene->pulse_count : scene->shape_count) - 1;
                 interface->selected_curve = 0;
                 if (!view_is_active) interface->tool = TOOL_SELECT;
             }
@@ -2004,7 +2037,19 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 for (int copy = 0; copy < pulse->repeater.count; copy++) {
                     const Vector2 center = {pulse->center.x + copy * pulse->repeater.step.x, pulse->center.y + copy * pulse->repeater.step.y};
                     ImVec2 position = ImVec2(origin.x + (float)center.x * pixels_per_unit, origin.y - (float)center.y * pixels_per_unit);
-                    draw_list->AddCircle(position, (float)pulse->radius * pixels_per_unit, is_selected ? selected_color : black, 0, is_selected ? 3.0f : 1.5f);
+                    const ImU32 color = is_selected ? selected_color : black;
+                    const float thickness = is_selected ? 3.0f : 1.5f;
+                    if (pulse->angular_frequency > 0.0) {
+                        // Its width, and an arrow
+                        const Vector2 tip = beamArrowTip(pulse, center);
+                        const ImVec2 end = ImVec2(origin.x + (float)tip.x * pixels_per_unit, origin.y - (float)tip.y * pixels_per_unit);
+                        const float x = (float)cos(pulse->direction * M_PI / 180.0), y = -(float)sin(pulse->direction * M_PI / 180.0), half = (float)pulse->radius * pixels_per_unit;
+                        draw_list->AddLine(ImVec2(position.x - y * half, position.y + x * half), ImVec2(position.x + y * half, position.y - x * half), color, thickness);
+                        draw_list->AddLine(position, end, color, thickness);
+                        draw_list->AddTriangleFilled(end, ImVec2(end.x - 12.0f * x - 6.0f * y, end.y - 12.0f * y + 6.0f * x), ImVec2(end.x - 12.0f * x + 6.0f * y, end.y - 12.0f * y - 6.0f * x), color);
+                    } else {
+                        draw_list->AddCircle(position, (float)pulse->radius * pixels_per_unit, color, 0, thickness);
+                    }
                     draw_list->AddCircleFilled(position, 4.0f, is_selected ? selected_color : black);
                 }
             }

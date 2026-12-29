@@ -103,6 +103,9 @@ bool sceneFileLoad(Scene* scene, const char* path, MemoryArena* scratch, char* e
         } else if (strcmp(keyword, "pulse") == 0) {
             first_number = 1;
             min_numbers = max_numbers = 4;
+        } else if (strcmp(keyword, "beam") == 0) {
+            first_number = 1;
+            min_numbers = max_numbers = 6;
         } else if (strcmp(keyword, "boundary") == 0) {
             first_number = 3;
             max_numbers = 4;
@@ -174,8 +177,11 @@ bool sceneFileLoad(Scene* scene, const char* path, MemoryArena* scratch, char* e
             else loaded->shapes[loaded->shape_count - 1].rotation = numbers[0];
         } else if (strcmp(keyword, "damping") == 0) {
             loaded->damping = numbers[0];
-        } else if (strcmp(keyword, "pulse") == 0) {
-            if (loaded->pulse_count == MAX_PULSES) snprintf(message, sizeof(message), "there are more than %d pulses", MAX_PULSES);
+        } else if (strcmp(keyword, "pulse") == 0 || strcmp(keyword, "beam") == 0) {
+            const bool is_beam = strcmp(keyword, "beam") == 0;
+            if (loaded->pulse_count == MAX_PULSES) snprintf(message, sizeof(message), "there are more than %d pulses and beams", MAX_PULSES);
+            else if (is_beam && !(numbers[5] > 0.0)) snprintf(message, sizeof(message), "a beam needs a positive frequency");
+            else if (is_beam) sceneAddBeam(loaded, {numbers[0], numbers[1]}, numbers[2], numbers[3], numbers[4], numbers[5]);
             else sceneAddPulse(loaded, {numbers[0], numbers[1]}, numbers[2], numbers[3]);
             if (!message[0]) repeater = &loaded->pulses[loaded->pulse_count - 1].repeater;
         } else if (strcmp(keyword, "repeat") == 0) {
@@ -284,12 +290,13 @@ bool sceneFileSave(const Scene* scene, const char* path, char* error, size_t err
     fputs("\n# edges <left> <right> <bottom> <top>\nedges", file);
     for (int edge : scene->edge_conditions) fprintf(file, " %s", scene->boundary_conditions[edge].name);
     fputc('\n', file);
-    if (scene->pulse_count > 0) fputs("\n# pulse <x> <y> <radius> <height>\n", file);
+    if (scene->pulse_count > 0) fputs("\n# pulse <x> <y> <radius> <height>\n# beam <x> <y> <radius> <height> <direction> <angular_frequency>\n", file);
     for (int i = 0; i < scene->pulse_count; i++) {
         const Pulse* pulse = &scene->pulses[i];
-        const double values[4] = {pulse->center.x, pulse->center.y, pulse->radius, pulse->height};
-        fputs("pulse", file);
-        for (double value : values) writeNumber(file, value);
+        const bool is_beam = pulse->angular_frequency > 0.0;
+        const double values[6] = {pulse->center.x, pulse->center.y, pulse->radius, pulse->height, pulse->direction, pulse->angular_frequency};
+        fputs(is_beam ? "beam" : "pulse", file);
+        for (int j = 0; j < (is_beam ? 6 : 4); j++) writeNumber(file, values[j]);
         fputc('\n', file);
         if (pulse->repeater.count > 1) {
             fprintf(file, "repeat %d", (int)pulse->repeater.count);

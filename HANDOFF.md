@@ -139,6 +139,19 @@ Twelfth round, in the branch `lens-slope-jump`: lenses where the slope jumps
 - Less exact only in the few cells where the boundary of a lens touches a wall or an edge of the domain
 - `scenes/brewster.scene` is an example: no reflection at Brewster's angle
 
+Thirteenth round, in the branch `laser-beam` (it starts from `lens-slope-jump`): beams
+
+- A beam is a `Pulse` with a frequency and a direction (`beam` in the files, "+ Beam"), so it is moved,
+  copied, grouped, repeated and aligned like them. With A it points to the references, like mirrors
+- It comes from a small Gaussian region that pushes the cells with the phase of the wave
+  (`beam_runs` in `simulation.h`). Its Fourier transform says what it sends in each direction: a
+  Gaussian profile forwards and 3e-5 or less backwards. Other waves go through it
+- Checked with the exact integral of plane waves, phase included: second order, also in a lens
+- The radius is where it is narrowest, at the source. Possible next step: choosing the distance
+  where it is focused
+- The arrow of a repeated beam can't be dragged, its direction is in the panel
+- `scenes/laser.scene` is an example: total reflection inside of a prism
+
 ## Speed
 
 Ryzen 7 5700U, 8 threads, obstacles scene, 60 fps target, window of 1280 x 800:
@@ -171,7 +184,7 @@ Results must be identical with any number of threads; the tests check it.
 
 ## Check scripts, in `tools`
 
-- `editor_checks.sh`: the editor with scripted mouse and keyboard, 240 checks
+- `editor_checks.sh`: the editor with scripted mouse and keyboard, 244 checks
 - `screenshot.sh NAME [options]`: image of the window with the interface
 - `frame_times.sh [COMMIT]`: time of each part of a frame at 1024 and 2048, 2D and 3D
 - `compare_images.sh COMMIT`: same moments drawn by a commit and by the current source

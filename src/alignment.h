@@ -11,7 +11,7 @@ struct AlignmentFrame {
     double axes[2]; // degrees, they go through the first point. The first one of a repeater follows its copies
     int axis_count;
     int facing_axis; // perpendicular to the longest side
-    bool is_mirror; // has a single axis, that points to where it opens
+    bool is_mirror; // has a single axis, that points to where it opens. Beams too, to where they go
 };
 
 struct AlignmentGuides {

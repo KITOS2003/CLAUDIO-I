@@ -57,7 +57,7 @@ static void testInput(Interface* i, GLFWwindow*) {
     if (f == 144) s->damping = 0.5; CHORD(147, ImGuiKey_Q, false)
     if (f == 151) { expect(!i->should_quit && ImGui::IsPopupOpen("Unsaved changes", ImGuiPopupFlags_AnyPopup), "quitting with changes asks first"); }
     TAP(152, ImGuiKey_Escape) if (f == 156) expect(!i->should_quit && i->pending_action == FILE_ACTION_NONE && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup), "Esc cancels");
-    CHORD(157, ImGuiKey_O, false) if (f == 161) { expect(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup) && i->files->count == 7, "open dialog lists the scenes"); } TAP(162, ImGuiKey_Escape)
+    CHORD(157, ImGuiKey_O, false) if (f == 161) { expect(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup) && i->files->count == 8, "open dialog lists the scenes"); } TAP(162, ImGuiKey_Escape)
     if (f == 166) { memcpy(i->saved_scene, s, sizeof(Scene)); } TAP(167, ImGuiKey_N) if (f == 171) expect(strstr(i->path, "/scenes/") != nullptr, "N opens the next scene");
     if (f == 172) { i->settings.grid_size = 256; i->cells_per_vertex = 2; i->should_restart = true; } if (f == 176) expect(i->status.cells_per_side == 512, "the resolution can change while running");
     CHORD(178, ImGuiKey_N, false) if (f == 182) expect(s->shape_count == 0 && !i->path[0] && i->status.is_valid && i->is_editing, "new scene");
@@ -424,5 +424,11 @@ static void testInput11(Interface* i) {
     RIGHTCLICK(124, 0.1, 0.1) CLICKMENU(132, 6) if (f == 140) { expect(s->shapes[0].type == SHAPE_OBSTACLE && s->shapes[0].wave_speed == 0 && sceneValidate(s, error, sizeof(error)), "and back"); s->shape_count = s->curve_count = 0; sceneAddBiconvex(s, SHAPE_LENS, 1, {{0, 0}, 0.8, 0.4, 0}); }
     // the jump of the slope
     TYPE(143, 3, "3") if (f == 156) expect(is_lens && s->shapes[0].slope_ratio == 3.0 && i->status.is_valid && !i->status.error[0], "the slope ratio can be typed");
-    CHORD(157, ImGuiKey_D, false) if (f == 161) { expect(s->shape_count == 2 && s->shapes[1].slope_ratio == 3.0, "its copy has the same slope ratio"); printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
+    CHORD(157, ImGuiKey_D, false) if (f == 161) { expect(s->shape_count == 2 && s->shapes[1].slope_ratio == 3.0, "its copy has the same slope ratio"); s->shape_count = s->curve_count = s->pulse_count = 0; i->selection = SELECTION_NONE; i->tool = TOOL_BEAM; }
+    // beams
+    const Pulse beam = s->pulses[0];
+    DRAGFROM(163, -0.5, 0.0, -0.2, 0.3) if (f == 176) expect(s->pulse_count == 1 && beam.angular_frequency > 0 && NEAR(beam.center.x, -0.5) && fabs(beam.direction - 45.0) < 1.0 && i->status.is_valid && !i->status.error[0] && i->selection == SELECTION_PULSE, "dragging places a beam and chooses its direction");
+    if (f == 177) s->pulses[0].direction = 0.0;
+    DRAGFROM(179, -0.3, 0.0, -0.5, 0.2) if (f == 192) expect(fabs(beam.direction - 90.0) < 1.0 && NEAR(beam.center.x, -0.5) && NEAR(beam.radius, 0.15), "the tip of its arrow rotates it");
+    DRAGFROM(193, -0.65, 0.0, -0.7, 0.0) if (f == 206) { expect(NEAR(beam.radius, 0.2) && fabs(beam.direction - 90.0) < 1.0, "its side changes its radius"); expect(sceneValidate(s, error, sizeof(error)) && i->status.is_valid, "and it is still valid"); printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
 }

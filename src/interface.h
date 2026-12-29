@@ -25,6 +25,7 @@ enum EditorTool { // in the order of the toolbar
     TOOL_MIRROR,
     TOOL_LENS,
     TOOL_PULSE,
+    TOOL_BEAM,
 };
 
 enum SelectionType {

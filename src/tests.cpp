@@ -267,6 +267,54 @@ int main() {
         check(log2(first_max / previous_max) / doubling_count > 1.6, "the average order of the maximum error is below 1.6");
     }
 
+    // Beams, compared with their decomposition in plane waves of all the directions. The
+    // second one is inside of a lens, with other speed and a slope jump
+    for (int medium = 0; medium < 2; medium++) {
+        printf("%s", medium == 0 ? "\nbeams\n" : "");
+        const double speed = medium == 0 ? 1.0 : 0.5, wavelength = 0.2, k = 2.0 * M_PI / wavelength, radius = 0.2, height = 1.3, direction = 30.0;
+        const double end_time = 1.9 / speed, c = cos(direction * M_PI / 180.0), s = sin(direction * M_PI / 180.0);
+        const Vector2 center = {-0.5, -0.3};
+        double first_error = 0.0, previous_error = 0.0;
+        for (int n = 64; n <= max_cells; n *= 2) {
+            arena.used = arena_start;
+            emptyScene(scene, {BOUNDARY_ABSORBING});
+            if (medium == 1) {
+                sceneAddRectangle(scene, SHAPE_LENS, 0, {{0.0, 0.0}, 3.0, 3.0, 0.0});
+                scene->shapes[0].wave_speed = speed;
+                scene->shapes[0].slope_ratio = 3.0;
+            }
+            sceneAddBeam(scene, center, radius, height, direction, k * speed);
+            if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+            const int step_count = (int)ceil(end_time / simulation->time_step);
+            simulationAdvance(simulation, pool, core_count, end_time / step_count, step_count, INFINITY);
+            double square_sum = 0.0, max_behind = 0.0;
+            int count = 0;
+            for (int row = 1; row <= n; row++) {
+                for (int column = 1; column <= n; column++) {
+                    const double x = -1.0 + (column - 0.5) * simulation->cell_size - center.x, y = -1.0 + (row - 0.5) * simulation->cell_size - center.y;
+                    const double along = c * x + s * y, across = c * y - s * x, u = simulation->fields.displacement[row * simulation->stride + column];
+                    if (along < -0.5) max_behind = fmax(max_behind, fabs(u) / height);
+                    if (along < 0.6 || along > 1.0 || fabs(across) > 0.3) continue;
+                    double exact = 0.0;
+                    const int wave_count = 80;
+                    for (int i = 0; i < wave_count; i++) {
+                        const double q = k * 0.9 * (2.0 * (i + 0.5) / wave_count - 1.0), p = sqrt(k * k - q * q), step = 1.8 * k / wave_count;
+                        const double amplitude = radius / (2.0 * sqrt(M_PI)) * exp(-0.25 * q * q * radius * radius) * k / p * exp(-0.5 * pow((p - k) * 0.4 * wavelength, 2.0));
+                        exact += height * step * amplitude * sin(k * speed * end_time - p * along - q * across);
+                    }
+                    square_sum += (u - exact) * (u - exact) / (height * height);
+                    count++;
+                }
+            }
+            const double rms_error = sqrt(square_sum / count);
+            printf("%-36s %6d %11.3e %6.2f   behind %.1e\n", n > 64 ? "" : medium == 0 ? "oblique beam" : "inside of a lens", n, rms_error, n == 64 ? 0.0 : log2(previous_error / rms_error), max_behind);
+            if (n == 64) first_error = rms_error;
+            previous_error = rms_error;
+            check(max_behind < 2e-3, "a beam goes backwards");
+        }
+        check(log2(first_error / previous_error) / (doubling_count - 1) > 1.8, "the average order of the error of a beam is below 1.8");
+    }
+
     // Scene files: the ones of the project, and errors that must be explained
     {
         printf("\nscene files\n");
@@ -320,6 +368,8 @@ int main() {
             {"boundary a neumann\nboundary p periodic\nedges p a a a\n", "both opposite edges"},
             {"boundary p periodic\nedges p p p p\nshape obstacle\nellipse p 0 0 1 1 0\n", "only allowed at the edges"},
             {"boundary a neumann\nedges a a a a\npulse 0 0 0 1\n", "positive radius"},
+            {"beam 0 0 0.1 1 0 0\n", "positive frequency"},
+            {"beam 0 0 0.1 1 0\n", "'beam' needs 6 values"},
             {"repeat 3 1 0\n", "must come after"},
             {"boundary a neumann\nedges a a a a\npulse 0 0 1 1\nrepeat 2.5 1 0\n", "copies"},
             {"boundary a neumann\nedges a a a a\npulse 0 0 1 1\nrepeat 3 0 0\n", "needs a distance"},
@@ -347,7 +397,7 @@ int main() {
         printf("\nthreads (%d cores)\n", core_count);
         char directory[MAX_PATH_LENGTH], path[MAX_PATH_LENGTH + 80];
         sceneDirectoryPath(directory, sizeof(directory));
-        const char* const names[] = {"obstacles", "ellipse", "periodic", "lens", "brewster"};
+        const char* const names[] = {"obstacles", "ellipse", "periodic", "lens", "brewster", "laser"};
         const int sizes[] = {8, 17, 48, 100};
         const int thread_counts[] = {1, 2, 3, 7, 8, 16, MAX_THREADS};
         for (const char* name : names) {

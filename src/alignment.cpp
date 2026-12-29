@@ -24,7 +24,13 @@ AlignmentFrame alignmentFrame(const Scene* scene, SceneItems items, int copy) {
     }
 
     if (item_count == 1 && items.pulses) {
-        frame.points[0] = scene->pulses[__builtin_ctzll(items.pulses)].center;
+        const Pulse* pulse = &scene->pulses[__builtin_ctzll(items.pulses)];
+        frame.points[0] = pulse->center;
+        if (pulse->angular_frequency > 0.0) {
+            frame.axes[0] = pulse->direction;
+            frame.axis_count = 1;
+            frame.is_mirror = true;
+        }
     } else if (shape && shape->form == FORM_RECTANGLE) {
         Rectangle rectangle = sceneGetRectangle(scene, shape_index);
         frame.points[0] = rectangle.center;

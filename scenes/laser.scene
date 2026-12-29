@@ -1,0 +1,17 @@
+# A laser reaches a glass prism. Its first side bends the beam, that is then completely
+# reflected inside, because it reaches the second side beyond the critical angle.
+wave_speed 1
+damping 0
+
+boundary absorbing absorbing
+
+edges absorbing absorbing absorbing absorbing
+
+# beam <x> <y> <radius> <height> <direction> <angular_frequency>
+beam -0.7 -0.05 0.13 1 15 105
+
+shape lens
+    speed 0.6666666666666666
+    line absorbing -0.15 -0.45 0.75 0.45
+    line absorbing 0.75 0.45 -0.15 0.45
+    line absorbing -0.15 0.45 -0.15 -0.45

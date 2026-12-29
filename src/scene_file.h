@@ -10,7 +10,8 @@
 //   boundary <name> dirichlet|neumann|absorbing|periodic [offset amplitude angular_frequency phase]
 //   edges <left> <right> <bottom> <top>                  names of boundaries
 //   pulse <x> <y> <radius> <height>
-//   repeat <copies> <step_x> <step_y>                    of the previous pulse or shape
+//   beam <x> <y> <radius> <height> <direction> <angular_frequency>   see Pulse in scene.h
+//   repeat <copies> <step_x> <step_y>                    of the previous pulse, beam or shape
 //   rotated <degrees>                                    of the previous shape, for the editor. The curves already are
 //   speed <value>                                        of the waves inside of the previous lens
 //   slope <ratio>                                        inside divided by outside, in the boundary of the previous lens

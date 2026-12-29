@@ -138,6 +138,10 @@ bool sceneValidate(const Scene* scene, char* error, size_t error_size) {
     for (int i = 0; i < scene->pulse_count; i++) {
         const Pulse* pulse = &scene->pulses[i];
         if (!repeaterValidate(&pulse->repeater, "pulse", i + 1, error, error_size)) return false;
+        if (!(pulse->angular_frequency >= 0.0 && isfinite(pulse->angular_frequency) && isfinite(pulse->direction))) {
+            snprintf(error, error_size, "beam %d needs a positive frequency", i + 1);
+            return false;
+        }
         if (pulse->radius > 0.0 && isfinite(pulse->radius) && isfinite(pulse->height) && isfinite(pulse->center.x) && isfinite(pulse->center.y)) continue;
         snprintf(error, error_size, "pulse %d needs a positive radius", i + 1);
         return false;
@@ -425,7 +429,14 @@ bool sceneIsMirror(const Scene* scene, int shape_index) {
 
 void sceneAddPulse(Scene* scene, Vector2 center, double radius, double height) {
     if (scene->pulse_count == MAX_PULSES) fatalError("the scene has too many pulses");
-    scene->pulses[scene->pulse_count++] = {center, radius, height, {{0.0, 0.0}, 1}};
+    scene->pulses[scene->pulse_count++] = {center, radius, height, {{0.0, 0.0}, 1}, 0.0, 0.0};
+}
+
+void sceneAddBeam(Scene* scene, Vector2 center, double radius, double height, double direction, double angular_frequency) {
+    sceneAddPulse(scene, center, radius, height);
+    Pulse* pulse = &scene->pulses[scene->pulse_count - 1];
+    pulse->direction = direction;
+    pulse->angular_frequency = angular_frequency;
 }
 
 void sceneFreeForm(Scene* scene, int shape_index) {
@@ -544,6 +555,7 @@ void sceneRotateAndScaleItems(Scene* scene, SceneItems items, Vector2 center, do
         double x = pulse->center.x - center.x, y = pulse->center.y - center.y;
         pulse->center = {center.x + c * x - d * y, center.y + d * x + c * y};
         pulse->radius *= scale;
+        if (pulse->angular_frequency > 0.0 && rotation != 0.0) pulse->direction = remainder(pulse->direction + rotation, 360.0);
         const Vector2 step = pulse->repeater.step;
         pulse->repeater.step = {c * step.x - d * step.y, d * step.x + c * step.y};
     }

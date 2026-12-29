@@ -93,10 +93,15 @@ struct Biconvex {
     double rotation;          // of its axis, in degrees
 };
 
+// Part of the initial state or, with a frequency, the source of a beam: from its
+// center, a wave goes only in its direction with the profile
+// height * exp(-(distance to the axis / radius)^2). Other waves go through it.
 struct Pulse {
     Vector2 center;
     double radius, height;
     Repeater repeater;
+    double angular_frequency; // 0 if it is not a beam
+    double direction;         // of a beam, in degrees
 };
 
 enum DomainEdge { EDGE_LEFT, EDGE_RIGHT, EDGE_BOTTOM, EDGE_TOP };
@@ -119,7 +124,7 @@ struct Scene {
     int shape_count;
     Curve curves[MAX_CURVES];
     int curve_count;
-    Pulse pulses[MAX_PULSES]; // initial state
+    Pulse pulses[MAX_PULSES]; // and beams
     int pulse_count;
 };
 
@@ -153,6 +158,7 @@ void sceneAddRectangle(Scene* scene, ShapeType type, int boundary_condition, Rec
 void sceneAddMirror(Scene* scene, ShapeType type, int boundary_condition, Mirror mirror);
 void sceneAddBiconvex(Scene* scene, ShapeType type, int boundary_condition, Biconvex biconvex);
 void sceneAddPulse(Scene* scene, Vector2 center, double radius, double height);
+void sceneAddBeam(Scene* scene, Vector2 center, double radius, double height, double direction, double angular_frequency);
 
 // Editing. Indices of curves are relative to their shape. Adding or removing
 // curves makes the form of the shape free.

@@ -66,6 +66,13 @@ struct RegularRun {
     Real coefficient; // c^2 / cell_size^2
 };
 
+// Cells of a row inside of the source of a beam.
+struct BeamRun {
+    int first_cell, cell_count;
+    int pulse;       // index in the scene
+    int first_value; // two for each cell, that multiply the cosine and the sine of the phase
+};
+
 struct SimulationFields {
     Real* displacement;
     Real* velocity;
@@ -109,6 +116,15 @@ struct Simulation {
     int regular_run_count;
     IrregularCell* irregular_cells;
     int irregular_cell_count;
+    // Beams come from a small region that pushes the cells with the acceleration
+    //     exp(-x^2 / (2 length^2) - y^2 / radius^2) * cos(k x - frequency * t)
+    // with x in the direction of the beam. What a source sends in each direction is its Fourier
+    // transform at the wave vector of that direction. The one of this is a Gaussian around
+    // (k, 0), so the beam has a Gaussian profile, and the opposite (-k, 0) gets almost nothing.
+    double beam_frequencies[MAX_PULSES]; // 0 if the pulse is not a beam
+    BeamRun* beam_runs;
+    Real* beam_values;
+    int* row_first_beam_run; // null without beams
     BoundarySource* sources;
     int source_count;
     CellRun* fluid_runs; // regular and irregular cells together
