@@ -6,7 +6,7 @@ which only the user changes.
 
 ## State
 
-Everything asked for so far is finished. All tests passed in the four builds, on the
+Everything asked for so far is finished, except the TODOs below. All tests passed in the four builds, on the
 current source. The git repository starts here: earlier versions are not in it.
 `vendor` and `build` are not in it either, `./vendor.sh` and `./build.sh` make them.
 
@@ -14,6 +14,33 @@ current source. The git repository starts here: earlier versions are not in it.
     ./build.sh double             # the same with double instead of float
     build/ondas_release --edit    # --help lists the options
     build/tests_release
+
+The work is in the branch `repeaters-2d`. The branches are stacked, each one starts from the
+previous: `main`, `lens-slope-jump`, `laser-beam`, `repeaters-2d`. None of them has been merged
+into `main` or pushed, the user has not asked for it.
+
+## TODO
+
+1. **Permanent alignment links. This is next, the user wants it.** Now an alignment is done once
+   (fifth round): moving the reference later doesn't move what was aligned with it. With a link it
+   would follow. Nothing is designed or written yet. What to know before starting:
+   - The alignments are in `src/alignment.cpp`. The references of the editor (`references` and
+     `aligned_items` in `src/interface.h`) are only for the current drag, not part of the scene
+   - `SceneItems` refers to shapes and pulses by their index, which changes when others are deleted.
+     Links have to survive that, and copy and paste, undo, "Separate" and the files
+   - `Scene` is compared and stored in the history with `memcmp` and `memcpy`: no padding, no pointers
+   - To decide with the user: which alignments can be linked (center, focus, axis, angle with two
+     references, equal distances), what happens when dragging something that is linked (break it, or
+     move only in what is left free), what to do with cycles and with deleted references, and
+     how links are created, shown and removed
+2. Choosing the distance where a beam is focused (thirteenth round)
+
+Ideas proposed, the user has not answered: removing single copies of a repeater (defects and
+waveguides in crystals), and cutting a pattern with an outline.
+
+Optimization is on hold, confirmed again by the user: "not yet". At 2048 the limit is the processor,
+not the graphics, see Speed. The candidate that was mentioned is moving the steps to the
+graphics card, with a small prototype to measure first.
 
 ## Now: polishing the editor and the usability at 1024
 
@@ -62,7 +89,7 @@ Fifth round, done (`src/alignment.cpp`):
   what is dragged, in steps of 15 degrees, and equal distances. The panel has the exact numbers
 - Without the key, "Guides" aligns with everything else while moving. Not with Snap, Alt or Shift
 - It is only done once: moving a reference later doesn't move the rest. Permanent
-  links were left for when they are missed
+  links are the next TODO
 
 Sixth round, done:
 
