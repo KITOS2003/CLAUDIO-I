@@ -123,7 +123,8 @@ Eleventh round, done: lenses
 - Lenses are filled by `fillPath`, with the same rule of the inside as the simulation. The concave
   fill of ImGui was wrong for contours that are counterclockwise or cross themselves
 - `scenes/lens.scene` is an example
-- Not done: changing the speed of several lenses at once
+- With several lenses selected, the panel changes the speed, index and slope ratio of all of them
+  (`lensSliders`). "different" means that they don't have the same value
 
 Twelfth round, in the branch `lens-slope-jump`: lenses where the slope jumps
 
@@ -147,8 +148,8 @@ Thirteenth round, in the branch `laser-beam` (it starts from `lens-slope-jump`):
   (`beam_runs` in `simulation.h`). Its Fourier transform says what it sends in each direction: a
   Gaussian profile forwards and 3e-5 or less backwards. Other waves go through it
 - Checked with the exact integral of plane waves, phase included: second order, also in a lens
-- The radius is where it is narrowest, at the source. Possible next step: choosing the distance
-  where it is focused
+- The radius is where it is narrowest, at the source
+- TODO, asked for by the user but left for later: choosing the distance where the beam is focused
 - The arrow of a repeated beam can't be dragged, its direction is in the panel
 - `scenes/laser.scene` is an example: total reflection inside of a prism
 
@@ -184,7 +185,7 @@ Results must be identical with any number of threads; the tests check it.
 
 ## Check scripts, in `tools`
 
-- `editor_checks.sh`: the editor with scripted mouse and keyboard, 244 checks
+- `editor_checks.sh`: the editor with scripted mouse and keyboard, 250 checks
 - `screenshot.sh NAME [options]`: image of the window with the interface
 - `frame_times.sh [COMMIT]`: time of each part of a frame at 1024 and 2048, 2D and 3D
 - `compare_images.sh COMMIT`: same moments drawn by a commit and by the current source

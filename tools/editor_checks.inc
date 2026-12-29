@@ -430,5 +430,17 @@ static void testInput11(Interface* i) {
     DRAGFROM(163, -0.5, 0.0, -0.2, 0.3) if (f == 176) expect(s->pulse_count == 1 && beam.angular_frequency > 0 && NEAR(beam.center.x, -0.5) && fabs(beam.direction - 45.0) < 1.0 && i->status.is_valid && !i->status.error[0] && i->selection == SELECTION_PULSE, "dragging places a beam and chooses its direction");
     if (f == 177) s->pulses[0].direction = 0.0;
     DRAGFROM(179, -0.3, 0.0, -0.5, 0.2) if (f == 192) expect(fabs(beam.direction - 90.0) < 1.0 && NEAR(beam.center.x, -0.5) && NEAR(beam.radius, 0.15), "the tip of its arrow rotates it");
-    DRAGFROM(193, -0.65, 0.0, -0.7, 0.0) if (f == 206) { expect(NEAR(beam.radius, 0.2) && fabs(beam.direction - 90.0) < 1.0, "its side changes its radius"); expect(sceneValidate(s, error, sizeof(error)) && i->status.is_valid, "and it is still valid"); printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
+    DRAGFROM(193, -0.65, 0.0, -0.7, 0.0) if (f == 206) { expect(NEAR(beam.radius, 0.2) && fabs(beam.direction - 90.0) < 1.0, "its side changes its radius"); expect(sceneValidate(s, error, sizeof(error)) && i->status.is_valid, "and it is still valid");
+        // several lenses at once, with other shape among them
+        s->shape_count = s->curve_count = s->pulse_count = 0; sceneAddCircle(s, SHAPE_LENS, 1, {-0.5, 0}, 0.2); sceneAddCircle(s, SHAPE_LENS, 1, {0, 0}, 0.2); s->shapes[0].wave_speed = 0.5; s->shapes[1].wave_speed = 0.8; s->shapes[1].slope_ratio = 4; }
+    // the panel: section, count, type, speed, index, slope, buttons
+    #define LENSES(speed_0, speed_1, slope_0, slope_1) (fabs(s->shapes[0].wave_speed - (speed_0)) + fabs(s->shapes[1].wave_speed - (speed_1)) + fabs(s->shapes[0].slope_ratio - (slope_0)) + fabs(s->shapes[1].slope_ratio - (slope_1)) < 1e-9)
+    CHORD(208, ImGuiKey_A, false) if (f == 213) { expect(i->selection == SELECTION_GROUP && LENSES(0.5, 0.8, 1, 4), "selecting lenses doesn't change them"); n = i->history_count; }
+    TYPE8(214, 290, "2") if (f == 228) expect(LENSES(0.5, 0.8, 2, 2) && i->history_count == n + 1 && i->status.is_valid, "the slope ratio of several lenses, in one step of the history");
+    if (f == 229) io->AddMousePosEvent(142, 323); if (f == 231) DOWN; if (f == 233) UP; if (f == 236) expect(LENSES(0.5, 0.8, 4, 1.5625), "each one with the square of its own index");
+    if (f == 237) { s->shapes[0].wave_speed = 0.25 * s->wave_speed; s->shapes[1].wave_speed = s->wave_speed; } // the slider is in the middle, at an index of 2
+    TYPE8(239, 257, "2") if (f == 253) expect(LENSES(0.5, 0.5, 4, 1.5625), "the index of several lenses, also the one that was in the middle");
+    CHORD(254, ImGuiKey_Z, false) if (f == 258) expect(LENSES(0.25, 1, 4, 1.5625), "undo gives each one what it had");
+    if (f == 259) { sceneAddCircle(s, SHAPE_OBSTACLE, 1, {0.5, 0}, 0.2); } CHORD(260, ImGuiKey_A, false)
+    TYPE8(265, 257, "0.7") if (f == 279) { expect(LENSES(0.7, 0.7, 4, 1.5625) && s->shapes[2].type == SHAPE_OBSTACLE && s->shapes[2].wave_speed == 0 && sceneValidate(s, error, sizeof(error)), "with an obstacle among them, that does not change"); printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
 }

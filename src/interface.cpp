@@ -244,6 +244,55 @@ static void shapeTypeButtons(Scene* scene, uint64_t shapes) {
     }
 }
 
+// Of all the lenses in shapes, the rest don't change. If they have different values, the
+// sliders say it and changing one gives the same value to all of them.
+static void lensSliders(Scene* scene, uint64_t shapes) {
+    const double outside = scene->wave_speed;
+    // Wave speed, index and slope ratio
+    double lowest[3] = {INFINITY, INFINITY, INFINITY}, highest[3] = {}, values[3];
+    for (int i = 0; i < scene->shape_count; i++) {
+        const Shape* shape = &scene->shapes[i];
+        if (!(shapes >> i & 1) || shape->type != SHAPE_LENS) continue;
+        const double own[3] = {shape->wave_speed, outside / shape->wave_speed, shape->slope_ratio};
+        for (int j = 0; j < 3; j++) {
+            lowest[j] = fmin(lowest[j], own[j]);
+            highest[j] = fmax(highest[j], own[j]);
+        }
+    }
+    const char* formats[3];
+    for (int j = 0; j < 3; j++) {
+        const bool is_common = highest[j] - lowest[j] <= 1e-12 * highest[j];
+        formats[j] = is_common ? "%.4g" : "different";
+        // Between them, but not a round number: typing the value it already has would change nothing
+        values[j] = is_common ? lowest[j] : sqrt(lowest[j] * highest[j]) * (1.0 + 1e-9);
+    }
+    const bool changes_speed = numberSlider("Wave speed##lens", &values[0], 0.1 * outside, 5.0 * outside, 0.001 * outside, 10.0 * outside, formats[0], ImGuiSliderFlags_Logarithmic);
+    const bool changes_index = numberSlider("Refractive index", &values[1], 0.5, 3.0, 0.1, 1000.0, formats[1]);
+    ImGui::SetItemTooltip("Wave speed outside divided by the one inside");
+    const bool changes_slope = numberSlider("Slope ratio", &values[2], 0.1, 10.0, 0.01, 100.0, formats[2], ImGuiSliderFlags_Logarithmic);
+    ImGui::SetItemTooltip("How much steeper the wave is just inside of the boundary than just outside.\nWith sound it is the density, relative to the one outside");
+    // They use the current index of each lens, changing it later does not change the slope
+    const bool is_continuous = ImGui::Button("Continuous");
+    ImGui::SetItemTooltip("Slope ratio of 1: a membrane, or light with its electric field out of the plane");
+    ImGui::SameLine();
+    const bool is_magnetic = ImGui::Button("Magnetic");
+    ImGui::SetItemTooltip("The square of the index: light with its magnetic field out of the plane.\nThere is no reflection at Brewster's angle");
+    ImGui::SameLine();
+    const bool is_matched = ImGui::Button("Matched");
+    ImGui::SetItemTooltip("The same as the index: waves that reach the lens head-on are not reflected");
+    for (int i = 0; i < scene->shape_count; i++) {
+        Shape* shape = &scene->shapes[i];
+        if (!(shapes >> i & 1) || shape->type != SHAPE_LENS) continue;
+        if (changes_speed) shape->wave_speed = values[0];
+        if (changes_index) shape->wave_speed = outside / values[1];
+        const double index = outside / shape->wave_speed;
+        if (changes_slope) shape->slope_ratio = values[2];
+        if (is_continuous) shape->slope_ratio = 1.0;
+        if (is_magnetic) shape->slope_ratio = fmin(fmax(index * index, 0.01), 100.0);
+        if (is_matched) shape->slope_ratio = fmin(fmax(index, 0.01), 100.0);
+    }
+}
+
 // Replaces the scene and forgets the previous one.
 static void startScene(Interface* interface, const Scene* scene, const char* path) {
     if (scene != interface->scene) memcpy(interface->scene, scene, sizeof(Scene));
@@ -786,23 +835,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             int common_condition = commonCondition(scene, shape_bit);
             const bool is_lens = shape->type == SHAPE_LENS;
             if (is_lens) {
-                const double outside = scene->wave_speed;
-                double index = outside / shape->wave_speed;
-                numberSlider("Wave speed##lens", &shape->wave_speed, 0.1 * outside, 5.0 * outside, 0.001 * outside, 10.0 * outside, "%.4g", ImGuiSliderFlags_Logarithmic);
-                if (numberSlider("Refractive index", &index, 0.5, 3.0, 0.1, 1000.0, "%.4g")) shape->wave_speed = outside / index;
-                ImGui::SetItemTooltip("Wave speed outside divided by the one inside");
-                numberSlider("Slope ratio", &shape->slope_ratio, 0.1, 10.0, 0.01, 100.0, "%.4g", ImGuiSliderFlags_Logarithmic);
-                ImGui::SetItemTooltip("How much steeper the wave is just inside of the boundary than just outside.\nWith sound it is the density, relative to the one outside");
-                // They use the current index, changing it later does not change the slope
-                index = outside / shape->wave_speed;
-                if (ImGui::Button("Continuous")) shape->slope_ratio = 1.0;
-                ImGui::SetItemTooltip("Slope ratio of 1: a membrane, or light with its electric field out of the plane");
-                ImGui::SameLine();
-                if (ImGui::Button("Magnetic")) shape->slope_ratio = fmin(fmax(index * index, 0.01), 100.0);
-                ImGui::SetItemTooltip("The square of the index: light with its magnetic field out of the plane.\nThere is no reflection at Brewster's angle");
-                ImGui::SameLine();
-                if (ImGui::Button("Matched")) shape->slope_ratio = fmin(fmax(index, 0.01), 100.0);
-                ImGui::SetItemTooltip("The same as the index: waves that reach the lens head-on are not reflected");
+                lensSliders(scene, shape_bit);
             } else if (boundaryCombo("Boundary", scene, &common_condition, false)) {
                 setCondition(scene, shape_bit, common_condition);
             }
@@ -966,9 +999,13 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             if (shape_count > 0) {
                 shapeTypeButtons(scene, group.shapes);
                 int condition = commonCondition(scene, group.shapes);
-                bool has_solids = false;
-                for (int i = 0; i < scene->shape_count; i++) has_solids = has_solids || ((group.shapes >> i & 1) && scene->shapes[i].type != SHAPE_LENS);
+                bool has_solids = false, has_lenses = false;
+                for (int i = 0; i < scene->shape_count; i++) {
+                    has_solids = has_solids || ((group.shapes >> i & 1) && scene->shapes[i].type != SHAPE_LENS);
+                    has_lenses = has_lenses || ((group.shapes >> i & 1) && scene->shapes[i].type == SHAPE_LENS);
+                }
                 if (has_solids && boundaryCombo("Boundary", scene, &condition, false)) setCondition(scene, group.shapes, condition);
+                if (has_lenses) lensSliders(scene, group.shapes);
             }
             if (ImGui::Button("Copy")) wants_copy = true;
             ImGui::SameLine();
