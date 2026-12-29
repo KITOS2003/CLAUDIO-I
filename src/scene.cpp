@@ -141,6 +141,28 @@ bool sceneValidate(const Scene* scene, char* error, size_t error_size) {
             snprintf(error, error_size, "shape %d has no curves", i + 1);
             return false;
         }
+        if (shape->form == FORM_RECTANGLE) {
+            const Curve* sides = &scene->curves[shape->first_curve];
+            bool is_rectangle = shape->curve_count == 4;
+            for (int j = 0; j < 4 && is_rectangle; j++) is_rectangle = sides[j].type == CURVE_LINE;
+            if (is_rectangle) {
+                Vector2 bottom = curveDerivative(&sides[0], 0.0), right = curveDerivative(&sides[1], 0.0), top = curveDerivative(&sides[2], 0.0);
+                double area = hypot(bottom.x, bottom.y) * hypot(right.x, right.y);
+                is_rectangle = hypot(bottom.x + top.x, bottom.y + top.y) < 1e-6 && fabs(bottom.x * right.x + bottom.y * right.y) <= 1e-4 * area
+                    && bottom.x * right.y - bottom.y * right.x > 0.0;
+            }
+            if (!is_rectangle) {
+                snprintf(error, error_size, "shape %d is not a rectangle of 4 lines with its corners counterclockwise", i + 1);
+                return false;
+            }
+        }
+        if (shape->form == FORM_CIRCLE) {
+            const double* p = scene->curves[shape->first_curve].parameters;
+            if (!sceneIsEllipse(scene, i) || !(fabs(p[2] - p[3]) <= 1e-6 * fabs(p[2]))) {
+                snprintf(error, error_size, "shape %d is not a circle, that is a whole ellipse with equal radii", i + 1);
+                return false;
+            }
+        }
         for (int j = 0; j < shape->curve_count; j++) {
             const Curve* curve = &scene->curves[shape->first_curve + j];
             const Curve* next = &scene->curves[shape->first_curve + (j + 1) % shape->curve_count];
@@ -187,7 +209,7 @@ int sceneAddBoundaryCondition(Scene* scene, BoundaryCondition condition) {
 
 void sceneBeginShape(Scene* scene, ShapeType type) {
     if (scene->shape_count == MAX_SHAPES) fatalError("the scene has too many shapes");
-    scene->shapes[scene->shape_count++] = {type, scene->curve_count, 0};
+    scene->shapes[scene->shape_count++] = {type, scene->curve_count, 0, FORM_FREE};
 }
 
 void sceneAddCurve(Scene* scene, int boundary_condition, Curve curve) {
@@ -203,6 +225,54 @@ void sceneAddEllipse(Scene* scene, ShapeType type, int boundary_condition, Vecto
     sceneAddCurve(scene, boundary_condition, curveEllipseArc(center, radius_x, radius_y, rotation, 0.0, 360.0));
 }
 
+void sceneAddCircle(Scene* scene, ShapeType type, int boundary_condition, Vector2 center, double radius) {
+    sceneAddEllipse(scene, type, boundary_condition, center, radius, radius, 0.0);
+    scene->shapes[scene->shape_count - 1].form = FORM_CIRCLE;
+}
+
+bool sceneIsEllipse(const Scene* scene, int shape_index) {
+    const Shape* shape = &scene->shapes[shape_index];
+    const Curve* curve = &scene->curves[shape->first_curve];
+    return shape->curve_count == 1 && curve->type == CURVE_ELLIPSE && fabs(fabs(curve->t_end - curve->t_start) - 360.0) < 1e-9;
+}
+
+void sceneTurnIntoCircle(Scene* scene, int shape_index) {
+    double* p = scene->curves[scene->shapes[shape_index].first_curve].parameters;
+    if (p[2] != p[3]) p[2] = p[3] = sqrt(p[2] * p[3]);
+    scene->shapes[shape_index].form = FORM_CIRCLE;
+}
+
+void sceneAddRectangle(Scene* scene, ShapeType type, int boundary_condition, Rectangle rectangle) {
+    sceneBeginShape(scene, type);
+    for (int i = 0; i < 4; i++) sceneAddCurve(scene, boundary_condition, curveLine({}, {}));
+    scene->shapes[scene->shape_count - 1].form = FORM_RECTANGLE;
+    sceneSetRectangle(scene, scene->shape_count - 1, rectangle);
+}
+
+Rectangle sceneGetRectangle(const Scene* scene, int shape_index) {
+    const Curve* sides = &scene->curves[scene->shapes[shape_index].first_curve];
+    const double *a = sides[0].parameters, *b = sides[1].parameters, *c = sides[2].parameters;
+    Rectangle rectangle = {{0.5 * (a[0] + c[0]), 0.5 * (a[1] + c[1])}, hypot(b[0] - a[0], b[1] - a[1]), hypot(c[0] - b[0], c[1] - b[1]),
+                           atan2(b[1] - a[1], b[0] - a[0]) / RADIANS_PER_DEGREE};
+    // Without the rounding errors around zero, that are ugly to read
+    double* const values[3] = {&rectangle.center.x, &rectangle.center.y, &rectangle.rotation};
+    for (double* value : values) *value = fabs(*value) < 1e-12 ? 0.0 : *value;
+    return rectangle;
+}
+
+void sceneSetRectangle(Scene* scene, int shape_index, Rectangle rectangle) {
+    Curve* sides = &scene->curves[scene->shapes[shape_index].first_curve];
+    const double c = cos(rectangle.rotation * RADIANS_PER_DEGREE), d = sin(rectangle.rotation * RADIANS_PER_DEGREE);
+    const double signs[4][2] = {{-0.5, -0.5}, {0.5, -0.5}, {0.5, 0.5}, {-0.5, 0.5}};
+    for (int i = 0; i < 4; i++) {
+        double x = signs[i][0] * rectangle.width, y = signs[i][1] * rectangle.height;
+        double* start = sides[i].parameters;
+        double* previous_end = &sides[(i + 3) % 4].parameters[2];
+        start[0] = previous_end[0] = rectangle.center.x + c * x - d * y;
+        start[1] = previous_end[1] = rectangle.center.y + d * x + c * y;
+    }
+}
+
 void sceneAddPulse(Scene* scene, Vector2 center, double radius, double height) {
     if (scene->pulse_count == MAX_PULSES) fatalError("the scene has too many pulses");
     scene->pulses[scene->pulse_count++] = {center, radius, height};
@@ -215,6 +285,7 @@ void sceneInsertCurve(Scene* scene, int shape_index, int curve_index, Curve curv
     scene->curves[position] = curve;
     scene->curve_count++;
     scene->shapes[shape_index].curve_count++;
+    scene->shapes[shape_index].form = FORM_FREE;
     for (int i = shape_index + 1; i < scene->shape_count; i++) scene->shapes[i].first_curve++;
 }
 
@@ -223,6 +294,7 @@ void sceneRemoveCurve(Scene* scene, int shape_index, int curve_index) {
     scene->curve_count--;
     memmove(&scene->curves[position], &scene->curves[position + 1], (scene->curve_count - position) * sizeof(Curve));
     scene->shapes[shape_index].curve_count--;
+    scene->shapes[shape_index].form = FORM_FREE;
     for (int i = shape_index + 1; i < scene->shape_count; i++) scene->shapes[i].first_curve--;
 }
 
@@ -269,6 +341,138 @@ void sceneRotateAndScaleShape(Scene* scene, int shape_index, Vector2 center, dou
             curve->t_end *= scale;
         }
     }
+}
+
+void sceneTranslateItems(Scene* scene, SceneItems items, Vector2 offset) {
+    for (int i = 0; i < scene->shape_count; i++) {
+        if (items.shapes >> i & 1) sceneTranslateShape(scene, i, offset);
+    }
+    for (int i = 0; i < scene->pulse_count; i++) {
+        if (!(items.pulses >> i & 1)) continue;
+        scene->pulses[i].center.x += offset.x;
+        scene->pulses[i].center.y += offset.y;
+    }
+}
+
+void sceneRotateAndScaleItems(Scene* scene, SceneItems items, Vector2 center, double rotation, double scale) {
+    for (int i = 0; i < scene->shape_count; i++) {
+        if (items.shapes >> i & 1) sceneRotateAndScaleShape(scene, i, center, rotation, scale);
+    }
+    const double c = scale * cos(rotation * RADIANS_PER_DEGREE), d = scale * sin(rotation * RADIANS_PER_DEGREE);
+    for (int i = 0; i < scene->pulse_count; i++) {
+        if (!(items.pulses >> i & 1)) continue;
+        Pulse* pulse = &scene->pulses[i];
+        double x = pulse->center.x - center.x, y = pulse->center.y - center.y;
+        pulse->center = {center.x + c * x - d * y, center.y + d * x + c * y};
+        pulse->radius *= scale;
+    }
+}
+
+void sceneRemoveItems(Scene* scene, SceneItems items) {
+    // From the last one, the indices of the others don't change
+    for (int i = scene->shape_count - 1; i >= 0; i--) {
+        if (items.shapes >> i & 1) sceneRemoveShape(scene, i);
+    }
+    for (int i = scene->pulse_count - 1; i >= 0; i--) {
+        if (!(items.pulses >> i & 1)) continue;
+        scene->pulse_count--;
+        memmove(&scene->pulses[i], &scene->pulses[i + 1], (scene->pulse_count - i) * sizeof(Pulse));
+    }
+}
+
+void sceneItemsBounds(const Scene* scene, SceneItems items, Vector2* low, Vector2* high) {
+    *low = {INFINITY, INFINITY};
+    *high = {-INFINITY, -INFINITY};
+    for (int i = 0; i < scene->shape_count; i++) {
+        const Shape* shape = &scene->shapes[i];
+        for (int j = 0; j < shape->curve_count && (items.shapes >> i & 1); j++) {
+            const Curve* curve = &scene->curves[shape->first_curve + j];
+            const int segment_count = 32;
+            for (int k = 0; k <= segment_count; k++) {
+                Vector2 point = curveEvaluate(curve, curve->t_start + (curve->t_end - curve->t_start) * k / segment_count);
+                *low = {fmin(low->x, point.x), fmin(low->y, point.y)};
+                *high = {fmax(high->x, point.x), fmax(high->y, point.y)};
+            }
+        }
+    }
+    for (int i = 0; i < scene->pulse_count; i++) {
+        if (!(items.pulses >> i & 1)) continue;
+        const Pulse* pulse = &scene->pulses[i];
+        *low = {fmin(low->x, pulse->center.x - pulse->radius), fmin(low->y, pulse->center.y - pulse->radius)};
+        *high = {fmax(high->x, pulse->center.x + pulse->radius), fmax(high->y, pulse->center.y + pulse->radius)};
+    }
+}
+
+void sceneCopyItems(Scene* copy, const Scene* scene, SceneItems items) {
+    memset(copy, 0, sizeof(Scene));
+    memcpy(copy->boundary_conditions, scene->boundary_conditions, sizeof(copy->boundary_conditions));
+    copy->boundary_condition_count = scene->boundary_condition_count;
+    for (int i = 0; i < scene->shape_count; i++) {
+        const Shape* shape = &scene->shapes[i];
+        if (!(items.shapes >> i & 1)) continue;
+        sceneBeginShape(copy, shape->type);
+        copy->shapes[copy->shape_count - 1].form = shape->form;
+        for (int j = 0; j < shape->curve_count; j++) {
+            const Curve* curve = &scene->curves[shape->first_curve + j];
+            sceneAddCurve(copy, curve->boundary_condition, *curve);
+        }
+    }
+    for (int i = 0; i < scene->pulse_count; i++) {
+        if (items.pulses >> i & 1) copy->pulses[copy->pulse_count++] = scene->pulses[i];
+    }
+}
+
+bool scenePasteItems(Scene* scene, const Scene* copy, Vector2 offset, SceneItems* pasted) {
+    *pasted = {};
+    if (scene->shape_count + copy->shape_count > MAX_SHAPES || scene->curve_count + copy->curve_count > MAX_CURVES
+        || scene->pulse_count + copy->pulse_count > MAX_PULSES) return false;
+
+    int conditions[MAX_BOUNDARY_CONDITIONS]; // in scene, of the ones of copy
+    const int previous_condition_count = scene->boundary_condition_count;
+    for (int i = 0; i < copy->boundary_condition_count; i++) {
+        bool is_used = false;
+        for (int j = 0; j < copy->curve_count; j++) is_used = is_used || copy->curves[j].boundary_condition == i;
+        conditions[i] = -1;
+        if (!is_used) continue;
+        BoundaryCondition condition = copy->boundary_conditions[i];
+        bool name_exists = false;
+        for (int j = 0; j < scene->boundary_condition_count; j++) {
+            const BoundaryCondition* existing = &scene->boundary_conditions[j];
+            if (strcmp(existing->name, condition.name) != 0) continue;
+            name_exists = true;
+            // Shapes can't be periodic. While names are being edited there can be
+            // repeated ones, then the one with the same index is preferred.
+            if (existing->type != BOUNDARY_PERIODIC && (conditions[i] < 0 || j == i)) conditions[i] = j;
+        }
+        if (conditions[i] >= 0) continue;
+        if (scene->boundary_condition_count == MAX_BOUNDARY_CONDITIONS) {
+            scene->boundary_condition_count = previous_condition_count;
+            return false;
+        }
+        for (int number = 2; name_exists; number++) {
+            snprintf(condition.name, sizeof(condition.name), "%.18s_%d", copy->boundary_conditions[i].name, number);
+            name_exists = false;
+            for (int j = 0; j < scene->boundary_condition_count; j++) name_exists = name_exists || strcmp(scene->boundary_conditions[j].name, condition.name) == 0;
+        }
+        conditions[i] = sceneAddBoundaryCondition(scene, condition);
+    }
+
+    for (int i = 0; i < copy->shape_count; i++) {
+        const Shape* shape = &copy->shapes[i];
+        pasted->shapes |= (uint64_t)1 << scene->shape_count;
+        sceneBeginShape(scene, shape->type);
+        scene->shapes[scene->shape_count - 1].form = shape->form;
+        for (int j = 0; j < shape->curve_count; j++) {
+            const Curve* curve = &copy->curves[shape->first_curve + j];
+            sceneAddCurve(scene, conditions[curve->boundary_condition], *curve);
+        }
+    }
+    for (int i = 0; i < copy->pulse_count; i++) {
+        pasted->pulses |= (uint64_t)1 << scene->pulse_count;
+        scene->pulses[scene->pulse_count++] = copy->pulses[i];
+    }
+    sceneTranslateItems(scene, *pasted, offset);
+    return true;
 }
 
 void sceneJoinCurves(Scene* scene, int shape_index, int changed_curve) {

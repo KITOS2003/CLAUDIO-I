@@ -10,7 +10,7 @@ static ImVec2 at(Interface* i, double x, double y) {
 }
 static void testInput(Interface* i, GLFWwindow*) {
     ImGuiIO* io = &ImGui::GetIO();
-    static int frame; int f = ++frame; i->thread_count = 1 + f % i->max_thread_count; i->pins_threads = f % 3 != 0; Scene* s = i->scene; char error[256];
+    static int frame; int f = ++frame; i->guides_enabled = false; i->thread_count = 1 + f % i->max_thread_count; i->pins_threads = f % 3 != 0; Scene* s = i->scene; char error[256];
     #define MOVE(ax, ay) { ImVec2 pos_ = at(i, ax, ay); io->AddMousePosEvent(pos_.x, pos_.y); }
     #define DOWN io->AddMouseButtonEvent(0, true)
     #define UP io->AddMouseButtonEvent(0, false)
@@ -61,17 +61,20 @@ static void testInput(Interface* i, GLFWwindow*) {
     if (f == 166) { memcpy(i->saved_scene, s, sizeof(Scene)); } TAP(167, ImGuiKey_N) if (f == 171) expect(strstr(i->path, "/scenes/") != nullptr, "N opens the next scene");
     if (f == 172) { i->settings.grid_size = 256; i->cells_per_vertex = 2; i->should_restart = true; } if (f == 176) expect(i->status.cells_per_side == 512, "the resolution can change while running");
     CHORD(178, ImGuiKey_N, false) if (f == 182) expect(s->shape_count == 0 && !i->path[0] && i->status.is_valid && i->is_editing, "new scene");
-    // buttons of the toolbar, by position
-    if (f >= 184 && f < 184 + 40) { int k = (f - 184) / 8, r = (f - 184) % 8; static const float xs[5] = {165, 254, 340, 407, 481}; if (r == 0) io->AddMousePosEvent(i->settings.viewport_x / io->DisplayFramebufferScale.x + xs[k], i->settings.viewport_y / io->DisplayFramebufferScale.y - 23); if (r == 2) DOWN; if (r == 4) UP; }
-    if (f == 226) { printf("       %d shapes, %d pulses\n", s->shape_count, s->pulse_count); expect(s->shape_count == 4 && s->pulse_count == 1, "toolbar buttons add shapes"); expect(!i->status.error[0], "the new shapes are valid"); }
-    CHORD(228, ImGuiKey_Q, false) if (f == 232) memcpy(i->saved_scene, s, sizeof(Scene));
-    if (f == 236) expect(false, "it should have quit");
-    if (f == 231) { printf("%d failures, interface memory %zu KB\n", test_failures, i->allocator.region.used / 1024); fflush(stdout); }
+    // buttons of the toolbar, by position, and a click in the view for each
+    if (f >= 184 && f < 184 + 96) { int k = (f - 184) / 16, r = (f - 184) % 16; static const float xs[6] = {160, 242, 331, 417, 484, 558}; if (r == 0) io->AddMousePosEvent(i->settings.viewport_x / io->DisplayFramebufferScale.x + xs[k], i->settings.viewport_y / io->DisplayFramebufferScale.y - 23); if (r == 2 || r == 10) DOWN; if (r == 4 || r == 12) UP;
+        if (r == 7) { expect(i->tool == TOOL_CIRCLE + k, "toolbar button chooses the tool"); expect(s->shape_count + s->pulse_count == k, "and adds nothing yet"); }
+        if (r == 8) MOVE(-0.6 + 0.25 * k, 0.4 - 0.2 * k); if (r == 15) expect(s->shape_count + s->pulse_count == k + 1 && i->tool == TOOL_SELECT, "a click in the view places it"); }
+    if (f == 282) { printf("       %d shapes, %d pulses\n", s->shape_count, s->pulse_count); expect(s->shape_count == 5 && s->pulse_count == 1, "toolbar tools add shapes"); expect(!i->status.error[0], "the new shapes are valid");
+        expect(fabs(s->curves[0].parameters[0] + 0.6) < 0.005 && fabs(s->pulses[0].center.x - 0.65) < 0.005, "where the mouse was"); }
+    CHORD(284, ImGuiKey_Q, false) if (f == 288) memcpy(i->saved_scene, s, sizeof(Scene));
+    if (f == 292) expect(false, "it should have quit");
+    if (f == 287) { printf("%d failures, interface memory %zu KB\n", test_failures, i->allocator.region.used / 1024); fflush(stdout); }
 }
 // T2
 static void testInput2(Interface* i) {
     ImGuiIO* io = &ImGui::GetIO(); Scene* s = i->scene; static int frame; static const int hold = getenv("HOLD") ? atoi(getenv("HOLD")) : 1 << 30;
-    if (frame >= hold) return; int f = ++frame;
+    if (frame >= hold) return; int f = ++frame; i->guides_enabled = false;
     float w = i->settings.viewport_width / io->DisplayFramebufferScale.x, h = i->settings.viewport_height / io->DisplayFramebufferScale.y;
     double k = topDownPixelsPerUnit(&i->settings.top_down_view, w, h), m = 16 / k;
     static double cx, cy, hx, hy, rx, x0, y0; static int n, curves, shapes; static Vector2 before;
@@ -108,4 +111,165 @@ static void testInput2(Interface* i) {
     if (f == 231) { s->shapes[1].type = SHAPE_CONTAINER; e[0] = e[1] = e[4] = 0; e[2] = e[3] = 1.3; i->selection = SELECTION_SHAPE; i->selected_index = 1; i->selected_curve = 0; }
     { double top = (0.5 * h - 16) / k; DRAGFROM(236, 0.0, top, -top * 0.5, top * 0.8660254) } if (f == 249) { printf("       rotation %.2f\n", e[4]); expect(fabs(e[4] - 30) < 1.5, "handles of big shapes stay in the view"); }
     if (f == 250) { printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
+}
+// T3: placing new shapes by dragging
+static void testInput3(Interface* i) {
+    ImGuiIO* io = &ImGui::GetIO(); Scene* s = i->scene; static int frame, n; int f = ++frame; i->guides_enabled = false; char error[256];
+    #define LAST (&s->curves[s->shapes[s->shape_count - 1].first_curve])
+    #define NEAR(a, b) (fabs((a) - (b)) < 0.005)
+    CHORD(5, ImGuiKey_N, false) if (f == 9) { expect(s->shape_count == 0 && i->is_editing, "new scene"); i->tool = TOOL_ELLIPSE; MOVE(0.1, 0.1); }
+    if (f == 14) expect(s->shape_count == 0 && i->history_count == 1 && !memcmp(s, i->saved_scene, sizeof(Scene)), "the preview is not in the scene");
+    DRAGFROM(16, -0.5, 0.5, 0.1, 0.1) if (f == 24) expect(s->shape_count == 1 && i->history_count == 1, "it is recorded when it is released");
+    if (f == 29) { double* p = LAST->parameters; expect(NEAR(p[0], -0.2) && NEAR(p[1], 0.3) && NEAR(p[2], 0.3) && NEAR(p[3], 0.2), "ellipse from corner to corner");
+        expect(i->history_count == 2 && i->tool == TOOL_SELECT && i->selection == SELECTION_SHAPE && i->selected_index == 0, "one undo entry, and it is selected"); }
+    CHORD(30, ImGuiKey_Z, false) if (f == 34) expect(s->shape_count == 0 && i->selection == SELECTION_NONE, "undo removes it");
+    if (f == 35) { i->tool = TOOL_RECTANGLE; KEY(ImGuiMod_Shift, true); } DRAGFROM(36, 0.5, 0.0, 0.1, 0.2) if (f == 47) KEY(ImGuiMod_Shift, false);
+    if (f == 49) { double* p = LAST->parameters; expect(NEAR(p[0], 0.1) && NEAR(p[1], 0.0) && NEAR(p[2], 0.5) && NEAR(LAST[1].parameters[3], 0.4), "Shift makes a square"); expect(s->shapes[s->shape_count - 1].form == FORM_RECTANGLE, "that is a rectangle"); }
+    // everything goes backwards here: the winding must not change
+    if (f == 50) i->tool = TOOL_BLOB; DRAGFROM(51, -0.1, -0.1, -0.7, -0.5)
+    if (f == 64) { Vector2 p = curveEvaluate(LAST, 0), q = curveEvaluate(LAST + 1, 0); expect(NEAR(p.x, -0.1) && NEAR(p.y, -0.3) && NEAR(q.x, -0.4) && NEAR(q.y, -0.1), "blob from corner to corner"); }
+    if (f == 65) i->tool = TOOL_MIRROR; DRAGFROM(66, 0.3, -0.6, 0.3, -0.4)
+    if (f == 79) { const Curve* c = LAST; Vector2 a = curveEvaluate(c, c->t_start), b = curveEvaluate(c, c->t_end); expect(NEAR(0.5 * (a.x + b.x), 0.3) && NEAR(0.5 * (a.y + b.y), -0.4) && NEAR(c->parameters[1], -0.6), "the mirror opens towards the mouse"); }
+    if (f == 80) i->tool = TOOL_PULSE; DRAGFROM(81, -0.7, 0.7, -0.7, 0.55)
+    if (f == 94) { expect(s->pulse_count == 1 && NEAR(s->pulses[0].center.y, 0.7) && NEAR(s->pulses[0].radius, 0.15), "dragging chooses the radius of a pulse"); expect(sceneValidate(s, error, sizeof(error)) && !i->status.error[0], "everything is valid"); }
+    // Esc in the middle of a drag
+    if (f == 95) { n = i->history_count; i->tool = TOOL_ELLIPSE; } if (f == 96) MOVE(0.7, 0.7); if (f == 98) DOWN; if (f == 100) MOVE(0.8, 0.8);
+    if (f == 102) expect(s->shape_count == 4, "it is there while dragging"); TAP(103, ImGuiKey_Escape) if (f == 106) MOVE(0.9, 0.9); if (f == 108) UP;
+    if (f == 111) expect(s->shape_count == 3 && i->history_count == n && i->tool == TOOL_SELECT && !i->should_quit, "Esc cancels it");
+    // snap, and a change that was not recorded yet when the button goes down
+    if (f == 112) { i->snap_enabled = true; i->tool = TOOL_ELLIPSE; MOVE(0.71, 0.69); } if (f == 114) { DOWN; s->damping = 0.25; } if (f == 115) UP;
+    if (f == 118) { double* p = LAST->parameters; expect(s->shape_count == 4 && fabs(p[0] - 0.7) < 1e-9 && fabs(p[1] - 0.7) < 1e-9 && p[2] == 0.25, "a quick click with Snap"); expect(s->damping == 0.25, "keeps the change before it"); expect(i->history_count == n + 2, "which has its own undo entry"); }
+    // no space left
+    if (f == 119) { i->snap_enabled = false; while (s->pulse_count < MAX_PULSES) sceneAddPulse(s, {0, 0}, 0.1, 0.1); i->tool = TOOL_PULSE; } DRAGFROM(121, 0.0, 0.0, 0.2, 0.2)
+    if (f == 134) expect(s->pulse_count == MAX_PULSES, "nothing happens without space for more");
+    // the right button moves the view, the tool stays
+    if (f == 135) { i->tool = TOOL_BLOB; n = s->shape_count; MOVE(0.0, 0.0); } if (f == 137) io->AddMouseButtonEvent(1, true); if (f == 139) MOVE(0.3, 0.0); if (f == 141) io->AddMouseButtonEvent(1, false);
+    if (f == 144) expect(s->shape_count == n && i->tool == TOOL_BLOB && i->settings.top_down_view.center_x < -0.2f, "right drag moves the view");
+    // rectangles stay rectangles
+    static Rectangle r; static Vector2 corner; const int last = s->shape_count - 1;
+    if (f == 145) { i->tool = TOOL_SELECT; i->settings.top_down_view = {0, 0, 1}; sceneAddRectangle(s, SHAPE_OBSTACLE, 0, {{0.1, -0.05}, 0.6, 0.3, 20}); i->selection = SELECTION_SHAPE; i->selected_index = s->shape_count - 1; i->selected_curve = 0; }
+    if (f == 149) { r = sceneGetRectangle(s, last); corner = curveEvaluate(LAST, 0); }
+    DRAGFROM(150, LAST[2].parameters[0], LAST[2].parameters[1], 0.6, 0.5)
+    if (f == 163) { Rectangle q = sceneGetRectangle(s, last); const double* p = LAST[2].parameters; Vector2 a = curveEvaluate(LAST, 0); expect(NEAR(p[0], 0.6) && NEAR(p[1], 0.5), "a corner of a rectangle follows the mouse"); expect(fabs(a.x - corner.x) + fabs(a.y - corner.y) < 1e-9 && fabs(q.rotation - 20) < 1e-9, "the opposite one and the angle don't change"); expect(sceneValidate(s, error, sizeof(error)), "it is still a rectangle"); r = q; }
+    if (f == 164) corner = curveEvaluate(LAST + 1, 0.5);
+    DRAGFROM(165, corner.x, corner.y, corner.x + 0.1, corner.y)
+    if (f == 178) { Rectangle q = sceneGetRectangle(s, last); expect(fabs(q.height - r.height) < 1e-9 && NEAR(q.width - r.width, 0.1 * cos(20 * M_PI / 180)), "a side only changes one size"); r = q; }
+    // past the opposite corner
+    if (f == 179) corner = curveEvaluate(LAST + 2, 0); DRAGFROM(180, corner.x, corner.y, -0.8, -0.8)
+    if (f == 193) { Rectangle q = sceneGetRectangle(s, last); expect(fabs(q.width - 0.005) < 1e-9 && fabs(q.height - 0.005) < 1e-9 && sceneValidate(s, error, sizeof(error)), "it can't be turned inside out"); }
+    CHORD(194, ImGuiKey_Z, false) CHORD(198, ImGuiKey_D, false) if (f == 202) expect(s->shapes[last].form == FORM_RECTANGLE && s->shape_count == n + 2, "its copy is a rectangle too");
+    if (f == 203) { corner = curveEvaluate(LAST, 0.3); MOVE(corner.x, corner.y); } if (f == 205) DOWN; if (f == 206) UP; if (f == 208) DOWN; if (f == 209) UP;
+    if (f == 212) expect(s->shapes[last].curve_count == 4 && s->shapes[last].form == FORM_RECTANGLE, "a double click doesn't break it");
+    // circles stay circles
+    #define FORM (s->shapes[s->shape_count - 1].form)
+    static double radius; double* c = s->shape_count ? LAST->parameters : nullptr;
+    if (f == 214) { n = i->history_count; i->tool = TOOL_CIRCLE; } DRAGFROM(215, -0.5, 0.3, -0.38, 0.46)
+    if (f == 228) { expect(FORM == FORM_CIRCLE && NEAR(c[0], -0.5) && NEAR(c[1], 0.3) && NEAR(c[2], 0.2) && c[2] == c[3], "a circle from its center"); expect(i->history_count == n + 1 && i->selection == SELECTION_SHAPE, "one undo entry for it"); }
+    DRAGFROM(229, -0.5, 0.3 + c[2], -0.4, 0.55) if (f == 242) { expect(NEAR(c[2], hypot(0.1, 0.25)) && c[2] == c[3] && NEAR(c[0], -0.5) && NEAR(c[1], 0.3), "its handles change the radius"); expect(sceneValidate(s, error, sizeof(error)), "it is still a circle"); }
+    DRAGFROM(243, -0.5, 0.3, -0.3, 0.2) if (f == 256) expect(NEAR(c[0], -0.3) && NEAR(c[1], 0.2) && NEAR(c[2], hypot(0.1, 0.25)), "its center moves it");
+    if (f == 257) { i->snap_enabled = true; radius = c[2]; } DRAGFROM(258, -0.3 + radius, 0.2, 0.02, 0.21) if (f == 271) { expect(fabs(c[2] - 0.3) < 1e-9 && c[2] == c[3], "Snap rounds the radius"); i->snap_enabled = false; }
+    if (f == 272) { n = s->shapes[last].curve_count; Vector2 q = curveEvaluate(LAST, 130); MOVE(q.x, q.y); } if (f == 274) DOWN; if (f == 275) UP; if (f == 277) DOWN; if (f == 278) UP;
+    if (f == 281) expect(s->shapes[last].curve_count == n && FORM == FORM_CIRCLE, "a double click doesn't break it");
+    // the menu, with space for it below: its position comes from the style
+    static ImVec2 menu;
+    if (f == 282) { i->settings.top_down_view = {0, -0.4f, 1}; } if (f == 283) { n = i->history_count; menu = at(i, -0.2, 0.25); io->AddMousePosEvent(menu.x, menu.y); } if (f == 285) io->AddMouseButtonEvent(1, true); if (f == 287) io->AddMouseButtonEvent(1, false);
+    if (f == 291) io->AddMousePosEvent(menu.x + 40, menu.y + 20 + 23 * 6 + 8); if (f == 293) DOWN; if (f == 295) UP;
+    if (f == 299) { expect(FORM == FORM_FREE && i->history_count == n + 1, "the menu turns it into an ellipse"); c[2] = 0.4; c[3] = 0.1; }
+    if (f == 303) { io->AddMousePosEvent(menu.x, menu.y); n = i->history_count; } if (f == 305) io->AddMouseButtonEvent(1, true); if (f == 307) io->AddMouseButtonEvent(1, false);
+    if (f == 311) io->AddMousePosEvent(menu.x + 40, menu.y + 20 + 23 * 6 + 8); if (f == 313) DOWN; if (f == 315) UP;
+    if (f == 319) { expect(FORM == FORM_CIRCLE && fabs(c[2] - 0.2) < 1e-9 && c[2] == c[3] && i->history_count == n + 1, "and back into a circle"); printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
+}
+// T4: groups, clipboard and the menu
+static void testInput4(Interface* i) {
+    ImGuiIO* io = &ImGui::GetIO(); Scene* s = i->scene; static int frame, n; int f = ++frame; i->guides_enabled = false; char error[256];
+    static Pulse pulse; static double x, y, w; static Rectangle r; static ImVec2 menu;
+    #define CLICK(start, ax, ay) if (f == start) MOVE(ax, ay); if (f == start + 2) DOWN; if (f == start + 3) UP;
+    #define RIGHTCLICK(start, ax, ay) if (f == start) { MOVE(ax, ay); menu = at(i, ax, ay); } if (f == start + 2) io->AddMouseButtonEvent(1, true); if (f == start + 4) io->AddMouseButtonEvent(1, false);
+    #define MENU_IS_OPEN ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup)
+    if (f == 5) { s->shape_count = s->curve_count = 0; sceneAddRectangle(s, SHAPE_OBSTACLE, 0, {{-0.5, 0.5}, 0.2, 0.1, 30}); sceneAddEllipse(s, SHAPE_OBSTACLE, 1, {0, 0.4}, 0.1, 0.05, 0); sceneAddEllipse(s, SHAPE_OBSTACLE, 1, {0.6, -0.6}, 0.1, 0.1, 0); sceneAddPulse(s, {-0.3, 0.2}, 0.05, 1); }
+    DRAGFROM(10, -0.8, 0.8, 0.05, 0.1) if (f == 21) expect(i->selection == SELECTION_NONE || i->selection == SELECTION_GROUP, "an area can be dragged");
+    if (f == 22) expect(i->selection == SELECTION_GROUP && i->group.shapes == 1 && i->group.pulses == 1 && i->settings.top_down_view.center_x == 0, "only selects what is completely inside, and doesn't move the view");
+    DRAGFROM(23, -0.8, 0.8, 0.3, 0.05) if (f == 35) { expect(i->group.shapes == 3 && i->group.pulses == 1 && i->history_count == 2, "a bigger one selects more, without changes in the scene"); n = i->history_count; pulse = s->pulses[0]; r = sceneGetRectangle(s, 0); }
+    // drag, from the ellipse
+    DRAGFROM(36, 0.0, 0.4, 0.1, 0.3) if (f == 48) { expect(NEAR(s->pulses[0].center.x, -0.2) && NEAR(LAST[-1].parameters[0], 0.1) && NEAR(sceneGetRectangle(s, 0).center.y, 0.4) && s->curves[5].parameters[0] == 0.6, "the group moves, the rest doesn't"); expect(i->selection == SELECTION_GROUP && i->history_count == n + 1, "in one change, and it is still selected"); }
+    TAP(49, ImGuiKey_LeftArrow) if (f == 52) expect(NEAR(s->pulses[0].center.x, -0.205) && NEAR(LAST[-1].parameters[0], 0.095), "arrows move the group");
+    // scale with the green square, with its position from the bounds
+    if (f == 53) { Vector2 a, b; sceneItemsBounds(s, i->group, &a, &b); float k = topDownPixelsPerUnit(&i->settings.top_down_view, i->settings.viewport_width / io->DisplayFramebufferScale.x, i->settings.viewport_height / io->DisplayFramebufferScale.y); x = b.x + 16 / k; y = a.y - 16 / k; r = sceneGetRectangle(s, 0); pulse = s->pulses[0]; w = i->drag_center.x; }
+    DRAGFROM(54, x, y, x + 0.5 * (x - i->drag_center.x), y + 0.5 * (y - i->drag_center.y))
+    if (f == 67) { Rectangle q = sceneGetRectangle(s, 0); double k = q.width / r.width; printf("       scale %.3f\n", k); expect(k > 1.2 && fabs(q.height / r.height - k) < 1e-9 && fabs(s->pulses[0].radius / pulse.radius - k) < 1e-9 && fabs((s->pulses[0].center.x - w) / (pulse.center.x - w) - k) < 1e-6, "the whole group is resized"); expect(fabs(q.rotation - 30) < 1e-9 && sceneValidate(s, error, sizeof(error)), "rectangles are still rectangles"); }
+    CHORD(68, ImGuiKey_Z, false) if (f == 72) expect(fabs(sceneGetRectangle(s, 0).width - r.width) < 1e-12 && i->selection == SELECTION_GROUP, "undo keeps the group selected");
+    // a click in the group selects one, Ctrl+click adds and removes
+    CLICK(73, 0.095, 0.3) if (f == 79) expect(i->selection == SELECTION_SHAPE && i->selected_index == 1, "a click in a group selects one");
+    if (f == 80) KEY(ImGuiMod_Ctrl, true); CLICK(81, 0.6, -0.6) if (f == 87) expect(i->selection == SELECTION_GROUP && i->group.shapes == 6, "Ctrl+click adds"); CLICK(88, 0.095, 0.3) if (f == 94) { KEY(ImGuiMod_Ctrl, false); expect(i->selection == SELECTION_SHAPE && i->selected_index == 2, "and removes"); }
+    // clipboard
+    CHORD(96, ImGuiKey_A, false) if (f == 100) { expect(i->selection == SELECTION_GROUP && i->group.shapes == 7 && i->group.pulses == 1, "select all"); n = i->history_count; }
+    CHORD(101, ImGuiKey_X, false) if (f == 105) expect(s->shape_count == 0 && s->pulse_count == 0 && i->selection == SELECTION_NONE, "cut");
+    CHORD(106, ImGuiKey_Z, false) if (f == 110) { expect(s->shape_count == 3, "undo"); memcpy(i->saved_scene, s, sizeof(Scene)); }
+    CHORD(111, ImGuiKey_N, false) if (f == 115) { expect(s->shape_count == 0, "new scene"); n = s->boundary_condition_count; MOVE(0.2, 0.1); }
+    CHORD(117, ImGuiKey_V, false) if (f == 121) { Vector2 a, b; sceneItemsBounds(s, i->group, &a, &b); expect(s->shape_count == 3 && s->pulse_count == 1 && i->selection == SELECTION_GROUP, "paste in another scene"); expect(NEAR(0.5 * (a.x + b.x), 0.2) && NEAR(0.5 * (a.y + b.y), 0.1), "where the mouse is"); expect(s->boundary_condition_count == n && !i->status.error[0] && s->shapes[0].form == FORM_RECTANGLE, "with its boundaries"); }
+    CHORD(122, ImGuiKey_D, false) if (f == 126) { expect(s->shape_count == 6 && s->pulse_count == 2 && i->group.shapes == 56 && i->group.pulses == 2, "duplicate the group"); }
+    TAP(127, ImGuiKey_Delete) if (f == 131) expect(s->shape_count == 3 && s->pulse_count == 1, "delete the group");
+    // menu of a shape: the position of its lines comes from the style
+    #define MENU_LINE(k) (menu.y + 20 + 23 * (k) + ((k) > 4 ? 8 : 0))
+    if (f == 132) { x = s->curves[5].parameters[0]; y = s->curves[5].parameters[1]; n = i->history_count; i->settings.top_down_view = {0, (float)y - 0.6f, 1}; } RIGHTCLICK(133, x, y) // with space for the menu below
+    if (f == 141) { expect(MENU_IS_OPEN && i->selection == SELECTION_SHAPE && i->selected_index == 2, "right click selects and opens the menu"); io->AddMousePosEvent(menu.x + 40, MENU_LINE(5)); } if (f == 143) DOWN; if (f == 145) UP;
+    if (f == 149) { expect(s->shapes[2].type == SHAPE_CONTAINER && !MENU_IS_OPEN && i->history_count == n + 1, "Inside out"); expect(i->status.is_valid && !i->status.error[0], "it is simulated"); }
+    // now from the inside, that a left click doesn't select
+    CLICK(150, x + 0.05, y) if (f == 156) expect(i->selection == SELECTION_NONE, "the inside of an inside out shape is free"); RIGHTCLICK(157, x, y)
+    if (f == 165) { expect(MENU_IS_OPEN && i->selection == SELECTION_SHAPE && i->selected_index == 2, "but it has a menu"); } TAP(166, ImGuiKey_Escape) if (f == 170) expect(!MENU_IS_OPEN && i->selection == SELECTION_SHAPE, "Esc closes it");
+    // menu of a group, over one of its shapes: Duplicate
+    CHORD(171, ImGuiKey_A, false) RIGHTCLICK(175, x, y) if (f == 183) { expect(MENU_IS_OPEN && i->selection == SELECTION_GROUP, "right click in a group keeps it"); io->AddMousePosEvent(menu.x + 40, MENU_LINE(5)); } if (f == 185) DOWN; if (f == 187) UP;
+    if (f == 191) expect(s->shapes[0].type == SHAPE_CONTAINER && s->shapes[1].type == SHAPE_CONTAINER && s->shapes[2].type == SHAPE_CONTAINER && !i->status.error[0], "the whole group inside out");
+    if (f == 191) i->settings.top_down_view = {-0.5f, -1.5f, 1}; RIGHTCLICK(192, -0.95, -0.95) if (f == 200) { expect(MENU_IS_OPEN && i->selection == SELECTION_NONE, "menu of an empty place"); n = s->shape_count; io->AddMousePosEvent(menu.x + 40, MENU_LINE(0)); } if (f == 202) DOWN; if (f == 204) UP;
+    if (f == 208) { Vector2 a, b; sceneItemsBounds(s, i->group, &a, &b); expect(s->shape_count == n + 3 && NEAR(0.5 * (a.x + b.x), -0.95), "Paste here"); }
+    // Esc in the middle of a drag of the group
+    if (f == 209) { n = i->history_count; x = s->pulses[1].center.x; y = s->pulses[1].center.y; i->settings.top_down_view = {-0.5f, -0.5f, 1}; } if (f == 211) MOVE(x, y); if (f == 213) DOWN; if (f == 215) MOVE(x + 0.2, y + 0.2); if (f == 217) expect(NEAR(s->pulses[1].center.x, x + 0.2), "dragging"); TAP(218, ImGuiKey_Escape) if (f == 221) UP;
+    if (f == 225) expect(s->pulses[1].center.x == x && i->history_count == n && i->selection == SELECTION_GROUP, "Esc puts it back");
+    // too many
+    if (f == 226) while (s->pulse_count < MAX_PULSES) sceneAddPulse(s, {0, 0}, 0.1, 0.1); if (f == 228) n = s->shape_count;
+    CHORD(229, ImGuiKey_V, false) if (f == 234) { expect(s->shape_count == n && MENU_IS_OPEN, "a message without space for more"); printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
+}
+// T5: alignments
+static void testInput5(Interface* i) {
+    ImGuiIO* io = &ImGui::GetIO(); Scene* s = i->scene; static int frame, n; int f = ++frame; char error[256];
+    #define SHAPE(k) SceneItems{(uint64_t)1 << (k), 0}
+    #define P(items, k) alignmentFrame(s, items).points[k]
+    #define SAME(a, b) (hypot((a).x - (b).x, (a).y - (b).y) < 1e-9)
+    const SceneItems pulse = {0, 1};
+    // 0: circle  1: rectangle  2 and 3: mirrors  4: circle
+    if (f == 5) { i->is_editing = true; s->shape_count = s->curve_count = s->pulse_count = 0; sceneAddCircle(s, SHAPE_OBSTACLE, 1, {-0.6, 0.6}, 0.1); sceneAddRectangle(s, SHAPE_OBSTACLE, 1, {{0.5, 0.5}, 0.3, 0.12, 20});
+        for (int k = 0; k < 2; k++) { sceneBeginShape(s, SHAPE_OBSTACLE); sceneAddCurve(s, 1, curveParabolaArc({-0.7 + 1.2 * k, -0.4 - 0.2 * k}, -90 + 100 * k, 1.25, -0.2, 0.2)); Vector2 a = curveEvaluate(&s->curves[s->curve_count - 1], 0.2), b = curveEvaluate(&s->curves[s->curve_count - 1], -0.2); sceneAddCurve(s, 1, curveLine(a, b)); }
+        sceneAddCircle(s, SHAPE_OBSTACLE, 1, {0.1, 0.8}, 0.06); sceneAddPulse(s, {-0.2, 0.1}, 0.05, 1); expect(sceneValidate(s, error, sizeof(error)), "scene to align"); }
+    // guides without any key, from the center handle too
+    DRAGFROM(10, -0.6, 0.6, 0.49, 0.51) if (f == 22) { expect(SAME(P(SHAPE(0), 0), P(SHAPE(1), 0)), "a circle in the center of a rectangle"); expect(i->reference_count == 0, "without references"); n = i->history_count; }
+    CLICK(23, 0.8, -0.1) CLICK(27, 0.1, 0.8) DRAGFROM(31, 0.1, 0.8, 0.3, 0.435) if (f == 43) { Vector2 a = P(SHAPE(4), 0), b = P(SHAPE(1), 0); const double c = cos(20 * M_PI / 180), d = sin(20 * M_PI / 180); expect(fabs(c * (a.y - b.y) - d * (a.x - b.x)) < 1e-9 || fabs(d * (a.y - b.y) + c * (a.x - b.x)) < 1e-9, "a circle in an axis of a rectangle"); }
+    if (f == 44) KEY(ImGuiMod_Alt, true); { static Vector2 a; if (f == 44) a = P(SHAPE(4), 0); DRAGFROM(45, a.x, a.y, -0.605, 0.008) } if (f == 57) { KEY(ImGuiMod_Alt, false); Vector2 a = P(SHAPE(4), 0); expect(NEAR(a.y, 0.008) && fabs(a.y) > 1e-6, "Alt moves it freely"); }
+    // one reference: a mirror in front of the other
+    if (f == 60) KEY(ImGuiKey_A, true); if (f == 61) n = i->history_count;
+    { static Vector2 a, b; if (f == 61) { a = curveEvaluate(&s->curves[s->shapes[2].first_curve + 1], 0.7); b = curveEvaluate(&s->curves[s->shapes[3].first_curve + 1], 0.7); } CLICK(62, a.x, a.y)
+      if (f == 68) expect(i->reference_count == 1 && i->references[0].shapes == 4 && i->selection != SELECTION_NONE && i->history_count == n, "A and a click choose a reference, without changes");
+      DRAGFROM(70, b.x, b.y, b.x, b.y + 0.2 + 0.01) }
+    if (f == 82) { AlignmentFrame a = alignmentFrame(s, SHAPE(2)), b = alignmentFrame(s, SHAPE(3)); printf("       heights %.17g %.17g, axes %.17g %.17g\n", a.points[0].y, b.points[0].y, a.axes[0], b.axes[0]); expect(fabs(a.points[0].y - b.points[0].y) < 1e-12 && fabs(fabs(remainder(a.axes[0] - b.axes[0], 360)) - 180) < 1e-9, "two mirrors face to face in the same axis"); expect(i->history_count == n + 1 && sceneValidate(s, error, sizeof(error)), "one undo entry"); }
+    if (f == 83) KEY(ImGuiKey_A, false); if (f == 86) { expect(i->reference_count == 1 && i->selected_index == 3, "the panel stays after releasing the key"); }
+    if (f == 87) i->selection = SELECTION_NONE; if (f == 90) expect(i->reference_count == 0, "until something else is selected");
+    // a pulse in the focus
+    if (f == 91) KEY(ImGuiKey_A, true); { static Vector2 a; if (f == 91) a = curveEvaluate(&s->curves[s->shapes[2].first_curve + 1], 0.7); CLICK(92, a.x, a.y) static Vector2 b; if (f == 97) b = P(SHAPE(2), 1); DRAGFROM(98, -0.2, 0.1, b.x + 0.012, b.y - 0.01) }
+    if (f == 110) expect(SAME(P(pulse, 0), P(SHAPE(2), 1)), "a pulse in the focus of a mirror"); if (f == 111) KEY(ImGuiKey_A, false); TAP(113, ImGuiKey_Escape) if (f == 116) expect(i->reference_count == 0 && i->selection == SELECTION_PULSE, "Esc forgets the references first");
+    // two references: rectangle between the circles
+    if (f == 117) { s->curves[s->shapes[0].first_curve].parameters[0] = -0.5; s->curves[s->shapes[0].first_curve].parameters[1] = 0.8; double* c = s->curves[s->shapes[4].first_curve].parameters; c[0] = 0.5; c[1] = 0.8; sceneSetRectangle(s, 1, {{0.6, 0.2}, 0.3, 0.12, 20}); }
+    if (f == 119) KEY(ImGuiKey_A, true); CLICK(120, -0.5, 0.8) CLICK(125, 0.5, 0.8) if (f == 131) { expect(i->reference_count == 2 && i->references[0].shapes == 1 && i->references[1].shapes == 16, "two references, in order"); n = i->history_count; }
+    DRAGFROM(132, 0.6, 0.2, 0.012, 0.29) if (f == 144) { Rectangle r = sceneGetRectangle(s, 1); printf("       %.17g %.17g, %.17g deg\n", r.center.x, r.center.y, r.rotation); expect(fabs(r.center.x) < 1e-12 && fabs(r.center.y - 0.3) < 1e-12 && fabs(remainder(r.rotation, 180)) < 1e-9, "90 degrees at the same distance, facing both"); expect(i->history_count == n + 1, "in one change"); }
+    if (f == 145) KEY(ImGuiKey_A, false);
+    // the angle is typed in the panel: its position comes from the style
+    #define PANEL_LINE(k) io->AddMousePosEvent(110, 168 + 33 * (k))
+    if (f == 150) { n = i->history_count; PANEL_LINE(0); KEY(ImGuiMod_Ctrl, true); } if (f == 152) DOWN; if (f == 153) UP; if (f == 155) KEY(ImGuiMod_Ctrl, false); if (f == 157) io->AddInputCharactersUTF8("37.5"); TAP(159, ImGuiKey_Enter)
+    if (f == 164) { double a = alignmentAngle(P(SHAPE(0), 0), P(SHAPE(4), 0), P(SHAPE(1), 0)); printf("       angle %.17g\n", a); expect(fabs(a - 37.5) < 1e-9 && fabs(P(SHAPE(1), 0).x) < 1e-9, "the angle can be typed, with the distances in proportion"); expect(i->history_count == n + 1 && i->reference_count == 2, "it can be undone"); }
+    // now a distance, that keeps the angle
+    if (f == 165) { PANEL_LINE(1); KEY(ImGuiMod_Ctrl, true); } if (f == 167) DOWN; if (f == 168) UP; if (f == 170) KEY(ImGuiMod_Ctrl, false); if (f == 172) io->AddInputCharactersUTF8("1.2"); TAP(174, ImGuiKey_Enter)
+    if (f == 179) { Vector2 a = P(SHAPE(0), 0), p = P(SHAPE(1), 0); printf("       distance %.17g\n", hypot(p.x - a.x, p.y - a.y)); expect(fabs(alignmentAngle(a, P(SHAPE(4), 0), p) - 37.5) < 1e-7 && fabs(hypot(p.x - a.x, p.y - a.y) - 1.2) < 1e-9, "a distance keeps the angle"); }
+    TAP(180, ImGuiKey_Delete) if (f == 184) expect(i->reference_count == 0 && s->shape_count == 4 && !i->status.error[0], "deleting something forgets them");
+    // Esc in the middle, and a click again removes it
+    if (f == 185) { n = i->history_count; KEY(ImGuiKey_A, true); } CLICK(187, -0.5, 0.8) CLICK(192, -0.5, 0.8) if (f == 198) expect(i->reference_count == 0, "another click removes a reference");
+    CLICK(199, -0.5, 0.8) if (f == 205) MOVE(0.5, 0.8); if (f == 207) DOWN; if (f == 209) MOVE(0.2, 0.7); if (f == 211) expect(fabs(P(SHAPE(3), 0).x - 0.2) < 0.03, "dragging"); TAP(212, ImGuiKey_Escape) if (f == 215) UP; if (f == 217) KEY(ImGuiKey_A, false);
+    if (f == 220) { expect(P(SHAPE(3), 0).x == 0.5 && i->history_count == n, "Esc puts it back"); printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
 }

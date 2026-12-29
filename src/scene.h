@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stddef.h>
+#include <stdint.h>
 
 struct Vector2 {
     double x, y;
@@ -40,13 +41,25 @@ struct Curve {
 
 enum ShapeType {
     SHAPE_OBSTACLE,  // the inside is solid
-    SHAPE_CONTAINER, // the outside is solid
+    SHAPE_CONTAINER, // the outside is solid. With several, only what is outside of all of them
+};
+
+enum ShapeForm {
+    FORM_FREE,
+    FORM_RECTANGLE, // four lines, with the corners counterclockwise
+    FORM_CIRCLE,    // a whole ellipse with equal radii
 };
 
 // Closed contour: every curve starts where the previous one ends.
 struct Shape {
     ShapeType type;
     int first_curve, curve_count;
+    ShapeForm form; // the editor keeps it, sceneValidate checks it
+};
+
+struct Rectangle {
+    Vector2 center;
+    double width, height, rotation;
 };
 
 struct Pulse {
@@ -87,6 +100,12 @@ Curve curveParabolaArc(Vector2 vertex, double rotation, double curvature, double
 Vector2 curveEvaluate(const Curve* curve, double t);
 Vector2 curveDerivative(const Curve* curve, double t);
 
+// Several shapes and pulses, with a bit for each index
+struct SceneItems {
+    uint64_t shapes, pulses;
+};
+static_assert(MAX_SHAPES <= 64 && MAX_PULSES <= 64);
+
 // Returns false and explains why in error if the scene can't be simulated.
 bool sceneValidate(const Scene* scene, char* error, size_t error_size);
 
@@ -95,15 +114,34 @@ int sceneAddBoundaryCondition(Scene* scene, BoundaryCondition condition);
 void sceneBeginShape(Scene* scene, ShapeType type); // adds curves to the last shape
 void sceneAddCurve(Scene* scene, int boundary_condition, Curve curve);
 void sceneAddEllipse(Scene* scene, ShapeType type, int boundary_condition, Vector2 center, double radius_x, double radius_y, double rotation);
+void sceneAddCircle(Scene* scene, ShapeType type, int boundary_condition, Vector2 center, double radius);
+void sceneAddRectangle(Scene* scene, ShapeType type, int boundary_condition, Rectangle rectangle);
 void sceneAddPulse(Scene* scene, Vector2 center, double radius, double height);
 
-// Editing. Indices of curves are relative to their shape.
+// Editing. Indices of curves are relative to their shape. Adding or removing
+// curves makes the form of the shape free.
 void sceneInsertCurve(Scene* scene, int shape_index, int curve_index, Curve curve);
 void sceneRemoveCurve(Scene* scene, int shape_index, int curve_index);
 void sceneRemoveShape(Scene* scene, int shape_index);
 void sceneTranslateShape(Scene* scene, int shape_index, Vector2 offset);
 // Around center, with the rotation in degrees. Does nothing to custom curves.
 void sceneRotateAndScaleShape(Scene* scene, int shape_index, Vector2 center, double rotation, double scale);
+void sceneTranslateItems(Scene* scene, SceneItems items, Vector2 offset);
+void sceneRotateAndScaleItems(Scene* scene, SceneItems items, Vector2 center, double rotation, double scale);
+void sceneRemoveItems(Scene* scene, SceneItems items);
+// Box that contains them. Without items, low is greater than high.
+void sceneItemsBounds(const Scene* scene, SceneItems items, Vector2* low, Vector2* high);
+// copy will have only the items, and all the boundary conditions.
+void sceneCopyItems(Scene* copy, const Scene* scene, SceneItems items);
+// Adds everything in copy, that can come from another scene. Boundary conditions
+// are matched by name, the ones that don't exist are added. Without space for all
+// of it returns false and changes nothing.
+bool scenePasteItems(Scene* scene, const Scene* copy, Vector2 offset, SceneItems* pasted);
+// Only for shapes with that form. The lines keep their boundary conditions.
+Rectangle sceneGetRectangle(const Scene* scene, int shape_index);
+void sceneSetRectangle(Scene* scene, int shape_index, Rectangle rectangle);
+bool sceneIsEllipse(const Scene* scene, int shape_index); // a single curve, that is a whole ellipse
+void sceneTurnIntoCircle(Scene* scene, int shape_index); // only for whole ellipses, keeps the area
 // Lines and Bezier curves have free ends, they can be moved without changing the
 // rest of the curve. This moves the free ends of a shape so that its curves are
 // joined again after changing one of them.

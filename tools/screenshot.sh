@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Saves an image of the window, with the interface, to build/tools/NAME.png
+# SELECT is the index of a shape or "all", MENU=x,y makes a right click there.
+# REFERENCES=i,j are the shapes that the selected one is aligned with.
+# Usage: [SELECT=1] [REFERENCES=0,2] [MENU=640,400] tools/screenshot.sh NAME [options of the program]
+set -euo pipefail
+. "$(dirname "$0")/common.sh"
+[ -n "${1:-}" ] || { echo "usage: $0 NAME [options]" >&2; exit 1; }
+name=$1; shift
+build_options="-O1 -DDEBUG_BUILD=0" build_program "$root" "$name"
+start_weston
+CAPTURE_UI=1 UNTIL=${UNTIL:-0.3} CAPTURE="$out/$name.capture" timeout 40 "build/tools_$name" "$@" > "$out/$name.log" 2>&1 || { cat "$out/$name.log"; exit 1; }
+python3 tools/screenshot.py "$out/$name.capture" "$out/$name.png"
+rm "$out/$name.capture" "build/tools_$name"
+echo "$out/$name.png"

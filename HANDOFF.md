@@ -26,14 +26,45 @@ The user chose this over more optimization. First round, done:
 - Backspace while drawing, Esc doesn't quit from the editor, Tab goes back to the editor
 - The program starts at 1024 x 1024 instead of 256 x 256
 
-Proposed next, waiting for an answer from the user:
+Second round, done:
 
-1. Place new shapes with the mouse. The "+" buttons put them all in the center of the view.
-2. Copy and paste, also between scenes. Boundaries would need to be matched, for
-   example by name, because shapes refer to them by index.
-3. Select several shapes at once. The biggest change: the selection is a single index now.
+- The "+" buttons are tools: an outline follows the mouse, a click places the shape
+  and a drag chooses its size (Shift: square, or mirrors in steps of 15 degrees).
+  Esc cancels. After placing one the tool goes back to Select
+- A click in the view records in the history what was being changed before it,
+  so that dragging doesn't lose it
+- The Help menu explains Snap
+- The numbers of the editor are real sliders. Ctrl+click to type values, also out of their range
+- Rectangles stay rectangles (`form` of `Shape`, `shape obstacle rectangle` in the files),
+  with handles in corners, sides and center. "Turn into free lines" gives the old behavior
 
-Small thing to fix: the Help menu doesn't say that Snap also affects rotations.
+Third round, done:
+
+- Several things can be selected: dragging from an empty place, Ctrl+click, Ctrl+A.
+  Groups (`SELECTION_GROUP`, a bit for each index in `SceneItems`) are moved, rotated,
+  resized, copied and deleted together. The view is moved with the right button
+- Copy, cut and paste, also between scenes: boundaries are matched by name
+  (`scenePasteItems`). The clipboard is only inside of the program
+- Right click menu of a shape, a group or an empty place
+- "Inside out" is the new name of the containers ("Solid outside"). With several, the inside
+  of any of them is free. Before it was only where all of them overlapped
+
+Fourth round, done:
+
+- Circles (`FORM_CIRCLE`, `shape obstacle circle` in the files), with their own button and a
+  single radius. Dragging places them from the center. An ellipse can be turned into a
+  circle with the same area and back, from the panel or the right click menu
+
+Fifth round, done (`src/alignment.cpp`):
+
+- Holding A, clicks choose one or two references, and dragging something aligns it with
+  them. With one: centers, foci and axes (mirrors turn to face it). With two: the angle at
+  what is dragged, in steps of 15 degrees, and equal distances. The panel has the exact numbers
+- Without the key, "Guides" aligns with everything else while moving. Not with Snap, Alt or Shift
+- It is only done once: moving a reference later doesn't move the rest. Permanent
+  links were left for when they are missed
+
+Without decision: mirrors can be deformed by their corners, like rectangles before.
 
 ## Speed
 
@@ -67,7 +98,8 @@ Results must be identical with any number of threads; the tests check it.
 
 ## Check scripts, in `tools`
 
-- `editor_checks.sh`: the editor with scripted mouse and keyboard, 50 checks
+- `editor_checks.sh`: the editor with scripted mouse and keyboard, 160 checks
+- `screenshot.sh NAME [options]`: image of the window with the interface
 - `frame_times.sh [COMMIT]`: time of each part of a frame at 1024 and 2048, 2D and 3D
 - `compare_images.sh COMMIT`: same moments drawn by a commit and by the current source
 - `bench_simulation.sh [COMMIT]`: preparation and steps, and hashes of the results

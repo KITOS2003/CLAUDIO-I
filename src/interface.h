@@ -14,15 +14,23 @@ struct GLFWwindow;
 const int MAX_EDIT_HISTORY = 64;
 const int MAX_DRAWN_POINTS = 128;
 
-enum EditorTool {
+enum EditorTool { // in the order of the toolbar
     TOOL_SELECT,
     TOOL_DRAW, // closed contours of lines, point by point
+    // These place something with a click, or with a drag that chooses its size
+    TOOL_CIRCLE,
+    TOOL_ELLIPSE,
+    TOOL_RECTANGLE,
+    TOOL_BLOB,
+    TOOL_MIRROR,
+    TOOL_PULSE,
 };
 
 enum SelectionType {
     SELECTION_NONE,
     SELECTION_SHAPE,
     SELECTION_PULSE,
+    SELECTION_GROUP, // two or more things
 };
 
 enum DragType {
@@ -32,6 +40,8 @@ enum DragType {
     DRAG_HANDLE,
     DRAG_ROTATION,
     DRAG_SCALE,
+    DRAG_PLACEMENT, // of something new
+    DRAG_AREA, // selects what is inside
 };
 
 // Things that would lose unsaved changes
@@ -87,10 +97,23 @@ struct Interface {
     EditorTool tool;
     SelectionType selection;
     int selected_index, selected_curve, selected_condition;
+    SceneItems group; // only for SELECTION_GROUP
+    SceneItems area_items; // that were selected before starting an area
+    SelectionType pressed; // what a click in a group selects if it is not dragged
+    int pressed_index, pressed_curve;
+    Vector2 menu_point; // where the menu was opened
+    double menu_curve_position; // like the one of a double click
+    Scene* clipboard;
     DragType drag;
     int drag_curve, drag_point;
+    bool drag_aligns; // it started with the key of the alignments
     Vector2 drag_start; // position of the mouse in the domain
     Vector2 drag_center; // of the shape that is rotated or scaled
+    // Up to two things that others are aligned with. They are forgotten when
+    // aligned_items is not selected anymore or their indices may have changed.
+    bool guides_enabled, alignment_turns;
+    SceneItems references[2], aligned_items;
+    int reference_count, aligned_shape_count, aligned_pulse_count;
     Vector2 drawn_points[MAX_DRAWN_POINTS];
     int drawn_point_count;
 

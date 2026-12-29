@@ -1,6 +1,7 @@
 // Compares the simulation with exact solutions of the wave equation. Doubling
 // the resolution must divide the error by about 4.
 
+#include "alignment.h"
 #include "base.h"
 #include "cut_cells.h"
 #include "memory_arena.h"
@@ -15,6 +16,7 @@
 #include <unistd.h>
 
 // Unity build
+#include "alignment.cpp"
 #include "base.cpp"
 #include "cut_cells.cpp"
 #include "memory_arena.cpp"
@@ -222,6 +224,9 @@ int main() {
             {"boundary a neumann\nedges a a a a\nshape obstacle\n", "shape 1 has no curves"},
             {"boundary a neumann\nedges a a a a\nshape obstacle\nellipse a 0 0 0 1 0\n", "radii"},
             {"boundary a neumann\nedges a a a a\nshape obstacle\nellipse a 0 0 1e9 1 0\n", "too far"},
+            {"boundary a neumann\nedges a a a a\nshape obstacle circle\nellipse a 0 0 0.2 0.1 0\n", "not a circle"},
+            {"boundary a neumann\nedges a a a a\nshape obstacle circle\nellipse a 0 0 0.2 0.2 0 0 90\n", "not a circle"},
+            {"boundary a neumann\nedges a a a a\nshape obstacle round\n", "'round' is not a form"},
             {"boundary a neumann\nboundary p periodic\nedges p a a a\n", "both opposite edges"},
             {"boundary p periodic\nedges p p p p\nshape obstacle\nellipse p 0 0 1 1 0\n", "only allowed at the edges"},
             {"boundary a neumann\nedges a a a a\npulse 0 0 0 1\n", "positive radius"},
@@ -305,8 +310,9 @@ int main() {
             const char* name;
             double exact;
         };
-        const AreaTest tests[] = {{"ellipse", M_PI * 0.6 * 0.35}, {"parabola segment", 4.0 / 3.0 * 0.7 * 0.8 * 0.49}, {"quadratic Bezier segment", 0.0}};
-        for (int i = 0; i < 3; i++) {
+        const AreaTest tests[] = {{"ellipse", M_PI * 0.6 * 0.35}, {"parabola segment", 4.0 / 3.0 * 0.7 * 0.8 * 0.49}, {"quadratic Bezier segment", 0.0},
+                                  {"two containers with an obstacle", 0.36 + 0.5 * 0.2 + 0.04 - 0.01}};
+        for (int i = 0; i < 4; i++) {
             arena.used = arena_start;
             emptyScene(scene, {BOUNDARY_NEUMANN});
             double exact = tests[i].exact;
@@ -317,6 +323,14 @@ int main() {
                 sceneBeginShape(scene, SHAPE_CONTAINER);
                 sceneAddCurve(scene, 0, parabola);
                 sceneAddCurve(scene, 0, curveLine(curveEvaluate(&parabola, 0.7), curveEvaluate(&parabola, -0.7)));
+            } else if (i == 3) {
+                // Two that overlap, another one alone, and an obstacle inside of the first
+                sceneAddRectangle(scene, SHAPE_CONTAINER, 0, {{-0.2, 0.0}, 0.6, 0.6, 0.0});
+                sceneAddRectangle(scene, SHAPE_CONTAINER, 0, {{0.3, 0.0}, 0.6, 0.2, 0.0});
+                sceneAddRectangle(scene, SHAPE_CONTAINER, 0, {{0.7, 0.7}, 0.2, 0.2, 0.0});
+                sceneAddRectangle(scene, SHAPE_OBSTACLE, 0, {{-0.35, 0.1}, 0.1, 0.1, 0.0});
+                // Areas are sampled, the errors of sides parallel to the grid don't cancel
+                sceneRotateAndScaleItems(scene, {15, 0}, {0.0, 0.0}, 17.0, 1.0);
             } else {
                 // Two thirds of the triangle of its control points
                 Vector2 a = {-0.8, -0.6}, b = {0.1, 0.9}, c = {0.7, -0.4};
@@ -442,6 +456,153 @@ int main() {
         }
         printf("max error %.1e\n", max_error);
         check(max_error < 1e-12, "a rotated shape is not in its place");
+    }
+
+    // Rectangles keep their sizes, and files keep their form
+    {
+        printf("\nrectangles\n");
+        Scene* scene = memoryArenaPushArray<Scene>(&arena, 2);
+        char path[64];
+        snprintf(path, sizeof(path), "/tmp/ondas_test_%d.scene", (int)getpid());
+        char error[256] = "";
+        scene->wave_speed = 1.0;
+        sceneAddBoundaryCondition(scene, {BOUNDARY_NEUMANN, 0.0, 0.0, 0.0, 0.0, "wall"});
+        sceneAddRectangle(scene, SHAPE_OBSTACLE, 0, {{0.1, -0.2}, 0.7, 0.3, 0.0});
+        sceneRotateAndScaleShape(scene, 0, {0.1, -0.2}, 130.0, 0.5);
+        sceneTranslateShape(scene, 0, {0.2, 0.1});
+        Rectangle rectangle = sceneGetRectangle(scene, 0);
+        double difference = fabs(rectangle.center.x - 0.3) + fabs(rectangle.center.y + 0.1) + fabs(rectangle.width - 0.35) + fabs(rectangle.height - 0.15)
+            + fabs(rectangle.rotation - 130.0);
+        check(difference < 1e-12, "a rectangle has changed its form");
+        bool is_saved = sceneFileSave(scene, path, error, sizeof(error)) && sceneFileLoad(&scene[1], path, &arena, error, sizeof(error));
+        remove(path);
+        bool is_equal = is_saved && scene[1].shape_count == 1 && scene[1].curve_count == 4 && scene[1].shapes[0].form == FORM_RECTANGLE;
+        for (int i = 0; i < 4 && is_equal; i++) is_equal = memcmp(scene[0].curves[i].parameters, scene[1].curves[i].parameters, sizeof(Curve::parameters)) == 0;
+        check(is_equal, "a rectangle is not read as it was written");
+        scene->curves[1].parameters[0] = scene->curves[0].parameters[2] += 0.01;
+        check(!sceneValidate(scene, error, sizeof(error)), "a deformed rectangle is accepted");
+        scene->shapes[0].form = FORM_FREE;
+        check(sceneValidate(scene, error, sizeof(error)), "a free contour is not accepted");
+    }
+
+    // Circles stay circles, and files keep their form
+    {
+        printf("\ncircles\n");
+        Scene* scene = memoryArenaPushArray<Scene>(&arena, 2);
+        char path[64];
+        snprintf(path, sizeof(path), "/tmp/ondas_test_%d.scene", (int)getpid());
+        char error[256] = "";
+        scene->wave_speed = 1.0;
+        sceneAddBoundaryCondition(scene, {BOUNDARY_NEUMANN, 0.0, 0.0, 0.0, 0.0, "wall"});
+        sceneAddCircle(scene, SHAPE_CONTAINER, 0, {0.1, -0.2}, 0.3);
+        sceneRotateAndScaleShape(scene, 0, {0.0, 0.0}, 77.0, 0.7);
+        const double* p = scene->curves[0].parameters;
+        check(sceneValidate(scene, error, sizeof(error)) && p[2] == p[3] && fabs(p[2] - 0.21) < 1e-12, "a circle has changed its form");
+        bool is_saved = sceneFileSave(scene, path, error, sizeof(error)) && sceneFileLoad(&scene[1], path, &arena, error, sizeof(error));
+        remove(path);
+        check(is_saved && scene[1].shapes[0].form == FORM_CIRCLE && memcmp(p, scene[1].curves[0].parameters, sizeof(Curve::parameters)) == 0, "a circle is not read as it was written");
+        sceneAddEllipse(scene, SHAPE_OBSTACLE, 0, {0.0, 0.0}, 0.4, 0.1, 30.0);
+        check(sceneIsEllipse(scene, 1), "an ellipse is not recognized");
+        sceneTurnIntoCircle(scene, 1);
+        check(fabs(scene->curves[1].parameters[2] - 0.2) < 1e-12 && sceneValidate(scene, error, sizeof(error)), "an ellipse is not turned into a circle");
+    }
+
+    // Alignments
+    {
+        printf("\nalignments\n");
+        Scene* scene = memoryArenaPushArray<Scene>(&arena, 1);
+        // Angles and distances, everywhere around two points
+        double max_error = 0.0;
+        uint32_t random = 1;
+        for (int i = 0; i < 1000; i++) {
+            double r[6];
+            for (double& value : r) {
+                random = random * 1664525u + 1013904223u;
+                value = (random >> 8) / 16777216.0;
+            }
+            const Vector2 a = {r[0], r[1]}, b = {r[2] - 1.0, r[3]};
+            const double angle = i % 10 == 0 ? 180.0 : 1.0 + 178.0 * r[4], proportion = i % 7 == 0 ? 1.0 : 0.3 + 3.0 * r[5];
+            const bool is_left = i % 2;
+            const Vector2 p = alignmentPosition(a, b, angle, proportion, is_left);
+            const double side = (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+            max_error = fmax(max_error, fabs(alignmentAngle(a, b, p) - angle));
+            max_error = fmax(max_error, fabs(hypot(p.x - a.x, p.y - a.y) / hypot(p.x - b.x, p.y - b.y) - proportion));
+            if (angle < 179.0) check((side > 0.0) == is_left, "wrong side");
+        }
+        printf("max error of angles and proportions %.1e\n", max_error);
+        check(max_error < 1e-7, "wrong angle or proportion");
+
+        // Two mirrors, one of them turned and out of place
+        sceneAddBoundaryCondition(scene, {BOUNDARY_NEUMANN, 0.0, 0.0, 0.0, 0.0, "wall"});
+        for (int i = 0; i < 2; i++) {
+            sceneBeginShape(scene, SHAPE_OBSTACLE);
+            sceneAddCurve(scene, 0, curveParabolaArc({-0.5, 0.0}, -90.0, 1.25, -0.4, 0.4));
+            sceneAddCurve(scene, 0, curveLine({-0.3, -0.4}, {-0.3, 0.4}));
+            sceneJoinCurves(scene, i, 0);
+        }
+        sceneRotateAndScaleItems(scene, {3, 0}, {0.0, 0.0}, 20.0, 1.0);
+        AlignmentFrame first = alignmentFrame(scene, {1, 0});
+        check(first.is_mirror && fabs(first.axes[0] - 20.0) < 1e-12 && fabs(hypot(first.points[1].x - first.points[0].x, first.points[1].y - first.points[0].y) - 0.2) < 1e-12, "wrong axis or focus of a mirror");
+        sceneRotateAndScaleItems(scene, {2, 0}, first.points[0], 130.0, 1.5);
+        sceneTranslateItems(scene, {2, 0}, {0.9, 0.4});
+        const SceneItems references[2] = {{1, 0}, {4, 0}};
+        AlignmentGuides guides;
+        alignmentSnap(scene, {2, 0}, references, 1, true, 0.2, &guides);
+        AlignmentFrame second = alignmentFrame(scene, {2, 0});
+        const Vector2 between = {second.points[0].x - first.points[0].x, second.points[0].y - first.points[0].y};
+        const double axis_x = cos(first.axes[0] * M_PI / 180.0), axis_y = sin(first.axes[0] * M_PI / 180.0);
+        check(fabs(axis_x * between.y - axis_y * between.x) < 1e-12 && fabs(fabs(remainder(second.axes[0] - first.axes[0], 360.0)) - 180.0) < 1e-9, "the mirrors are not face to face in one axis");
+        // Near its focus they share it
+        sceneTranslateItems(scene, {2, 0}, {first.points[1].x - second.points[1].x + 0.03, first.points[1].y - second.points[1].y});
+        alignmentSnap(scene, {2, 0}, references, 1, true, 0.1, &guides);
+        second = alignmentFrame(scene, {2, 0});
+        check(guides.has_point && hypot(first.points[1].x - second.points[1].x, first.points[1].y - second.points[1].y) < 1e-12, "the mirrors don't share the focus");
+
+        // A flat side between two circles, and two lines without references
+        scene->shape_count = scene->curve_count = 0;
+        sceneAddCircle(scene, SHAPE_OBSTACLE, 0, {-0.5, 0.1}, 0.1);
+        sceneAddRectangle(scene, SHAPE_OBSTACLE, 0, {{0.02, -0.41}, 0.5, 0.1, 25.0});
+        sceneAddCircle(scene, SHAPE_OBSTACLE, 0, {0.5, 0.1}, 0.1);
+        alignmentSnap(scene, {2, 0}, references, 2, true, 0.05, &guides);
+        Rectangle rectangle = sceneGetRectangle(scene, 1);
+        check(fabs(rectangle.center.x) < 1e-12 && fabs(rectangle.center.y + 0.4) < 1e-12 && fabs(rectangle.rotation) < 1e-9 && fabs(guides.angle - 90.0) < 1e-9 && guides.is_same_distance, "the angle is not 90 degrees");
+        sceneSetRectangle(scene, 1, {{0.51, -0.02}, 0.3, 0.2, 0.0});
+        alignmentSnap(scene, {2, 0}, nullptr, 0, true, 0.05, &guides);
+        rectangle = sceneGetRectangle(scene, 1);
+        check(guides.line_count == 2 && fabs(rectangle.center.x - 0.5) < 1e-12 && fabs(rectangle.center.y) < 1e-12, "it is not aligned with two things");
+        sceneSetRectangle(scene, 1, {{0.3, -0.3}, 0.3, 0.2, 10.0});
+        alignmentSnap(scene, {2, 0}, nullptr, 0, true, 0.05, &guides);
+        check(guides.line_count == 0 && !guides.has_point && fabs(sceneGetRectangle(scene, 1).center.x - 0.3) < 1e-12, "it moves without anything near");
+    }
+
+    // Copies between scenes
+    {
+        printf("\ncopies between scenes\n");
+        Scene* scenes = memoryArenaPushArray<Scene>(&arena, 3);
+        Scene *from = &scenes[0], *copy = &scenes[1], *to = &scenes[2];
+        const char* names[] = {"a", "b", "c", "d"};
+        for (int i = 0; i < 4; i++) sceneAddBoundaryCondition(from, {BOUNDARY_DIRICHLET, (double)i, 0.0, 0.0, 0.0, {names[i][0]}});
+        sceneAddEllipse(from, SHAPE_OBSTACLE, 0, {0.0, 0.0}, 0.1, 0.1, 0.0);
+        sceneAddRectangle(from, SHAPE_CONTAINER, 1, {{0.3, 0.0}, 0.2, 0.1, 0.0});
+        sceneAddEllipse(from, SHAPE_OBSTACLE, 2, {-0.5, 0.0}, 0.1, 0.1, 0.0);
+        sceneAddPulse(from, {0.1, 0.5}, 0.1, 2.0);
+        // In the other scene c exists in another position, and b is periodic
+        sceneAddBoundaryCondition(to, {BOUNDARY_NEUMANN, 7.0, 0.0, 0.0, 0.0, "c"});
+        sceneAddBoundaryCondition(to, {BOUNDARY_PERIODIC, 0.0, 0.0, 0.0, 0.0, "b"});
+        sceneAddEllipse(to, SHAPE_OBSTACLE, 0, {0.0, 0.0}, 0.3, 0.3, 0.0);
+        SceneItems pasted;
+        sceneCopyItems(copy, from, {6, 1});
+        check(copy->shape_count == 2 && copy->pulse_count == 1, "the copy doesn't have what was asked for");
+        check(scenePasteItems(to, copy, {0.1, -0.2}, &pasted) && pasted.shapes == 6 && pasted.pulses == 1, "it can't be pasted");
+        check(to->boundary_condition_count == 3 && strcmp(to->boundary_conditions[2].name, "b_2") == 0 && to->boundary_conditions[2].offset == 1.0, "wrong new boundaries");
+        check(to->curves[to->shapes[1].first_curve].boundary_condition == 2 && to->curves[to->shapes[2].first_curve].boundary_condition == 0, "wrong boundary of a copy");
+        Rectangle rectangle = sceneGetRectangle(to, 1);
+        check(to->shapes[1].form == FORM_RECTANGLE && to->shapes[1].type == SHAPE_CONTAINER && fabs(rectangle.center.x - 0.4) + fabs(rectangle.center.y + 0.2) < 1e-12, "wrong copy of a shape");
+        check(fabs(to->pulses[0].center.x - 0.2) + fabs(to->pulses[0].center.y - 0.3) < 1e-12, "wrong copy of a pulse");
+        sceneRemoveItems(to, pasted);
+        check(to->shape_count == 1 && to->curve_count == 1 && to->pulse_count == 0, "wrong items removed");
+        while (to->pulse_count < MAX_PULSES) sceneAddPulse(to, {0.0, 0.0}, 0.1, 1.0);
+        check(!scenePasteItems(to, copy, {0.0, 0.0}, &pasted) && to->shape_count == 1 && to->boundary_condition_count == 3, "it changes a scene without space");
     }
 
     printf(failure_count ? "\n%d checks failed\n" : "\nall checks passed\n", failure_count);

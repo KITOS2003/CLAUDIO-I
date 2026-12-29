@@ -16,6 +16,7 @@
 #include <GLFW/glfw3.h>
 
 // Unity build
+#include "alignment.cpp"
 #include "base.cpp"
 #include "block_allocator.cpp"
 #include "camera.cpp"

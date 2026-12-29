@@ -62,20 +62,24 @@ static int intersectLine(const EdgeBuckets* buckets, int fixed_axis, double fixe
     }
 
     int windings[MAX_SHAPES] = {};
-    int solid_count = 0;
-    for (int i = 0; i < buckets->scene->shape_count; i++) solid_count += buckets->scene->shapes[i].type == SHAPE_CONTAINER;
-    *starts_solid = solid_count > 0;
+    // The fluid is inside of any container, if there are, and outside of every obstacle
+    int obstacles_inside = 0, containers_inside = 0;
+    bool has_containers = false;
+    for (int i = 0; i < buckets->scene->shape_count; i++) has_containers = has_containers || buckets->scene->shapes[i].type == SHAPE_CONTAINER;
+    bool is_solid = has_containers;
+    *starts_solid = is_solid;
 
     int transition_count = 0;
     for (int i = 0; i < crossing_count; i++) {
         const LineCrossing* crossing = &crossings[i];
-        bool is_container = buckets->scene->shapes[crossing->shape].type == SHAPE_CONTAINER;
-        bool was_solid = solid_count > 0;
-        solid_count -= (windings[crossing->shape] != 0) != is_container;
+        int* inside_count = buckets->scene->shapes[crossing->shape].type == SHAPE_CONTAINER ? &containers_inside : &obstacles_inside;
+        *inside_count -= windings[crossing->shape] != 0;
         windings[crossing->shape] += crossing->winding;
-        solid_count += (windings[crossing->shape] != 0) != is_container;
-        if (was_solid == (solid_count > 0)) continue;
-        transitions[transition_count++] = {crossing->position, crossing->boundary_condition, solid_count > 0};
+        *inside_count += windings[crossing->shape] != 0;
+        bool was_solid = is_solid;
+        is_solid = obstacles_inside > 0 || (has_containers && containers_inside == 0);
+        if (was_solid == is_solid) continue;
+        transitions[transition_count++] = {crossing->position, crossing->boundary_condition, is_solid};
     }
     return transition_count;
 }

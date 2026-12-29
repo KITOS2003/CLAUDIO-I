@@ -11,6 +11,7 @@
 
 static const char* const BOUNDARY_TYPE_KEYWORDS[] = {"dirichlet", "neumann", "absorbing", "periodic"}; // indexed by BoundaryType
 static const char* const SHAPE_TYPE_KEYWORDS[] = {"obstacle", "container"};                            // indexed by ShapeType
+static const char* const SHAPE_FORM_KEYWORDS[] = {"", "rectangle", "circle"}; // by ShapeForm
 
 // The numbers of a curve are its parameters and then, if it has one, its range
 struct CurveFormat {
@@ -105,7 +106,7 @@ bool sceneFileLoad(Scene* scene, const char* path, MemoryArena* scratch, char* e
             name_count = 4;
             first_number = 5;
         } else if (strcmp(keyword, "shape") == 0) {
-            first_number = 2;
+            first_number = word_count == 3 ? 3 : 2;
         } else {
             snprintf(message, sizeof(message), "unknown statement '%.60s'", keyword);
             continue;
@@ -193,9 +194,15 @@ bool sceneFileLoad(Scene* scene, const char* path, MemoryArena* scratch, char* e
             for (int i = 0; i < (int)ARRAY_COUNT(SHAPE_TYPE_KEYWORDS); i++) {
                 if (strcmp(words[1], SHAPE_TYPE_KEYWORDS[i]) == 0) type = i;
             }
+            int form = FORM_FREE;
+            for (int i = FORM_RECTANGLE; i < (int)ARRAY_COUNT(SHAPE_FORM_KEYWORDS) && word_count == 3; i++) {
+                if (strcmp(words[2], SHAPE_FORM_KEYWORDS[i]) == 0) form = i;
+            }
             if (type < 0) snprintf(message, sizeof(message), "'%.60s' is not a type of shape", words[1]);
+            else if (word_count == 3 && form == FORM_FREE) snprintf(message, sizeof(message), "'%.60s' is not a form of shape", words[2]);
             else if (loaded->shape_count == MAX_SHAPES) snprintf(message, sizeof(message), "there are more than %d shapes", MAX_SHAPES);
             else sceneBeginShape(loaded, (ShapeType)type);
+            if (!message[0]) loaded->shapes[loaded->shape_count - 1].form = (ShapeForm)form;
         }
     }
 
@@ -266,7 +273,7 @@ bool sceneFileSave(const Scene* scene, const char* path, char* error, size_t err
     }
     for (int i = 0; i < scene->shape_count; i++) {
         const Shape* shape = &scene->shapes[i];
-        fprintf(file, "\nshape %s\n", SHAPE_TYPE_KEYWORDS[shape->type]);
+        fprintf(file, "\nshape %s%s%s\n", SHAPE_TYPE_KEYWORDS[shape->type], shape->form == FORM_FREE ? "" : " ", SHAPE_FORM_KEYWORDS[shape->form]);
         for (int j = 0; j < shape->curve_count; j++) {
             const Curve* curve = &scene->curves[shape->first_curve + j];
             const CurveFormat* format = &CURVE_FORMATS[curve->type];

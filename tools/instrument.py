@@ -29,9 +29,9 @@ m = read(source + "/main.cpp")
 
 if adds_checks:
     a = "void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* window) {\n"
-    u = once(u, a, "static void testInput(Interface*, GLFWwindow*);\nstatic void testInput2(Interface*);\n" + a)
+    u = once(u, a, "static void testInput(Interface*, GLFWwindow*);\nstatic void testInput2(Interface*);\nstatic void testInput3(Interface*);\nstatic void testInput4(Interface*);\nstatic void testInput5(Interface*);\n" + a)
     a = "    ImGui_ImplGlfw_NewFrame();\n"
-    u = once(u, a, a + '    if (getenv("T2")) testInput2(interface); else testInput(interface, window);\n')
+    u = once(u, a, a + '    if (getenv("T2")) testInput2(interface); else if (getenv("T3")) testInput3(interface); else if (getenv("T4")) testInput4(interface); else if (getenv("T5")) testInput5(interface); else testInput(interface, window);\n')
     u = "#include <stdlib.h>\n" + u + "\n" + read(tools + "/editor_checks.inc")
     write("renderer.cpp", r); write("interface.cpp", u); write("main.cpp", m)
     sys.exit()
@@ -47,7 +47,7 @@ r = once(r, "float* rendererBeginFrame(Renderer* renderer) {", "static bool capt
 r = once(r, "    // Some window systems never report the swapchain", queries + "    // Some window systems never report the swapchain")
 a='    vulkanCheck(vkBeginCommandBuffer(commands, &begin_info), "vkBeginCommandBuffer");\n'
 r=once(r,a,a+'    vkCmdResetQueryPool(commands, gpu_queries, renderer->frame_index * 4, 4); vkCmdWriteTimestamp2(commands, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, gpu_queries, renderer->frame_index * 4); gpu_used[renderer->frame_index] = true;\n')
-r=once(r,'        ImGui_ImplVulkan_RenderDrawData(','        vkCmdWriteTimestamp2(commands, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, gpu_queries, renderer->frame_index * 4 + 1);\n        if (!capture_now) ImGui_ImplVulkan_RenderDrawData(')
+r=once(r,'        ImGui_ImplVulkan_RenderDrawData(','        vkCmdWriteTimestamp2(commands, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, gpu_queries, renderer->frame_index * 4 + 1);\n        if (!capture_now || getenv("CAPTURE_UI")) ImGui_ImplVulkan_RenderDrawData(')
 r=once(r,'    vulkanCheck(vkEndCommandBuffer(commands)','''    vkCmdWriteTimestamp2(commands, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, gpu_queries, renderer->frame_index * 4 + 2);
     static VkBuffer cb; static VkDeviceMemory cm;
     if (capture_now) {
@@ -98,7 +98,12 @@ m = once(m, "        pool->pins_threads = interface->pins_threads;\n", "        
 m = once(m, "                pending_time -= wanted_steps", "                steps_total += step_count;\n                pending_time -= wanted_steps")
 m = once(m, "        float* amplitudes = rendererBeginFrame(renderer);\n", '''        { static const char* path = getenv("CAPTURE"); static int frame; if (path) {
             double until = atof(getenv("UNTIL")); interface->is_paused = true; interface->orbit_enabled = false;
-            if (++frame == 3) { while (simulation->time < until) simulationAdvance(simulation, pool, interface->thread_count, simulation->time_step, 50, INFINITY); capture_now = true; capture_path = path; } } }
+            if (getenv("SELECT")) { bool all = !strcmp(getenv("SELECT"), "all"); interface->selection = all ? SELECTION_GROUP : SELECTION_SHAPE; interface->selected_index = all ? 0 : atoi(getenv("SELECT")); interface->group = {~0ull >> (64 - interface->scene->shape_count), 0}; }
+            if (getenv("REFERENCES")) { int first, second; int count = sscanf(getenv("REFERENCES"), "%d,%d", &first, &second); interface->references[0] = {1ull << first, 0}; if (count == 2) interface->references[1] = {1ull << second, 0}; interface->reference_count = count;
+                interface->aligned_items = {1ull << interface->selected_index, 0}; interface->aligned_shape_count = interface->scene->shape_count; interface->aligned_pulse_count = interface->scene->pulse_count; }
+            float menu_x, menu_y; bool has_menu = getenv("MENU") && sscanf(getenv("MENU"), "%f,%f", &menu_x, &menu_y) == 2; ImGuiIO* io = &ImGui::GetIO();
+            if (has_menu && frame == 2) io->AddMousePosEvent(menu_x, menu_y); if (has_menu && frame == 4) io->AddMouseButtonEvent(1, true); if (has_menu && frame == 6) io->AddMouseButtonEvent(1, false);
+            if (++frame == (has_menu ? 14 : 3)) { while (simulation->time < until) simulationAdvance(simulation, pool, interface->thread_count, simulation->time_step, 50, INFINITY); capture_now = true; capture_path = path; } } }
         PART(2)
         float* amplitudes = rendererBeginFrame(renderer);
         PART(3)

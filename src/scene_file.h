@@ -10,7 +10,7 @@
 //   boundary <name> dirichlet|neumann|absorbing|periodic [offset amplitude angular_frequency phase]
 //   edges <left> <right> <bottom> <top>                  names of boundaries
 //   pulse <x> <y> <radius> <height>
-//   shape obstacle|container                             followed by its curves:
+//   shape obstacle|container [rectangle|circle]          followed by its curves:
 //     line      <boundary> <x0> <y0> <x1> <y1>
 //     quadratic <boundary> <x0> <y0> ... <x2> <y2>       Bezier control points
 //     cubic     <boundary> <x0> <y0> ... <x3> <y3>       Bezier control points
@@ -19,6 +19,9 @@
 //
 // Boundaries must appear before being used. Every curve of a shape has to start
 // where the previous one ends, and the last one has to end where the first starts.
+// Inside of an obstacle there is no wave, and outside of the containers neither.
+// With "rectangle" they are four lines that the editor keeps as a rectangle, and
+// with "circle" a whole ellipse with equal radii that it keeps as a circle.
 
 const int MAX_PATH_LENGTH = 1024;
 const int MAX_LISTED_SCENES = 256;
