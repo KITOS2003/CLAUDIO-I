@@ -189,6 +189,7 @@ enum Quantity {
     QUANTITY_AVERAGE_AMPLITUDE, // of the oscillation: the square root of the intensity
     QUANTITY_INTENSITY,         // twice the average of the square of the displacement
     QUANTITY_ENERGY,            // density of energy, relative to the density outside of the lenses
+    QUANTITY_ENERGY_FLOW,       // energy that crosses each unit of length per unit of time, on average
     QUANTITY_COUNT,
 };
 
@@ -223,9 +224,15 @@ float simulationWriteVertices(const Simulation* simulation, ThreadPool* pool, in
 // and in vertices. Returns how many there are, never more than boundary_point_count.
 int simulationBoundaryVertices(const Simulation* simulation, MemoryArena* scratch, int vertices_per_side, int* vertices, Vector2* offsets);
 
-// The same as simulationWriteVertices for any quantity but the wave. averages has the average of the square of the
+// The same as simulationWriteVertices for the averages and the energy. averages has the average of the square of the
 // displacement in each vertex, and before using it the current one is added with
 // average_weight, from 0 to 1 (then the previous ones are not read). For the energy it is
 // only a copy of the result.
 float simulationWriteQuantity(const Simulation* simulation, ThreadPool* pool, int thread_count, Quantity quantity, float* averages, float average_weight,
                               float* vertices, int vertices_per_side, float solid_value);
+// Energy flow of every vertex, with its x and y components together. The current one is added to
+// flows like in the averages of simulationWriteQuantity. What the solid covers counts as no flow, so the
+// integral of the flow along a line is all the energy that crosses it. Unless vertices is null, it
+// also writes there how strong the flow is, and returns the maximum.
+float simulationAverageFlow(const Simulation* simulation, ThreadPool* pool, int thread_count, float* flows, float average_weight,
+                            float* vertices, int vertices_per_side, float solid_value);

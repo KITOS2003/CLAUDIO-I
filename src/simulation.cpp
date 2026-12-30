@@ -1725,6 +1725,110 @@ float simulationWriteQuantity(const Simulation* simulation, ThreadPool* pool, in
     return max_value;
 }
 
+struct AverageFlowTask {
+    const Simulation* simulation;
+    float* flows;
+    float average_weight;
+    float* vertices;
+    int vertices_per_side;
+    float solid_value;
+    float max_values[MAX_THREADS];
+};
+
+static void averageFlowTask(ThreadPool*, int thread_index, int thread_count, void* data) {
+    AverageFlowTask* task = (AverageFlowTask*)data;
+    const Simulation* simulation = task->simulation;
+    const int vertices_per_side = task->vertices_per_side, n = simulation->cells_per_side, stride = simulation->stride;
+    const int cells_per_vertex = n / vertices_per_side, first_column = simulation->first_column;
+    const int first_row = vertices_per_side * thread_index / thread_count, last_row = vertices_per_side * (thread_index + 1) / thread_count;
+    const float cells_in_vertex = (float)(cells_per_vertex * cells_per_vertex);
+    float max_value = 0.0f;
+    float flows_x[MAX_CELLS_PER_SIDE + 2], flows_y[MAX_CELLS_PER_SIDE + 2], sums_x[MAX_CELLS_PER_SIDE], sums_y[MAX_CELLS_PER_SIDE];
+    int counts[MAX_CELLS_PER_SIDE];
+    for (int row = first_row; row < last_row; row++) {
+        memset(sums_x, 0, vertices_per_side * sizeof(float));
+        memset(sums_y, 0, vertices_per_side * sizeof(float));
+        memset(counts, 0, vertices_per_side * sizeof(int));
+        for (int domain_row = row * cells_per_vertex + 1; domain_row <= (row + 1) * cells_per_vertex; domain_row++) {
+            const int grid_row = domain_row + simulation->first_row, first_cell = grid_row * stride + first_column; // the columns start at 1
+            const int lower_row = simulation->is_periodic[1] && grid_row == 1 ? n : grid_row - 1;
+            const int upper_row = simulation->is_periodic[1] && grid_row == n ? 1 : grid_row + 1;
+            const int before_first = simulation->is_periodic[0] ? n : 0, after_last = simulation->is_periodic[0] ? 1 : n + 1;
+            const int lower = (lower_row - grid_row) * stride, upper = (upper_row - grid_row) * stride;
+            const Real *u = simulation->fields.displacement + first_cell, *v = simulation->fields.velocity + first_cell;
+            const double* mass = simulation->mass + first_cell;
+            memset(flows_x, 0, (n + 2) * sizeof(float));
+            memset(flows_y, 0, (n + 2) * sizeof(float));
+            // With the energy of simulationWriteQuantity, a cell gives k * (u - u') * (v + v') / 2 to each neighbor,
+            // where k is the coefficient of the flux by the mass. Half of the way is in each cell
+            for (int j = simulation->row_first_run[grid_row]; j < simulation->row_first_run[grid_row + 1]; j++) {
+                const RegularRun* run = &simulation->regular_runs[j];
+                const int first = run->first_cell - first_cell, last = first + run->cell_count - 1;
+                const float factor = (float)(0.25 * simulation->cell_size * mass[first] * run->coefficient);
+                for (int i = first; i <= last; i++) {
+                    flows_x[i] = factor * (float)((u[i] - u[i + 1]) * (v[i] + v[i + 1]) - (u[i] - u[i - 1]) * (v[i] + v[i - 1]));
+                    flows_y[i] = factor * (float)((u[i] - u[i + upper]) * (v[i] + v[i + upper]) - (u[i] - u[i + lower]) * (v[i] + v[i + lower]));
+                }
+                // The ones with a neighbor at the other side of the domain
+                for (int i = 1; i <= n && simulation->is_periodic[0]; i += n - 1) {
+                    if (i < first || i > last) continue;
+                    const int left = i > 1 ? i - 1 : before_first, right = i < n ? i + 1 : after_last;
+                    flows_x[i] = factor * (float)((u[i] - u[right]) * (v[i] + v[right]) - (u[i] - u[left]) * (v[i] + v[left]));
+                }
+            }
+            for (int j = simulation->row_first_irregular[grid_row]; j < simulation->row_first_irregular[grid_row + 1]; j++) {
+                const IrregularCell* irregular = &simulation->irregular_cells[j];
+                const int i = irregular->cell - first_cell;
+                const int left = i > 1 ? i - 1 : before_first, right = i < n ? i + 1 : after_last;
+                const int neighbors[4] = {left, right, i + lower, i + upper}, corners[4] = {left + lower, right + lower, left + upper, right + upper};
+                double powers[4], corner_powers[4];
+                for (int k = 0; k < 4; k++) {
+                    powers[k] = irregular->neighbor_coefficients[k] * (u[i] - u[neighbors[k]]) * (v[i] + v[neighbors[k]]);
+                    corner_powers[k] = irregular->corner_coefficients[k] * (u[i] - u[corners[k]]) * (v[i] + v[corners[k]]);
+                }
+                const double factor = 0.25 * simulation->cell_size * mass[i];
+                flows_x[i] = (float)(factor * (powers[1] - powers[0] + corner_powers[1] + corner_powers[3] - corner_powers[0] - corner_powers[2]));
+                flows_y[i] = (float)(factor * (powers[3] - powers[2] + corner_powers[2] + corner_powers[3] - corner_powers[0] - corner_powers[1]));
+            }
+            const uint8_t* has_fluid = simulation->has_fluid + first_cell;
+            const uint8_t* center_is_solid = simulation->center_is_solid + first_cell;
+            for (int column = 0, i = 1; column < vertices_per_side; column++) {
+                for (int j = 0; j < cells_per_vertex; j++, i++) {
+                    sums_x[column] += flows_x[i];
+                    sums_y[column] += flows_y[i];
+                    counts[column] += has_fluid[i] && !center_is_solid[i];
+                }
+            }
+        }
+        float* flows = task->flows + 2 * (size_t)row * vertices_per_side;
+        float* vertices = task->vertices ? task->vertices + (size_t)row * vertices_per_side : nullptr;
+        for (int column = 0; column < vertices_per_side; column++) {
+            float x = sums_x[column] / cells_in_vertex, y = sums_y[column] / cells_in_vertex;
+            if (task->average_weight < 1.0f) {
+                x = flows[2 * column] + task->average_weight * (x - flows[2 * column]);
+                y = flows[2 * column + 1] + task->average_weight * (y - flows[2 * column + 1]);
+            }
+            flows[2 * column] = x;
+            flows[2 * column + 1] = y;
+            if (!vertices) continue;
+            const bool is_solid = 2 * counts[column] < cells_per_vertex * cells_per_vertex;
+            const float strength = sqrtf(x * x + y * y);
+            vertices[column] = is_solid ? task->solid_value : strength;
+            if (!is_solid && strength > max_value) max_value = strength;
+        }
+    }
+    task->max_values[thread_index] = max_value;
+}
+
+float simulationAverageFlow(const Simulation* simulation, ThreadPool* pool, int thread_count, float* flows, float average_weight,
+                            float* vertices, int vertices_per_side, float solid_value) {
+    AverageFlowTask task = {simulation, flows, average_weight, vertices, vertices_per_side, solid_value, {}};
+    threadPoolRun(pool, thread_count, averageFlowTask, &task);
+    float max_value = 0.0f;
+    for (float value : task.max_values) max_value = fmaxf(max_value, value);
+    return max_value;
+}
+
 int simulationBoundaryVertices(const Simulation* simulation, MemoryArena* scratch, int vertices_per_side, int* vertices, Vector2* offsets) {
     const size_t scratch_start = scratch->used;
     const int cells_per_vertex = simulation->cells_per_side / vertices_per_side;

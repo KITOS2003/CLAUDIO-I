@@ -83,12 +83,17 @@ if "simulationWriteQuantity" in m:
     visualization = r'''            if (getenv("PALETTE")) interface->settings.palette = atoi(getenv("PALETTE"));
             if (getenv("MEASURES") && frame == 0) { interface->probe_count = 2; interface->probes[0] = {-0.3, 0.2}; interface->probes[1] = {0.2, -0.6}; interface->has_profile = true; interface->profile_ends[0] = {-0.9, 0.6}; interface->profile_ends[1] = {0.9, -0.1}; }
             if (getenv("PROFILE") && frame == 0) { Vector2* ends = interface->profile_ends; interface->has_profile = sscanf(getenv("PROFILE"), "%lf,%lf,%lf,%lf", &ends[0].x, &ends[0].y, &ends[1].x, &ends[1].y) == 4; }
+            if (getenv("ARROWS")) interface->flow_arrows_enabled = true;
             if (getenv("BOOST")) interface->weak_wave_boost = atof(getenv("BOOST"));
             if (getenv("AUTOMATIC")) interface->automatic_range = true;
 '''
     quantities = r'''          { static bool is_set; if (getenv("QUANTITY") && !is_set) { is_set = true; interface->quantity = (Quantity)atoi(getenv("QUANTITY")); interface->automatic_range = true; interface->settings.amplitude_range = 0; } }
 '''
-    advance = r'''while (simulation->time < until) { simulationAdvance(simulation, pool, interface->thread_count, simulation->time_step, getenv("QUANTITY") || getenv("MEASURES") ? 6 : 50, INFINITY); interfaceSampleProbes(interface); static float weight_start = simulation->time, last = simulation->time; if (getenv("QUANTITY")) { simulationWriteQuantity(simulation, pool, interface->thread_count, interface->quantity, averages, fminf(1.0f, last > weight_start ? (simulation->time - last) / fminf(simulation->time - weight_start, 1.0f) : 1.0f), renderer->frames[0].amplitudes, interface->settings.grid_size, SOLID_AMPLITUDE); last = average_last_time = simulation->time; } }'''
+    advance = r'''while (simulation->time < until) { simulationAdvance(simulation, pool, interface->thread_count, simulation->time_step, getenv("QUANTITY") || getenv("ARROWS") || getenv("PROFILE") || getenv("MEASURES") ? 6 : 50, INFINITY); interfaceSampleProbes(interface); static float weight_start = simulation->time, last = simulation->time; FLOW if (getenv("QUANTITY") && atoi(getenv("QUANTITY")) < 4) { simulationWriteQuantity(simulation, pool, interface->thread_count, interface->quantity, averages, fminf(1.0f, last > weight_start ? (simulation->time - last) / fminf(simulation->time - weight_start, 1.0f) : 1.0f), renderer->frames[0].amplitudes, interface->settings.grid_size, SOLID_AMPLITUDE); last = average_last_time = simulation->time; } }'''
+
+flow = r'''{ static double flow_start = simulation->time; if (simulation->time == flow_start || !interface->has_flows) flow_start = simulation->time; float weight = simulation->time > flow_start ? fminf(1.0f, (simulation->time - flow_last_time) / fmin(simulation->time - flow_start, interface->averaging_time)) : 1.0f;
+            if (getenv("ARROWS") || getenv("PROFILE") || getenv("MEASURES") || getenv("QUANTITY")) { simulationAverageFlow(simulation, pool, interface->thread_count, flows, weight, nullptr, interface->settings.grid_size, 0.0f); interface->has_flows = true; flow_start_time = flow_start; flow_last_time = simulation->time; } }'''
+advance = advance.replace("FLOW", flow if "simulationAverageFlow" in m else "")
 
 # Main loop: time of each part of the frame. See frame_times.sh for the variables
 i = m.index("\n", m.rindex("#include")) + 1

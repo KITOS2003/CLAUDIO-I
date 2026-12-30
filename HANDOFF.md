@@ -203,8 +203,13 @@ Visualization update, 2026-12-30
   decreases slowly
 - `Quantity` in `src/simulation.h`: waves, average amplitude, average intensity and energy. The averages are
   taken once per frame and only while they are shown, the steps don't change. Each quantity keeps
-  its own color range. The energy is the discrete one of the tests, half of each flux for each cell. The
-  energy flow was proposed and is not done
+  its own color range. The energy is the discrete one of the tests, half of each flux for each cell
+- Energy flow (`simulationAverageFlow`): what each cell gives to its neighbors in the discrete equations, so the
+  power is conserved also through lenses and around walls: within 0.3% in the tests, once the average is
+  steady. It has its own average and is only computed while something uses it: the quantity, the
+  arrows or a profile, that shows the power that crosses it. Arrows and power only in 2D. The length of the arrows is
+  the square root of the flow, relative to the strongest one in view. 1.3 ms per frame at 1024 and 5 to 8 at
+  2048 (42 fps). Moving particles were an idea for later
 - Obstacles have exact edges: the vertices of the cells that the boundary crosses are moved to it
   (`BoundaryPoint`), and the distance goes in the mantissa of `SOLID_AMPLITUDE`. In 3D they are
   raised ("Obstacle height"), and the next vertices go to the base of the wall. With 256
@@ -315,7 +320,7 @@ Results must be identical with any number of threads; the tests check it.
 
 ## Check scripts, in `tools`
 
-- `editor_checks.sh`: the editor with scripted mouse and keyboard, 303 checks
+- `editor_checks.sh`: the editor with scripted mouse and keyboard, 308 checks
 - `screenshot.sh NAME [options]`: image of the window with the interface
 - `frame_times.sh [COMMIT]`: time of each part of a frame at 1024 and 2048, 2D and 3D
 - `compare_images.sh COMMIT`: same moments drawn by a commit and by the current source

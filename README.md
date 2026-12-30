@@ -11,7 +11,7 @@ run into: obstacles, mirrors, lenses, gratings, cavities, crystals.
 - Shapes are made of lines, circles, ellipses, parabolas and Bezier curves
 - Boundaries can be Dirichlet (also oscillating), Neumann, absorbing or periodic
 - Lenses with another wave speed, pulses, laser-like beams, and shapes repeated in patterns
-- It can show the waves, their average amplitude or intensity, and their energy, with several palettes
+- It can show the waves, their average amplitude or intensity, their energy and where it flows, with several palettes
 - Probes and profiles plot the waves, and the data, images and frames for videos can be saved
 - It uses all the cores, and AVX2 if the processor has it. With a Ryzen 7 5700U a grid of
   1024 x 1024 runs at 60 fps
@@ -82,7 +82,7 @@ The included scenes are `beats`, `brewster`, `crystal`, `ellipse`, `grating`, `h
 | R | Restart |
 | N | Next scene |
 | Tab | Change between 2D and 3D |
-| V | Show the waves, their average amplitude, their average intensity or their energy |
+| V | Show the waves, their average amplitude, their average intensity, their energy or its flow |
 | C | Next palette |
 | P | Save an image of the view |
 | Wheel, drag | Zoom and move the view in 2D |

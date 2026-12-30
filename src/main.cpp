@@ -101,7 +101,7 @@ int main(int argument_count, char** arguments) {
     int max_vertices_per_side = max_cells_per_side < 2048 ? max_cells_per_side : 2048;
     if (grid_size > max_vertices_per_side) max_vertices_per_side = grid_size;
     const size_t scratch_size = simulationScratchSize(max_cells_per_side);
-    MemoryArena arena = memoryArenaCreateFromSystem(simulationArenaSize(max_cells_per_side, max_thread_count) + scratch_size + (size_t)max_vertices_per_side * max_vertices_per_side * sizeof(float) + 300 * 1024 * 1024);
+    MemoryArena arena = memoryArenaCreateFromSystem(simulationArenaSize(max_cells_per_side, max_thread_count) + scratch_size + 3 * (size_t)max_vertices_per_side * max_vertices_per_side * sizeof(float) + 300 * 1024 * 1024);
     MemoryArena scratch = memoryArenaSplit(&arena, scratch_size);
     ThreadPool* pool = memoryArenaPushArray<ThreadPool>(&arena, 1);
     threadPoolInitialize(pool, &arena, max_thread_count);
@@ -159,11 +159,13 @@ int main(int argument_count, char** arguments) {
     int* boundary_vertices = nullptr;
     float* boundary_amplitudes = nullptr;
     float* averages = memoryArenaPushArrayUncleared<float>(&arena, (size_t)max_vertices_per_side * max_vertices_per_side);
-    double average_start_time = 0.0, average_last_time = 0.0;
+    float* flows = memoryArenaPushArrayUncleared<float>(&arena, 2 * (size_t)max_vertices_per_side * max_vertices_per_side);
+    double average_start_time = 0.0, average_last_time = 0.0, flow_start_time = 0.0, flow_last_time = 0.0;
     Quantity last_quantity = interface->quantity;
     Simulation* simulation = memoryArenaPushArray<Simulation>(&arena, 1);
     interface->simulation = simulation;
     interface->averages = averages;
+    interface->flows = flows;
     const size_t simulation_arena_start = arena.used;
     SimulationStatus* status = &interface->status;
     double pending_time = 0.0; // time that the simulation still has to advance
@@ -250,6 +252,7 @@ int main(int argument_count, char** arguments) {
             outdated_frame_count = MAX_FRAMES_IN_FLIGHT;
         }
         if (interface->should_restart_average) outdated_frame_count = MAX_FRAMES_IN_FLIGHT;
+        const bool restarts_flow = interface->should_restart_average || !interface->has_flows;
 
         float* amplitudes = rendererBeginFrame(renderer);
         if (!amplitudes) {
@@ -258,6 +261,8 @@ int main(int argument_count, char** arguments) {
         }
         if (outdated_frame_count == 0) {
             // This frame already has them
+        } else if (status->is_valid && interface->quantity == QUANTITY_ENERGY_FLOW) {
+            interface->should_restart_average = false; // see below
         } else if (status->is_valid && interface->quantity != QUANTITY_WAVE) {
             // All the time counts the same until the averages have as much as they remember
             float weight = 1.0f;
@@ -275,6 +280,25 @@ int main(int argument_count, char** arguments) {
             interface->should_restart_average = false;
             interface->settings.max_amplitude = 0.0f;
             memset(amplitudes, 0, (size_t)interface->settings.grid_size * interface->settings.grid_size * sizeof(float));
+        }
+        // The flow has its own average, that can start while the other one goes on
+        {
+            const bool is_shown = interface->quantity == QUANTITY_ENERGY_FLOW;
+            const bool is_measured = !interface->is_editing && interface->settings.view_mode == VIEW_MODE_2D && (interface->flow_arrows_enabled || interface->has_profile);
+            const bool is_needed = status->is_valid && (is_shown || is_measured), writes_vertices = is_shown && outdated_frame_count > 0;
+            if (is_needed && (restarts_flow || simulation->time > flow_last_time || writes_vertices)) {
+                float weight = 1.0f;
+                if (restarts_flow) flow_start_time = simulation->time;
+                else if (simulation->time > flow_last_time) weight = (float)((simulation->time - flow_last_time) / fmin(simulation->time - flow_start_time, interface->averaging_time));
+                else weight = 0.0f;
+                flow_last_time = simulation->time;
+                const float max_strength = simulationAverageFlow(simulation, pool, interface->thread_count, flows, fminf(weight, 1.0f),
+                    writes_vertices ? amplitudes : nullptr, (int)interface->settings.grid_size, SOLID_AMPLITUDE);
+                if (writes_vertices) interface->settings.max_amplitude = max_strength;
+                // What uses them is drawn in the next frame
+                if (restarts_flow) last_change_time = glfwGetTime();
+            }
+            interface->has_flows = is_needed;
         }
         if (outdated_frame_count > 0) {
             for (int i = 0; i < boundary_vertex_count; i++) amplitudes[boundary_vertices[i]] = boundary_amplitudes[i];

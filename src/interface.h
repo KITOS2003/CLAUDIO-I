@@ -115,6 +115,9 @@ struct Interface {
     // Of the main program, only read to know the height of the waves
     const Simulation* simulation;
     const float* averages;
+    const float* flows; // see simulationAverageFlow
+    bool has_flows; // they are only computed when something uses them
+    bool flow_arrows_enabled;
     bool orbit_enabled;
     Quantity quantity; // what is shown
     double averaging_time; // simulated time that the averages remember

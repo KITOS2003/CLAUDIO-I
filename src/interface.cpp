@@ -128,7 +128,7 @@ static void setCondition(Scene* scene, uint64_t shapes, int condition) {
     }
 }
 
-static const char* const QUANTITY_NAMES[] = {"Waves", "Average amplitude", "Average intensity", "Energy"};
+static const char* const QUANTITY_NAMES[] = {"Waves", "Average amplitude", "Average intensity", "Energy", "Energy flow"};
 static const char* const PALETTE_NAMES[] = {"Blue and red", "Ice and fire", "Purple and green", "Gray"};
 #define PALETTE_COLOR(red, green, blue) {red, green, blue}
 static const float PALETTE_COLORS[][3] = {
@@ -283,10 +283,41 @@ static float shownValue(const Interface* interface, Quantity quantity, double x,
     if (quantity == QUANTITY_WAVE) return (float)simulation->fields.displacement[cell];
     const int vertices_per_side = (int)interface->settings.grid_size;
     const int vertex_column = (int)((x + 1.0) * 0.5 * vertices_per_side), vertex_row = (int)((y + 1.0) * 0.5 * vertices_per_side);
+    if (quantity == QUANTITY_ENERGY_FLOW) {
+        const float* flow = interface->flows + 2 * ((size_t)vertex_row * vertices_per_side + vertex_column);
+        return interface->has_flows ? hypotf(flow[0], flow[1]) : NAN;
+    }
     float value = interface->averages[(size_t)vertex_row * vertices_per_side + vertex_column];
     if (quantity == QUANTITY_INTENSITY) value *= 2.0f;
     if (quantity == QUANTITY_AVERAGE_AMPLITUDE) value = sqrtf(2.0f * value);
     return value;
+}
+
+// Average flow of energy at any point, between the centers of the vertices
+static Vector2 flowAt(const Interface* interface, double x, double y) {
+    const int vertices_per_side = (int)interface->settings.grid_size;
+    const double column = fmin(fmax((x + 1.0) * 0.5 * vertices_per_side - 0.5, 0.0), vertices_per_side - 1.0);
+    const double row = fmin(fmax((y + 1.0) * 0.5 * vertices_per_side - 0.5, 0.0), vertices_per_side - 1.0);
+    const int left = (int)column, bottom = (int)row, right = left + (left < vertices_per_side - 1), top = bottom + (bottom < vertices_per_side - 1);
+    const float *lower = interface->flows + 2 * (size_t)bottom * vertices_per_side, *upper = interface->flows + 2 * (size_t)top * vertices_per_side;
+    const double s = column - left, t = row - bottom;
+    double values[2];
+    for (int i = 0; i < 2; i++) values[i] = (1.0 - t) * ((1.0 - s) * lower[2 * left + i] + s * lower[2 * right + i]) + t * ((1.0 - s) * upper[2 * left + i] + s * upper[2 * right + i]);
+    return {values[0], values[1]};
+}
+
+// Energy that crosses the profile per unit of time. Positive towards the left of who goes along it
+static double powerAcrossProfile(const Interface* interface) {
+    const Vector2 start = interface->profile_ends[0], along = {interface->profile_ends[1].x - start.x, interface->profile_ends[1].y - start.y};
+    const int sample_count = (int)fmin(hypot(along.x, along.y) * interface->settings.grid_size, 10000.0) + 1; // two in each vertex
+    double power = 0.0;
+    for (int i = 0; i < sample_count; i++) {
+        const double t = (i + 0.5) / sample_count, x = start.x + t * along.x, y = start.y + t * along.y;
+        if (!(fabs(x) < 1.0) || !(fabs(y) < 1.0)) continue;
+        const Vector2 flow = flowAt(interface, x, y);
+        power += (flow.y * along.x - flow.x * along.y) / sample_count;
+    }
+    return power;
 }
 
 // Height of what is drawn in 3D.
@@ -754,7 +785,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         }
         if (ImGui::BeginMenu("Help")) {
             ImGui::TextUnformatted("Space  pause          R  restart          N  next scene\n"
-                                   "Tab  2D / 3D          C  next palette          V  waves, averages or energy\n"
+                                   "Tab  2D / 3D          C  next palette          V  waves, averages, energy or its flow\n"
                                    "Esc  cancel, deselect or quit (not in the editor)\n\n"
                                    "P  save an image of the view, in the directory captures\n\n"
                                    "2D view\n"
@@ -906,7 +937,11 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         settings->view_mode = (ViewMode)view_mode;
         ImGui::Combo("Show", &wanted_quantity, QUANTITY_NAMES, ARRAY_COUNT(QUANTITY_NAMES));
         ImGui::SetItemTooltip("The averages show beams, foci and interference without the oscillation.\nThey start when they are chosen");
-        if (interface->quantity == QUANTITY_AVERAGE_AMPLITUDE || interface->quantity == QUANTITY_INTENSITY) {
+        if (settings->view_mode == VIEW_MODE_2D) {
+            ImGui::Checkbox("Energy flow arrows", &interface->flow_arrows_enabled);
+            ImGui::SetItemTooltip("Where the energy goes, on average, over what is shown.\nTheir length grows like the amplitude of the waves that carry it");
+        }
+        if (interface->has_flows || interface->quantity == QUANTITY_AVERAGE_AMPLITUDE || interface->quantity == QUANTITY_INTENSITY) {
             double min_time = 0.05, max_time = 20.0;
             ImGui::SliderScalar("Averaged time", ImGuiDataType_Double, &interface->averaging_time, &min_time, &max_time, "%.2f", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
             ImGui::SetItemTooltip("Simulated time that they remember");
@@ -930,7 +965,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
 
         ImGui::SeparatorText("Colors");
         ImGui::Combo("Palette", &settings->palette, PALETTE_NAMES, ARRAY_COUNT(PALETTE_NAMES));
-        if (ImGui::SliderFloat("Color range", &settings->amplitude_range, 0.001f, interface->quantity == QUANTITY_ENERGY ? 1e5f : 5.0f, "%.3g", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp)) interface->automatic_range = false;
+        if (ImGui::SliderFloat("Color range", &settings->amplitude_range, 0.001f, interface->quantity == QUANTITY_ENERGY || interface->quantity == QUANTITY_ENERGY_FLOW ? 1e5f : 5.0f, "%.3g", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp)) interface->automatic_range = false;
         ImGui::SetItemTooltip("Amplitude with the most intense color");
         ImGui::SliderFloat("Weak waves", &interface->weak_wave_boost, 1.0f, 100.0f, "x %.3g", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
         ImGui::SetItemTooltip("How much stronger they look, to see them next to strong ones.\nx 1 is a linear scale");
@@ -948,7 +983,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 ImGui::BeginDisabled(i == MEASURE_PROBE && interface->probe_count == MAX_PROBES);
                 if (ImGui::Button(i == MEASURE_PROBE ? "Probe" : "Profile")) interface->measure_tool = is_active ? MEASURE_NONE : (MeasureTool)i;
                 ImGui::EndDisabled();
-                ImGui::SetItemTooltip(i == MEASURE_PROBE ? "Click a point of the view to plot its waves" : "Drag a line in the view to plot what is shown along it");
+                ImGui::SetItemTooltip(i == MEASURE_PROBE ? "Click a point of the view to plot its waves" : "Drag a line in the view to plot what is shown along it,\nand measure the energy that crosses it");
                 if (is_active) ImGui::PopStyleColor();
             }
             ImGui::SameLine();
@@ -2712,12 +2747,66 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         if (scene_without_preview) memcpy(scene, scene_without_preview, sizeof(Scene));
         scratch->used = scratch_start;
         if (!interface->is_editing) {
-            const ImU32 outline = IM_COL32(20, 22, 28, 255);
+            const ImU32 outline = IM_COL32(20, 22, 28, 255), white = IM_COL32(255, 255, 255, 255);
+            if (interface->flow_arrows_enabled && interface->has_flows) {
+                // As dense with any zoom, each one with the average of its square of the domain
+                const int arrows_per_side = (int)fmaxf(roundf(2.0f * pixels_per_unit / 30.0f), 1.0f);
+                const double spacing = 2.0 / arrows_per_side;
+                const int samples_per_side = (int)fmin(ceil((double)settings->grid_size / arrows_per_side), 8.0);
+                const int first_column = (int)fmax((view_position.x - origin.x) / pixels_per_unit / spacing + 0.5 * arrows_per_side, 0.0);
+                const int last_column = (int)fmin((view_position.x + view_size.x - origin.x) / pixels_per_unit / spacing + 0.5 * arrows_per_side, arrows_per_side - 1.0);
+                const int first_row = (int)fmax((origin.y - view_position.y - view_size.y) / pixels_per_unit / spacing + 0.5 * arrows_per_side, 0.0);
+                const int last_row = (int)fmin((origin.y - view_position.y) / pixels_per_unit / spacing + 0.5 * arrows_per_side, arrows_per_side - 1.0);
+                const int max_count = last_column >= first_column && last_row >= first_row ? (last_column - first_column + 1) * (last_row - first_row + 1) : 0;
+                Vector2* flows = memoryArenaPushArrayUncleared<Vector2>(scratch, max_count);
+                double max_strength = 0.0;
+                for (int i = 0; i < max_count; i++) {
+                    const double x = (first_column + i % (last_column - first_column + 1)) * spacing - 1.0, y = (first_row + i / (last_column - first_column + 1)) * spacing - 1.0;
+                    flows[i] = {};
+                    if (isnan(shownValue(interface, QUANTITY_WAVE, x + 0.5 * spacing, y + 0.5 * spacing))) continue;
+                    for (int j = 0; j < samples_per_side * samples_per_side; j++) {
+                        const Vector2 flow = flowAt(interface, x + (j % samples_per_side + 0.5) * spacing / samples_per_side, y + (j / samples_per_side + 0.5) * spacing / samples_per_side);
+                        flows[i].x += flow.x / (samples_per_side * samples_per_side);
+                        flows[i].y += flow.y / (samples_per_side * samples_per_side);
+                    }
+                    max_strength = fmax(max_strength, hypot(flows[i].x, flows[i].y));
+                }
+                draw_list->PushClipRect(view_position, ImVec2(view_position.x + view_size.x, view_position.y + view_size.y), true);
+                for (int i = 0; i < max_count; i++) {
+                    const double strength = hypot(flows[i].x, flows[i].y);
+                    const float length = strength > 0.0 ? (float)(sqrt(strength / max_strength) * spacing * pixels_per_unit) : 0.0f;
+                    if (length < 3.0f) continue;
+                    const double x = (first_column + i % (last_column - first_column + 1) + 0.5) * spacing - 1.0, y = (first_row + i / (last_column - first_column + 1) + 0.5) * spacing - 1.0;
+                    const ImVec2 center = ImVec2(origin.x + (float)x * pixels_per_unit, origin.y - (float)y * pixels_per_unit);
+                    const ImVec2 along = ImVec2((float)(flows[i].x / strength), (float)(-flows[i].y / strength));
+                    const ImVec2 tip = ImVec2(center.x + 0.5f * length * along.x, center.y + 0.5f * length * along.y), tail = ImVec2(center.x - 0.5f * length * along.x, center.y - 0.5f * length * along.y);
+                    const float head = fminf(0.4f * length, 7.0f);
+                    const ImVec2 neck = ImVec2(tip.x - head * along.x, tip.y - head * along.y);
+                    const ImVec2 left = ImVec2(neck.x + 0.45f * head * along.y, neck.y - 0.45f * head * along.x), right = ImVec2(neck.x - 0.45f * head * along.y, neck.y + 0.45f * head * along.x);
+                    draw_list->AddLine(tail, neck, outline, 3.0f);
+                    draw_list->AddTriangle(tip, left, right, outline, 2.0f);
+                    draw_list->AddLine(tail, neck, white, 1.2f);
+                    draw_list->AddTriangleFilled(tip, left, right, white);
+                }
+                draw_list->PopClipRect();
+                scratch->used = scratch_start;
+            }
             if (interface->has_profile) {
                 ImVec2 ends[2];
                 for (int i = 0; i < 2; i++) ends[i] = ImVec2(origin.x + (float)interface->profile_ends[i].x * pixels_per_unit, origin.y - (float)interface->profile_ends[i].y * pixels_per_unit);
                 draw_list->AddLine(ends[0], ends[1], outline, 4.0f);
                 draw_list->AddLine(ends[0], ends[1], IM_COL32(255, 255, 255, 255), 2.0f);
+                // Towards where the energy crosses it
+                const float length = hypotf(ends[1].x - ends[0].x, ends[1].y - ends[0].y);
+                const double power = interface->has_flows ? powerAcrossProfile(interface) : 0.0;
+                if (power != 0.0 && length > 30.0f) {
+                    const float side = power > 0.0 ? 1.0f : -1.0f;
+                    const ImVec2 along = ImVec2((ends[1].x - ends[0].x) / length, (ends[1].y - ends[0].y) / length), across = ImVec2(side * along.y, -side * along.x);
+                    const ImVec2 middle = ImVec2(0.5f * (ends[0].x + ends[1].x), 0.5f * (ends[0].y + ends[1].y)), tip = ImVec2(middle.x + 15.0f * across.x, middle.y + 15.0f * across.y);
+                    const ImVec2 left = ImVec2(middle.x + 7.0f * along.x, middle.y + 7.0f * along.y), right = ImVec2(middle.x - 7.0f * along.x, middle.y - 7.0f * along.y);
+                    draw_list->AddTriangleFilled(tip, left, right, white);
+                    draw_list->AddTriangle(tip, left, right, outline, 1.5f);
+                }
                 for (int i = 0; i < 2; i++) {
                     draw_list->AddCircleFilled(ends[i], 6.0f, outline);
                     draw_list->AddCircleFilled(ends[i], 4.5f, i == 0 ? IM_COL32(255, 255, 255, 255) : IM_COL32(170, 175, 186, 255));
@@ -2850,7 +2939,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         const ImVec2 high = ImVec2(view_position.x + view_size.x - 14.0f, view_position.y + view_size.y - 56.0f);
         const ImVec2 low = ImVec2(high.x - 14.0f, high.y - 180.0f);
         const float middle = has_negatives ? high.y - half_height : high.y;
-        draw_list->AddRectFilled(ImVec2(low.x - 66.0f, low.y - 12.0f), ImVec2(high.x + 8.0f, high.y + 12.0f), IM_COL32(20, 22, 28, 200), 4.0f);
+        draw_list->AddRectFilled(ImVec2(low.x - 78.0f, low.y - 12.0f), ImVec2(high.x + 8.0f, high.y + 12.0f), IM_COL32(20, 22, 28, 200), 4.0f);
         const int slice_count = 60;
         for (int i = 0; i < slice_count; i++) {
             const float span = has_negatives ? 2.0f : 1.0f, top = 1.0f - span * (float)i / slice_count, bottom = 1.0f - span * (float)(i + 1) / slice_count;
@@ -2928,6 +3017,9 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 ImGui::TextDisabled("%s along the line, from its white end", QUANTITY_NAMES[interface->quantity]);
                 const PlotLine line = {distances, profile, profile_count, IM_COL32(230, 232, 238, 255)};
                 drawPlot("distance", &line, 1, 0.0f, (float)length, interface->quantity == QUANTITY_WAVE);
+                if (interface->has_flows) ImGui::Text("Power across the line, on average: %.4g", fabs(powerAcrossProfile(interface)));
+                else ImGui::TextDisabled("Power across the line, only in 2D");
+                ImGui::SetItemTooltip("Energy that crosses it per unit of time, towards the side of the arrow");
             }
         }
         ImGui::End();

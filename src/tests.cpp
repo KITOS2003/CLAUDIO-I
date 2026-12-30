@@ -592,6 +592,60 @@ int main() {
         }
     }
 
+    // The energy that crosses every vertical line must be the same on average, whatever is in the way. Both
+    // sides absorb, or it would take long until the average doesn't change
+    {
+        printf("\nenergy flow\n");
+        for (int test = 0; test < 4; test++) {
+            arena.used = arena_start;
+            const int n = test == 0 ? 128 : 64;
+            const double period = 0.45;
+            emptyScene(scene, {BOUNDARY_PERIODIC});
+            const int wall = sceneAddBoundaryCondition(scene, {BOUNDARY_NEUMANN});
+            scene->edge_conditions[EDGE_RIGHT] = scene->edge_conditions[EDGE_LEFT] = sceneAddBoundaryCondition(scene, {BOUNDARY_ABSORBING});
+            if (test == 0) scene->edge_conditions[EDGE_LEFT] = sceneAddBoundaryCondition(scene, {BOUNDARY_DIRICHLET, 0.0, 1.0, 2.0 * M_PI / period, 0.0});
+            else sceneAddPulse(scene, {-0.75, 0.2}, 0.08, 1.0);
+            if (test > 0) scene->pulses[0].angular_frequency = 2.0 * M_PI / period;
+            if (test >= 1) sceneAddEllipse(scene, SHAPE_LENS, wall, {0.1, 0.1}, 0.4, 0.3, 20.0);
+            if (test >= 1) scene->shapes[0].wave_speed = 0.6;
+            if (test >= 2) scene->shapes[0].slope_ratio = 5.0;
+            if (test >= 3) sceneAddEllipse(scene, SHAPE_OBSTACLE, wall, {-0.3, -0.6}, 0.3, 0.1, 65.0);
+            const int vertices_per_side = test == 1 ? n / 2 : n;
+            const size_t flow_count = 2 * (size_t)vertices_per_side * vertices_per_side;
+            float* flows = memoryArenaPushArray<float>(&arena, 2 * flow_count);
+            float* vertices = memoryArenaPushArray<float>(&arena, flow_count / 2);
+            if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+            const int steps_per_period = (int)ceil(period / simulation->time_step), step_count = 4 * steps_per_period;
+            simulationAdvance(simulation, pool, core_count, period / steps_per_period, (test == 0 ? 10 : 80) * steps_per_period, INFINITY);
+            float max_value = 0.0f;
+            for (int i = 0; i < step_count; i++) {
+                simulationAverageFlow(simulation, pool, 1, flows, 1.0f / (float)(i + 1), nullptr, vertices_per_side, 0.0f);
+                max_value = simulationAverageFlow(simulation, pool, core_count, flows + flow_count, 1.0f / (float)(i + 1), vertices, vertices_per_side, 1e30f);
+                simulationAdvance(simulation, pool, core_count, period / steps_per_period, 1, INFINITY);
+            }
+            double lowest = INFINITY, highest = 0.0;
+            // After the source
+            for (int column = test == 0 ? 1 : 9 * vertices_per_side / 20; column < vertices_per_side - 1; column++) {
+                double power = 0.0;
+                for (int row = 0; row < vertices_per_side; row++) power += flows[2 * (row * vertices_per_side + column)] * 2.0 / vertices_per_side;
+                lowest = fmin(lowest, power);
+                highest = fmax(highest, power);
+            }
+            float highest_vertex = 0.0f;
+            for (size_t i = 0; i < flow_count / 2; i++) {
+                if (vertices[i] < 1e30f) highest_vertex = fmaxf(highest_vertex, vertices[i]);
+            }
+            printf("flow %d: power from %.4f to %.4f", test, lowest, highest);
+            // Of a plane wave: half of the square of the amplitude of the velocity, in an edge of length 2
+            const double exact = pow(2.0 * M_PI / period, 2.0);
+            printf(test == 0 ? ", exact %.4f\n" : "\n", exact);
+            check((highest - lowest) < 0.01 * highest, "the energy flow is not conserved");
+            check(test > 0 || (fabs(lowest / exact - 1.0) < 0.02 && fabs(highest / exact - 1.0) < 0.02), "wrong energy flow of a plane wave");
+            check(max_value == highest_vertex && max_value > 0.0f, "wrong maximum of the energy flow");
+            check(memcmp(flows, flows + flow_count, flow_count * sizeof(float)) == 0, "the energy flow depends on the number of threads");
+        }
+    }
+
     // Areas enclosed by the curves
     {
         printf("\nareas\n");

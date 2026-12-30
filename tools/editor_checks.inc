@@ -498,7 +498,7 @@ static void testInput13(Interface* i) {
     // quantities
     PRESS(70, ImGuiKey_V) if (f == 90) { expect(i->quantity == QUANTITY_AVERAGE_AMPLITUDE && i->automatic_range, "V changes what is shown"); float highest = 0; for (int k = 0; k < 128 * 128; k++) highest = fmaxf(highest, isnan(shownValue(i, i->quantity, (k % 128 + 0.5) / 64 - 1, (k / 128 + 0.5) / 64 - 1)) ? 0 : shownValue(i, i->quantity, (k % 128 + 0.5) / 64 - 1, (k / 128 + 0.5) / 64 - 1));
         expect(highest == i->settings.max_amplitude && highest > 0 && i->settings.amplitude_range >= highest, "the automatic range follows the maximum"); }
-    PRESS(91, ImGuiKey_V) PRESS(95, ImGuiKey_V) PRESS(99, ImGuiKey_V) if (f == 104) expect(i->quantity == QUANTITY_WAVE && i->settings.amplitude_range == 0.6f && !i->automatic_range, "each quantity keeps its range");
+    PRESS(91, ImGuiKey_V) PRESS(95, ImGuiKey_V) PRESS(99, ImGuiKey_V) if (f == 102) expect(i->quantity == QUANTITY_ENERGY_FLOW && i->has_flows, "V arrives at the energy flow"); PRESS(103, ImGuiKey_V) if (f == 105) expect(i->quantity == QUANTITY_WAVE && i->settings.amplitude_range == 0.6f && !i->automatic_range, "each quantity keeps its range");
     // images
     PRESS(106, ImGuiKey_P) if (f == 116) { expect(saved(i, ".png"), "P saves an image"); rename(i->saved_message + 6, "build/tools/checks.png"); }
     if (f == 118) { ImVec2 b = ImVec2(20, 10); io->AddMousePosEvent(b.x, b.y); } if (f == 120) DOWN; if (f == 122) UP;
@@ -544,5 +544,12 @@ static void testInput15(Interface* i) {
         if (f == start + 14) { expect(i->has_profile && NEAR(i->profile_ends[0].x, -0.6) && NEAR(i->profile_ends[1].x, 0.4) && NEAR(i->profile_ends[1].y, 0.5), "a profile without probes"); i->has_profile = false; }
     }
     if (f == 70) i->measure_tool = MEASURE_PROBE; DRAGFROM(70, -0.6, 0.7, 0.4, 0.5)
-    if (f == 84) { expect(i->probe_count == 1 && NEAR(i->probes[0].x, 0.4) && NEAR(i->probes[0].y, 0.5) && i->settings.top_down_view.center_x == 0, "the first probe can be dragged while it is placed"); printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
+    if (f == 85) i->has_profile = false; if (f == 88) { expect(!i->has_flows, "the energy flow is not computed without a use"); i->flow_arrows_enabled = true; }
+    if (f == 92) { expect(i->has_flows, "the arrows need the energy flow"); i->flow_arrows_enabled = false; i->has_profile = true; i->profile_ends[0] = {-0.3, 0.6}; i->profile_ends[1] = {0.3, 0.6}; }
+    if (f == 96) { double power = powerAcrossProfile(i); Vector2 end = i->profile_ends[0]; i->profile_ends[0] = i->profile_ends[1]; i->profile_ends[1] = end;
+        expect(i->has_flows && fabs(power + powerAcrossProfile(i)) <= 1e-9 * fabs(power), "a profile in the other direction measures the opposite");
+        // The same in all the domain, up
+        static float flows[2 * 128 * 128]; for (int k = 0; k < 128 * 128; k++) flows[2 * k + 1] = 3; const float* old = i->flows; i->flows = flows; i->profile_ends[0] = {0.5, 0.2}; i->profile_ends[1] = {-0.5, 0.7};
+        expect(fabs(powerAcrossProfile(i) + 3) < 1e-6, "power of a uniform flow"); i->flows = old; printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
+    if (f == 84) { expect(i->probe_count == 1 && NEAR(i->probes[0].x, 0.4) && NEAR(i->probes[0].y, 0.5) && i->settings.top_down_view.center_x == 0, "the first probe can be dragged while it is placed"); }
 }
