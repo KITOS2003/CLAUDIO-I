@@ -132,7 +132,7 @@ VISUALIZATION            if (getenv("BROWSER")) { static int frame; ImGuiIO* io 
             float menu_x, menu_y; bool has_menu = getenv("MENU") && sscanf(getenv("MENU"), "%f,%f", &menu_x, &menu_y) == 2; ImGuiIO* io = &ImGui::GetIO();
             if (has_menu && frame == 2) io->AddMousePosEvent(menu_x, menu_y); if (has_menu && frame == 4) io->AddMouseButtonEvent(1, true); if (has_menu && frame == 6) io->AddMouseButtonEvent(1, false);
             ++frame; if (frame == 2) { ADVANCE OUTDATES} // the interface of the next frames shows the result
-            if (frame == (has_menu || getenv("BROWSER") ? 14 : 5)) { capture_now = true; capture_path = path; OUTDATES} } }
+            if (frame == (getenv("FRAMES") ? atoi(getenv("FRAMES")) : has_menu || getenv("BROWSER") ? 14 : 5)) { capture_now = true; capture_path = path; OUTDATES} } }
         PART(2)
         float* amplitudes = rendererBeginFrame(renderer);
         PART(3)

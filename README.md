@@ -5,6 +5,7 @@ run into: obstacles, mirrors, lenses, gratings, cavities, crystals.
 
 ![Waves around obstacles, in 3D](images/simulation.png)
 ![A lens in the scene editor](images/editor.png)
+![Cherenkov radiation of a charge that is faster than light in glass](images/cherenkov.png)
 
 - The wave equation is solved with Runge-Kutta 4 and the cut cell method, so curved
   boundaries are followed exactly instead of as a staircase of cells. It is second order accurate
@@ -78,6 +79,8 @@ useful for very big grids. To check that everything works:
 "Scenes" in the menu bar (Ctrl+O) shows all of them, with a drawing and a description of each one. Type to search
 in their names and descriptions, choose with the arrows and open with Enter, or with a click.
 
+![The menu of scenes](images/scenes.png)
+
 ### Keys
 
 | | |
@@ -94,6 +97,7 @@ in their names and descriptions, choose with the arrows and open with Enter, or 
 | Drag a shape | In 2D, move it while the waves go on (Shift: in a straight line). Restart takes it back |
 | Drag, W A S D Q E | Look around and move in 3D (Shift: faster) |
 | O | Orbit around the grid in 3D |
+| F | Ambient occlusion in 3D |
 | Esc | Cancel, deselect, or quit if not in the editor |
 
 ### Measuring and saving
@@ -115,6 +119,11 @@ change it: white squares are its points, the green circle rotates it and the gre
 resizes it. The right click menu has the rest, like turning a shape into a lens or repeating it
 in a pattern. The panel on the left has the exact values, and Ctrl+click on a slider lets you
 type them.
+
+To make a shape or a group move, use "Motion" at the end of its panel: at a constant speed, back and forth,
+turning, or pushed by the waves. Drag the red circle to change its speed and direction, or how far it goes, and
+the red square to change the point it turns around. "+ Charge" places an electric charge: drag towards where it
+goes. It moves in the same ways, but the waves don't push it.
 
 Undo, copy, paste and save have the usual shortcuts. The Help menu has the complete list,
 including how to align things with each other.
