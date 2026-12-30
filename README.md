@@ -75,8 +75,8 @@ useful for very big grids. To check that everything works:
 | `--no-pinning` | Let the system move the threads between cores |
 | `--help` | List the options and the scenes |
 
-The included scenes are `antenna`, `beats`, `brewster`, `cherenkov`, `crystal`, `doppler`, `ellipse`, `focus`, `grating`,
-`heart`, `laser`, `lens`, `obstacles`, `parabola`, `periodic`, `push`, `scan`, `smith_purcell` and `synchrotron`.
+"Scenes" in the menu bar (Ctrl+O) shows all of them, with a drawing and a description of each one. Type to search
+in their names and descriptions, choose with the arrows and open with Enter, or with a click.
 
 ### Keys
 
@@ -84,6 +84,7 @@ The included scenes are `antenna`, `beats`, `brewster`, `cherenkov`, `crystal`, 
 |---|---|
 | Space | Pause |
 | R | Restart |
+| Ctrl+O | Choose a scene |
 | N | Next scene |
 | Tab | Change between 2D and 3D |
 | V | Show the waves, their average amplitude, their average intensity, their energy or its flow |
@@ -119,4 +120,5 @@ Undo, copy, paste and save have the usual shortcuts. The Help menu has the compl
 including how to align things with each other.
 
 Scenes are text files that can also be written by hand. The format is described in
-[`src/scene_file.h`](src/scene_file.h), and [`scenes`](scenes) has examples.
+[`src/scene_file.h`](src/scene_file.h), and [`scenes`](scenes) has examples. The directories inside of it are the
+categories of the menu, and the comment at the start of a file is its description. New directories and files appear there too.

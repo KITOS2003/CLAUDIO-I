@@ -200,6 +200,11 @@ struct Interface {
     char path_input[MAX_PATH_LENGTH];
     char file_error[512];
     SceneFileList* files;
+    char scene_search[64];
+    int highlighted_file;  // of files, in the scene browser. Negative without any
+    int previewed_file;
+    Scene* preview;        // without shapes if it has an error
+    char preview_error[512];
     FileAction pending_action;
     char pending_path[MAX_PATH_LENGTH];
 };

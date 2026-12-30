@@ -17,6 +17,6 @@ export PACE=${PACE-0.016667}
 for options in "--grid 1024" "--3d --grid 1024" "--grid 2048" "--3d --grid 2048"; do
     for version in $versions; do
         printf '%-18s %-7s' "$options" "$([ $version = 0 ] && echo "$1" | cut -c1-7 || echo now)"
-        timeout 30 "build/tools_program_$version" $options 2>&1 | grep -E 'fps|fatal'
+        timeout 30 "build/tools_program_$version" --scene scenes/basics/obstacles.scene $options 2>&1 | grep -E 'fps|fatal'
     done
 done

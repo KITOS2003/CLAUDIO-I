@@ -13,7 +13,7 @@ names=()
 capture() { # name, simulated time, options of the program
     local name=$1 version; export UNTIL=$2; shift 2
     names+=("$name")
-    for version in 0 1; do CAPTURE="$images/$name.$version" timeout 40 "build/tools_program_$version" "$@" > /dev/null 2>&1; done
+    for version in 0 1; do CAPTURE="$images/$name.$version" timeout 40 "build/tools_program_$version" --scene scenes/basics/obstacles.scene "$@" > /dev/null 2>&1; done
 }
 capture 2d_1024 0.6 --grid 1024
 capture 3d_300 0.6 --3d --grid 300

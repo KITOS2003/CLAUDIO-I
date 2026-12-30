@@ -4,6 +4,7 @@
 # REFERENCES=i,j are the shapes that the selected one is aligned with.
 # QUANTITY and PALETTE are indices, BOOST is "Weak waves" and AUTOMATIC=1 the automatic range.
 # MEASURES=1 adds two probes and a profile, and PROFILE=x0,y0,x1,y1 only that one.
+# BROWSER=text opens the scene browser and searches for that, that can be empty.
 # ARROWS=1 shows the arrows of the energy flow. DRAG=i,x,y drags shape i that far from its place.
 # Usage: [SELECT=1] [REFERENCES=0,2] [MENU=640,400] tools/screenshot.sh NAME [options of the program]
 set -euo pipefail

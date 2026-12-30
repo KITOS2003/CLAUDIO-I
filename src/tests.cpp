@@ -413,20 +413,44 @@ int main() {
         Scene* reloaded = memoryArenaPushArray<Scene>(&arena, 1);
         SceneFileList* list = memoryArenaPushArray<SceneFileList>(&arena, 1);
         const size_t files_start = arena.used;
-        char directory[MAX_PATH_LENGTH], path[MAX_PATH_LENGTH + 80], temporary_path[64];
+        char path[MAX_PATH_LENGTH + 80], temporary_path[64];
         snprintf(temporary_path, sizeof(temporary_path), "/tmp/ondas_test_%d.scene", (int)getpid());
-        sceneDirectoryPath(directory, sizeof(directory));
         sceneDirectoryList(list);
         check(list->count > 0, "no scene files were found");
         for (int i = 0; i < list->count; i++) {
+            const SceneFileEntry *entry = &list->entries[i], *previous = &list->entries[i > 0 ? i - 1 : 0];
+            check(entry->category[0] == '\0' || entry->description[0] != '\0', "a scene of the project has no description");
+            check(i == 0 || (!previous->category[0] ? !entry->category[0] && strcmp(previous->name, entry->name) < 0 : !entry->category[0] || strcmp(previous->category, entry->category) < 0 || (strcmp(previous->category, entry->category) == 0 && strcmp(previous->name, entry->name) < 0)), "the scenes are not sorted");
+        }
+        check(!sceneDirectoryFind("nonexistent", path, sizeof(path)), "found a scene that does not exist");
+        // Saving over a file keeps its description, with lines of any length
+        {
+            char long_line[700], description[1024], again[1024];
+            memset(long_line, 'x', sizeof(long_line));
+            long_line[sizeof(long_line) - 1] = '\0';
+            FILE* file = fopen(temporary_path, "wb");
+            fprintf(file, "# One\n#  paragraph.\n#     formula\n# %s\n%s\nwave_speed 1 # not this\n# nor this\n", "end", "# The format is described in src/scene_file.h");
+            fclose(file);
+            readDescription(temporary_path, description, sizeof(description));
+            check(strcmp(description, "One paragraph.\n    formula\nend") == 0, "a description is not read well");
+            emptyScene(scene, {BOUNDARY_NEUMANN});
+            for (int i = 0; i < 2; i++) check(sceneFileSave(scene, temporary_path, error, sizeof(error)), "a scene is not saved over another");
+            readDescription(temporary_path, again, sizeof(again));
+            check(strcmp(description, again) == 0, "saving a scene changes its description");
+            file = fopen(temporary_path, "wb");
+            fprintf(file, "# %s", long_line);
+            fclose(file);
+            check(sceneFileSave(scene, temporary_path, error, sizeof(error)) && sceneFileLoad(reloaded, temporary_path, &scratch, error, sizeof(error)), "a long description breaks a scene file");
+        }
+        for (int i = 0; i < list->count; i++) {
             arena.used = files_start;
-            snprintf(path, sizeof(path), "%s/%s.scene", directory, list->names[i]);
+            sceneEntryPath(&list->entries[i], path, sizeof(path));
             bool is_loaded = sceneFileLoad(scene, path, &scratch, error, sizeof(error));
             bool is_simulated = is_loaded && simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, 64, MAX_THREADS, error, sizeof(error));
             bool is_saved = is_simulated && sceneFileSave(scene, temporary_path, error, sizeof(error));
             bool is_reloaded = is_saved && sceneFileLoad(reloaded, temporary_path, &scratch, error, sizeof(error));
             bool is_equal = is_reloaded && memcmp(scene, reloaded, sizeof(Scene)) == 0;
-            printf("%-36s %s\n", list->names[i], is_equal ? "ok" : is_reloaded ? "changed when saved and loaded" : error);
+            printf("%-36s %s\n", list->entries[i].name, is_equal ? "ok" : is_reloaded ? "changed when saved and loaded" : error);
             check(is_equal, "wrong scene file");
         }
 
@@ -492,14 +516,13 @@ int main() {
     // more threads than the grid can use
     {
         printf("\nthreads (%d cores)\n", core_count);
-        char directory[MAX_PATH_LENGTH], path[MAX_PATH_LENGTH + 80];
-        sceneDirectoryPath(directory, sizeof(directory));
+        char path[MAX_PATH_LENGTH + 80];
         const char* const names[] = {"obstacles", "ellipse", "periodic", "lens", "brewster", "laser", "crystal", "grating"};
         const int sizes[] = {8, 17, 48, 100};
         const int thread_counts[] = {1, 2, 3, 7, 8, 16, MAX_THREADS};
         for (const char* name : names) {
             for (int n : sizes) {
-                snprintf(path, sizeof(path), "%s/%s.scene", directory, name);
+                if (!sceneDirectoryFind(name, path, sizeof(path))) fatalError("%s is missing", name);
                 arena.used = arena_start;
                 if (!sceneFileLoad(scene, path, &scratch, error, sizeof(error))) fatalError("%s", error);
                 size_t size = (size_t)(n + 2) * (n + 2) * sizeof(Real);

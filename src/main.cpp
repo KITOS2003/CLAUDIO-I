@@ -79,7 +79,7 @@ int main(int argument_count, char** arguments) {
             printf("usage: %s [--scene NAME_OR_FILE] [--edit] [--3d] [--no-ao] [--grid SIZE] [--cells-per-vertex COUNT] [--damping VALUE] [--threads COUNT] [--no-pinning]\nscenes:", arguments[0]);
             static SceneFileList list;
             sceneDirectoryList(&list);
-            for (int j = 0; j < list.count; j++) printf(" %s", list.names[j]);
+            for (int j = 0; j < list.count; j++) printf(" %s", list.entries[j].name);
             printf("\n");
             return strcmp(arguments[i], "--help") == 0 ? 0 : 1;
         }
@@ -147,11 +147,7 @@ int main(int argument_count, char** arguments) {
         char path[MAX_PATH_LENGTH + 256];
         if (strpbrk(scene_name, "/.")) {
             snprintf(path, sizeof(path), "%s", scene_name);
-        } else {
-            char directory[MAX_PATH_LENGTH - 80];
-            sceneDirectoryPath(directory, sizeof(directory));
-            snprintf(path, sizeof(path), "%s/%.200s.scene", directory, scene_name);
-        }
+        } else if (!sceneDirectoryFind(scene_name, path, sizeof(path))) fatalError("there is no scene called '%s', --help lists them", scene_name);
         if (!interfaceOpenScene(interface, path, &scratch)) fatalError("%s", interface->file_error);
     }
 

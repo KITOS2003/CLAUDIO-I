@@ -1,12 +1,14 @@
 #include "scene_file.h"
 #include "base.h"
 
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static const char* const BOUNDARY_TYPE_KEYWORDS[] = {"dirichlet", "neumann", "absorbing", "periodic"}; // indexed by BoundaryType
@@ -24,6 +26,8 @@ static const CurveFormat CURVE_FORMATS[] = { // indexed by CurveType
     {"line", 4, false, false}, {"quadratic", 6, false, false}, {"cubic", 8, false, false},
     {"ellipse", 5, true, true}, {"parabola", 4, true, false},
 };
+
+static const char* const FORMAT_COMMENT = "# The format is described in src/scene_file.h";
 
 bool sceneFileLoad(Scene* scene, const char* path, MemoryArena* scratch, char* error, size_t error_size) {
     const size_t scratch_start = scratch->used;
@@ -374,7 +378,19 @@ bool sceneFileSave(const Scene* scene, const char* path, char* error, size_t err
         return false;
     }
 
-    fputs("# The format is described in src/scene_file.h\nwave_speed", file);
+    // The description that the file already has
+    if (FILE* previous = fopen(path, "rb")) {
+        char part[256];
+        bool is_start = true, is_format = false; // of a line, that can have several parts
+        while (fgets(part, sizeof(part), previous) && (!is_start || part[0] == '#')) {
+            if (is_start) is_format = strncmp(part, FORMAT_COMMENT, strlen(FORMAT_COMMENT)) == 0;
+            if (!is_format) fputs(part, file);
+            is_start = part[strlen(part) - 1] == '\n';
+        }
+        if (!is_start && !is_format) fputc('\n', file);
+        fclose(previous);
+    }
+    fprintf(file, "%s\nwave_speed", FORMAT_COMMENT);
     writeNumber(file, scene->wave_speed);
     fputs("\ndamping", file);
     writeNumber(file, scene->damping);
@@ -457,23 +473,93 @@ void sceneDirectoryPath(char* path, size_t path_size) {
     snprintf(path, path_size, "%s/scenes", executable);
 }
 
+static void readDescription(const char* path, char* description, size_t description_size) {
+    description[0] = '\0';
+    FILE* file = fopen(path, "rb");
+    if (!file) return;
+    char line[512];
+    size_t length = 0;
+    bool was_indented = false;
+    while (fgets(line, sizeof(line), file) && line[0] == '#') {
+        if (strncmp(line, FORMAT_COMMENT, strlen(FORMAT_COMMENT)) == 0) continue;
+        char* text = line + 1;
+        const size_t spaces = strspn(text, " \t");
+        text += spaces;
+        size_t text_length = strlen(text);
+        while (text_length > 0 && isspace((unsigned char)text[text_length - 1])) text[--text_length] = '\0';
+        const bool is_indented = spaces > 2;
+        const char* const separator = length == 0 ? "" : text_length == 0 || is_indented || was_indented || description[length - 1] == '\n' ? "\n" : " ";
+        const int written = snprintf(description + length, description_size - length, "%s%s%s", separator, is_indented ? "    " : "", text);
+        length = length + written < description_size - 1 ? length + written : description_size - 1;
+        was_indented = is_indented;
+    }
+    fclose(file);
+}
+
 void sceneDirectoryList(SceneFileList* list) {
     list->count = 0;
-    char path[MAX_PATH_LENGTH + 16];
-    sceneDirectoryPath(path, sizeof(path));
-    DIR* directory = opendir(path);
+    char root[MAX_PATH_LENGTH - 80];
+    sceneDirectoryPath(root, sizeof(root));
+    // First its directories, and it is the last one
+    char categories[64][64];
+    int category_count = 0;
+    DIR* directory = opendir(root);
     if (!directory) return;
     while (struct dirent* entry = readdir(directory)) {
-        const char* extension = strrchr(entry->d_name, '.');
-        if (!extension || extension == entry->d_name || strcmp(extension, ".scene") != 0) continue;
-        size_t length = (size_t)(extension - entry->d_name);
-        if (length >= sizeof(list->names[0]) || list->count == MAX_LISTED_SCENES) continue;
-        char name[64];
-        memcpy(name, entry->d_name, length);
-        name[length] = '\0';
-        int i = list->count++;
-        for (; i > 0 && strcmp(list->names[i - 1], name) > 0; i--) memcpy(list->names[i], list->names[i - 1], sizeof(name));
-        memcpy(list->names[i], name, sizeof(name));
+        char path[MAX_PATH_LENGTH + 256];
+        struct stat status;
+        snprintf(path, sizeof(path), "%s/%s", root, entry->d_name);
+        if (entry->d_name[0] == '.' || strlen(entry->d_name) >= sizeof(categories[0]) || category_count == (int)ARRAY_COUNT(categories) - 1) continue;
+        if (stat(path, &status) == 0 && S_ISDIR(status.st_mode)) strcpy(categories[category_count++], entry->d_name);
     }
     closedir(directory);
+    categories[category_count++][0] = '\0';
+    for (int i = 0; i < category_count; i++) {
+        char path[MAX_PATH_LENGTH + 256];
+        snprintf(path, sizeof(path), "%s/%.63s", root, categories[i]);
+        directory = opendir(path);
+        if (!directory) continue;
+        while (struct dirent* entry = readdir(directory)) {
+            const char* extension = strrchr(entry->d_name, '.');
+            if (!extension || extension == entry->d_name || strcmp(extension, ".scene") != 0) continue;
+            const size_t length = (size_t)(extension - entry->d_name);
+            if (length >= sizeof(list->entries[0].name) || list->count == MAX_LISTED_SCENES) continue;
+            char name[64];
+            memcpy(name, entry->d_name, length);
+            name[length] = '\0';
+            int j = list->count++;
+            for (; j > 0; j--) {
+                const SceneFileEntry* previous = &list->entries[j - 1];
+                const bool has_category = categories[i][0], previous_has_category = previous->category[0];
+                const int order = has_category != previous_has_category ? (has_category ? 1 : -1) : strcmp(previous->category, categories[i]);
+                if (order < 0 || (order == 0 && strcmp(previous->name, name) < 0)) break;
+                memcpy(&list->entries[j], previous, sizeof(SceneFileEntry));
+            }
+            strcpy(list->entries[j].category, categories[i]);
+            strcpy(list->entries[j].name, name);
+        }
+        closedir(directory);
+    }
+    for (int i = 0; i < list->count; i++) {
+        char path[MAX_PATH_LENGTH + 256];
+        sceneEntryPath(&list->entries[i], path, sizeof(path));
+        readDescription(path, list->entries[i].description, sizeof(list->entries[i].description));
+    }
+}
+
+void sceneEntryPath(const SceneFileEntry* entry, char* path, size_t path_size) {
+    char directory[MAX_PATH_LENGTH - 80];
+    sceneDirectoryPath(directory, sizeof(directory));
+    snprintf(path, path_size, "%.850s/%s%s%s.scene", directory, entry->category, entry->category[0] ? "/" : "", entry->name);
+}
+
+bool sceneDirectoryFind(const char* name, char* path, size_t path_size) {
+    static SceneFileList list;
+    sceneDirectoryList(&list);
+    for (int i = 0; i < list.count; i++) {
+        if (strcmp(list.entries[i].name, name) != 0) continue;
+        sceneEntryPath(&list.entries[i], path, path_size);
+        return true;
+    }
+    return false;
 }

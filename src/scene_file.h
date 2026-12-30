@@ -41,11 +41,21 @@
 const int MAX_PATH_LENGTH = 1024;
 const int MAX_LISTED_SCENES = 256;
 
+struct SceneFileEntry {
+    char category[64]; // directory inside of the one of the scenes. Empty for the ones that are not in any
+    char name[64];     // without extension
+    char description[1024];
+};
+
+// Sorted by category and name, the ones without category at the end
 struct SceneFileList {
-    char names[MAX_LISTED_SCENES][64]; // sorted, without directory nor extension
+    SceneFileEntry entries[MAX_LISTED_SCENES];
     int count;
 };
 
+// The comments at the start of a file are its description. The lines of a paragraph are
+// joined, except the ones with more space at their left. Saving over a file keeps them.
+//
 // On failure they return false and write a message to error. scene is only
 // modified on success. scratch is restored.
 bool sceneFileLoad(Scene* scene, const char* path, MemoryArena* scratch, char* error, size_t error_size);
@@ -54,3 +64,6 @@ bool sceneFileSave(const Scene* scene, const char* path, char* error, size_t err
 // The scenes directory of the project, found from the path of the executable.
 void sceneDirectoryPath(char* path, size_t path_size);
 void sceneDirectoryList(SceneFileList* list);
+void sceneEntryPath(const SceneFileEntry* entry, char* path, size_t path_size);
+// Finds a scene of the project by its name, in any category
+bool sceneDirectoryFind(const char* name, char* path, size_t path_size);

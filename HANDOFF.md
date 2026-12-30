@@ -15,8 +15,17 @@ current source. The git repository starts here: earlier versions are not in it.
     build/ondas_release --edit    # --help lists the options
     build/tests_release
 
-`main` has everything up to moving shapes. Moving charges are in the branch `moving-charges`. The user pushes to
+`main` has everything, also the moving charges and the scene browser. The user pushes to
 GitHub (`origin`) when they want.
+
+## Scene browser
+
+- "Scenes" in the menu bar, Ctrl+O. The directories in `scenes` are its categories, and the comments at the start of each file its
+  description, which is kept when saving over the file. "Save as" to a new file has none
+- The list is read again each time it opens (`sceneDirectoryList`). `--scene` and the tests find scenes by name in any category
+  (`sceneDirectoryFind`), so names should not be repeated
+- The drawing (`drawPreview`) is made from the scene file with the draw list of ImGui, not from an image: shapes, sources in red, and
+  arrows for beams and for what moves. It has no waves
 
 ## Moving charges
 
@@ -253,7 +262,7 @@ Eleventh round, done: lenses
   in the panel and in the alignments. Turned into free lines, its arcs are Bezier curves
 - Lenses are filled by `fillPath`, with the same rule of the inside as the simulation. The concave
   fill of ImGui was wrong for contours that are counterclockwise or cross themselves
-- `scenes/lens.scene` is an example
+- `scenes/lenses_and_beams/lens.scene` is an example
 - With several lenses selected, the panel changes the speed, index and slope ratio of all of them
   (`lensSliders`). "different" means that they don't have the same value
 
@@ -269,7 +278,7 @@ Twelfth round, in the branch `lens-slope-jump`: lenses where the slope jumps
 - Tried and rejected: averaging the stiffness as a tensor (the usual subpixel smoothing). It is
   first order with big jumps: at 256 cells, 7 times more error with a ratio of 10 and 100 with 0.1
 - Less exact only in the few cells where the boundary of a lens touches a wall or an edge of the domain
-- `scenes/brewster.scene` is an example: no reflection at Brewster's angle
+- `scenes/lenses_and_beams/brewster.scene` is an example: no reflection at Brewster's angle
 
 Thirteenth round, in the branch `laser-beam` (it starts from `lens-slope-jump`): beams
 
@@ -284,9 +293,9 @@ Thirteenth round, in the branch `laser-beam` (it starts from `lens-slope-jump`):
   the wavefronts is chosen so that the narrowest place is at that distance: within 2% in most beams, up
   to 8% to 14% nearer when it is few wavelengths wide or close to the limit. That limit is k R^2 / 4, further
   distances count as it. In a lens it uses the wavelength of the lens, but the drawing in the editor the one
-  outside. Its focus is a point for the alignments, like the one of mirrors. Example: `scenes/focus.scene`
+  outside. Its focus is a point for the alignments, like the one of mirrors. Example: `scenes/lenses_and_beams/focus.scene`
 - The arrow of a repeated beam can't be dragged, its direction is in the panel
-- `scenes/laser.scene` is an example: total reflection inside of a prism
+- `scenes/lenses_and_beams/laser.scene` is an example: total reflection inside of a prism
 
 Fourteenth round, in the branch `repeaters-2d` (it starts from `laser-beam`): repeaters with rows
 
@@ -303,7 +312,7 @@ Fourteenth round, in the branch `repeaters-2d` (it starts from `laser-beam`): re
   editor, 52 in the simulation
 - Honeycomb and kagome end in a parallel border, with the holes where they fall: there is no
   choice of the outline (a hexagon, a circle...), and copies can't be removed one by one
-- `scenes/crystal.scene` is an example: a photonic crystal that reflects a beam
+- `scenes/interference/crystal.scene` is an example: a photonic crystal that reflects a beam
 - `screenshot.sh` shows the fps of the first frames, it is not a measure. Use `frame_times.sh`
 
 Visualization update, 2026-12-30
@@ -332,13 +341,13 @@ Visualization update, 2026-12-30
 - The stacks of the threads have 256 KB and nothing warns when they overflow: no big arrays there
 - Cost at 1024 in 3D: 0.8 ms of the graphics card. At 2048: 2 ms, 1 fps less. Averages: 0.2 ms at 1024 and
   1.1 to 1.4 at 2048, 3 fps less
-- `scenes/beats.scene`: two sources of similar frequencies, for the probes
+- `scenes/interference/beats.scene`: two sources of similar frequencies, for the probes
 - "+ Grating" is a wall with slits (`FORM_GRATING`, `Grating`, `shape obstacle grating` in the files), with their
   number, width and spacing in the panel. It is the only shape with several contours, 4 lines each one:
   use `shapeNextCurve` and not the next index. The solver counts them as a single contour because they don't
   overlap. It can't be free lines, "Separate the walls" turns it into rectangles
 - With a single slit the lines don't have the spacing, the interface remembers it (`slit_spacing`)
-- `scenes/grating.scene`: the average intensity at x = 0.8 agrees with the sum of the waves of all the slits
+- `scenes/interference/grating.scene`: the average intensity at x = 0.8 agrees with the sum of the waves of all the slits
   within 3% of the maximum (rms), also with 1 and 2 slits
 
 ## Absorbing edges
@@ -430,7 +439,7 @@ Results must be identical with any number of threads; the tests check it.
 
 ## Check scripts, in `tools`
 
-- `editor_checks.sh`: the editor with scripted mouse and keyboard, 369 checks
+- `editor_checks.sh`: the editor with scripted mouse and keyboard, 385 checks
 - `screenshot.sh NAME [options]`: image of the window with the interface
 - `frame_times.sh [COMMIT]`: time of each part of a frame at 1024 and 2048, 2D and 3D
 - `compare_images.sh COMMIT`: same moments drawn by a commit and by the current source

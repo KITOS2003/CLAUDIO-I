@@ -296,6 +296,106 @@ static void drawLenses(ImDrawList* draw_list, MemoryArena* scratch, const Interf
     draw_list->PopClipRect();
 }
 
+// smith_purcell -> Smith purcell
+static void readableName(const char* name, char* readable, size_t readable_size) {
+    snprintf(readable, readable_size, "%s", name);
+    for (char* letter = readable; *letter; letter++) *letter = *letter == '_' ? ' ' : *letter;
+    if (readable[0] >= 'a' && readable[0] <= 'z') readable[0] += 'A' - 'a';
+}
+
+// Index of a file in the list, or -1
+static int listedFile(const SceneFileList* files, const char* path) {
+    for (int i = 0; i < files->count; i++) {
+        char other_path[MAX_PATH_LENGTH];
+        sceneEntryPath(&files->entries[i], other_path, sizeof(other_path));
+        if (strcmp(path, other_path) == 0) return i;
+    }
+    return -1;
+}
+
+// A small drawing of a scene, without waves
+static void drawPreview(ImDrawList* draw_list, MemoryArena* scratch, const Scene* scene, ImVec2 corner, float side) {
+    const ImU32 solid = IM_COL32(92, 96, 102, 255), medium = IM_COL32(240, 240, 238, 255), source = IM_COL32(225, 60, 60, 255);
+    const float scale = 0.5f * side;
+    const ImVec2 origin = ImVec2(corner.x + scale, corner.y + scale), end = ImVec2(corner.x + side, corner.y + side);
+    draw_list->PushClipRect(corner, end, true);
+    bool has_containers = false;
+    for (int i = 0; i < scene->shape_count; i++) has_containers = has_containers || scene->shapes[i].type == SHAPE_CONTAINER;
+    draw_list->AddRectFilled(corner, end, has_containers ? solid : medium);
+    // The insides of the containers first, then the lenses, and the obstacles over all
+    const ShapeType types[3] = {SHAPE_CONTAINER, SHAPE_LENS, SHAPE_OBSTACLE};
+    const int segment_count = curveSegments(scene, 32);
+    for (ShapeType type : types) {
+        for (int i = 0; i < scene->shape_count; i++) {
+            const Shape* shape = &scene->shapes[i];
+            if (shape->type != type) continue;
+            for (int copy = 0; copy < repeaterPlaceCount(&shape->repeater); copy++) {
+                Vector2 offset;
+                if (!repeaterOffset(&shape->repeater, copy, &offset)) continue;
+                bool is_source = false;
+                for (int j = 0; j < shape->curve_count; j++) {
+                    const Curve* curve = &scene->curves[shape->first_curve + j];
+                    const int count = curve->type == CURVE_LINE ? 1 : segment_count;
+                    is_source = is_source || (type != SHAPE_LENS && scene->boundary_conditions[curve->boundary_condition].amplitude != 0.0);
+                    for (int k = 0; k < count; k++) {
+                        const Vector2 point = curveEvaluate(curve, curve->t_start + (curve->t_end - curve->t_start) * k / count);
+                        draw_list->PathLineTo(ImVec2(origin.x + (float)(point.x + offset.x) * scale, origin.y - (float)(point.y + offset.y) * scale));
+                    }
+                    if (shapeNextCurve(shape, j) > j) continue; // the contour is not complete
+                    const int point_count = draw_list->_Path.Size;
+                    const size_t scratch_start = scratch->used;
+                    ImVec2* points = memoryArenaPushArrayUncleared<ImVec2>(scratch, point_count);
+                    memcpy(points, draw_list->_Path.Data, point_count * sizeof(ImVec2));
+                    fillPath(draw_list, scratch, type == SHAPE_CONTAINER ? medium : type == SHAPE_LENS ? IM_COL32(0, 150, 136, 70) : is_source ? source : solid);
+                    if (type == SHAPE_LENS || is_source) draw_list->AddPolyline(points, point_count, is_source ? source : LENS_COLOR, 1.5f, ImDrawFlags_Closed);
+                    scratch->used = scratch_start;
+                    is_source = false;
+                }
+            }
+        }
+    }
+    // What moves, and where it goes first
+    for (int i = 0; i < scene->shape_count + scene->pulse_count; i++) {
+        const int pulse_index = i - scene->shape_count;
+        const Pulse* pulse = pulse_index >= 0 ? &scene->pulses[pulse_index] : nullptr;
+        for (int copy = 0; copy < (pulse ? repeaterPlaceCount(&pulse->repeater) : 1); copy++) {
+            Vector2 center = pulse ? pulse->center : sceneShapeCenter(scene, i), offset = {}, direction = {};
+            if (pulse && !repeaterOffset(&pulse->repeater, copy, &offset)) continue;
+            center = {center.x + offset.x, center.y + offset.y};
+            const Motion* motion = pulse ? &pulse->motion : &scene->shapes[i].motion;
+            const ImVec2 position = ImVec2(origin.x + (float)center.x * scale, origin.y - (float)center.y * scale);
+            const bool is_beam = pulse && pulse->angular_frequency > 0.0;
+            if (is_beam) direction = {cos(pulse->direction * M_PI / 180.0), sin(pulse->direction * M_PI / 180.0)};
+            else if (!motionIsStill(motion)) {
+                const Placement placement = motionPlacement(motion, pulse ? scenePulseCenter(pulse) : center, 0.0);
+                const Vector2 velocity = placementVelocity(&placement, center);
+                const double speed = hypot(velocity.x, velocity.y);
+                if (motion->free_density == 0.0 && speed > 0.0) direction = {velocity.x / speed, velocity.y / speed};
+            }
+            const float x = (float)direction.x, y = -(float)direction.y, length = 0.16f * side;
+            if (x != 0.0f || y != 0.0f) {
+                const ImVec2 tip = ImVec2(position.x + length * x, position.y + length * y);
+                if (is_beam) {
+                    const float half = (float)pulse->radius * scale;
+                    draw_list->AddLine(ImVec2(position.x - half * y, position.y + half * x), ImVec2(position.x + half * y, position.y - half * x), source, 2.0f);
+                }
+                draw_list->AddLine(position, tip, source, 2.0f);
+                draw_list->AddTriangleFilled(ImVec2(tip.x + 5.0f * x, tip.y + 5.0f * y), ImVec2(tip.x - 5.0f * x - 4.0f * y, tip.y - 5.0f * y + 4.0f * x), ImVec2(tip.x - 5.0f * x + 4.0f * y, tip.y - 5.0f * y - 4.0f * x), source);
+            }
+            if (pulse && pulse->is_charge) drawCharge(draw_list, position, pulse->height, IM_COL32(20, 22, 28, 255));
+            else if (pulse && !is_beam) draw_list->AddCircleFilled(position, fmaxf((float)pulse->radius * scale, 2.0f), source);
+        }
+    }
+    // The edges that send waves
+    for (int i = 0; i < 4 && scene->boundary_condition_count > 0; i++) {
+        if (scene->boundary_conditions[scene->edge_conditions[i]].amplitude == 0.0) continue;
+        const float low_x = i == EDGE_RIGHT ? end.x - 5.0f : corner.x, high_x = i == EDGE_LEFT ? corner.x + 5.0f : end.x;
+        const float low_y = i == EDGE_BOTTOM ? end.y - 5.0f : corner.y, high_y = i == EDGE_TOP ? corner.y + 5.0f : end.y;
+        draw_list->AddRectFilled(ImVec2(low_x, low_y), ImVec2(high_x, high_y), source);
+    }
+    draw_list->PopClipRect();
+}
+
 static const ImU32 PROBE_COLORS[MAX_PROBES] = {IM_COL32(255, 176, 32, 255), IM_COL32(64, 200, 120, 255), IM_COL32(220, 110, 255, 255), IM_COL32(60, 190, 255, 255)};
 
 // What is shown at a point. NaN in the solid and out of the grid.
@@ -721,6 +821,7 @@ void interfaceInitialize(Interface* interface, MemoryArena* arena, GLFWwindow* w
     interface->clipboard = memoryArenaPushArray<Scene>(arena, 1);
     interface->probe_samples = memoryArenaPushArray<ProbeSamples>(arena, 1);
     interface->files = memoryArenaPushArray<SceneFileList>(arena, 1);
+    interface->preview = memoryArenaPushArray<Scene>(arena, 1);
     interface->settings.top_down_view = {0.0f, 0.0f, 1.0f};
     interface->settings.camera = cameraOrbitAtTime(0.0);
     interface->guides_enabled = interface->alignment_turns = interface->shape_drag_enabled = true;
@@ -913,7 +1014,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         menu_height = ImGui::GetWindowHeight();
         if (ImGui::BeginMenu("File")) {
             if (ImGui::MenuItem("New", "Ctrl+N")) requested_action = FILE_ACTION_NEW;
-            if (ImGui::MenuItem("Open...", "Ctrl+O")) wants_open_dialog = true;
+            if (ImGui::MenuItem("Scenes...", "Ctrl+O")) wants_open_dialog = true;
             if (ImGui::MenuItem("Next scene", "N")) wants_next_scene = true;
             ImGui::Separator();
             if (ImGui::MenuItem("Save", "Ctrl+S")) wants_save = true;
@@ -939,8 +1040,10 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             if (ImGui::MenuItem("Select all", "Ctrl+A", false, interface->is_editing)) wants_select_all = true;
             ImGui::EndMenu();
         }
+        if (ImGui::MenuItem("Scenes")) wants_open_dialog = true;
+        ImGui::SetItemTooltip("Choose a scene (Ctrl+O)");
         if (ImGui::BeginMenu("Help")) {
-            ImGui::TextUnformatted("Space  pause          R  restart          N  next scene\n"
+            ImGui::TextUnformatted("Space  pause          R  restart          N  next scene          Ctrl+O  choose a scene\n"
                                    "Tab  2D / 3D          C  next palette          V  waves, averages, energy or its flow\n"
                                    "Esc  cancel, deselect or quit (not in the editor)\n\n"
                                    "P  save an image of the view, in the directory captures\n\n"
@@ -3595,45 +3698,126 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
     // Files
     if (wants_next_scene) {
         sceneDirectoryList(interface->files);
-        const char* name = strrchr(interface->path, '/');
-        name = name ? name + 1 : interface->path;
-        int next = 0;
-        for (int i = 0; i < interface->files->count; i++) {
-            char file_name[80];
-            snprintf(file_name, sizeof(file_name), "%s.scene", interface->files->names[i]);
-            if (strcmp(file_name, name) == 0) next = (i + 1) % interface->files->count;
-        }
         if (interface->files->count > 0) {
-            char directory[MAX_PATH_LENGTH - 80];
-            sceneDirectoryPath(directory, sizeof(directory));
-            snprintf(requested_path, sizeof(requested_path), "%s/%s.scene", directory, interface->files->names[next]);
+            const int next = (listedFile(interface->files, interface->path) + 1) % interface->files->count;
+            sceneEntryPath(&interface->files->entries[next], requested_path, sizeof(requested_path));
             requested_action = FILE_ACTION_OPEN;
         }
     }
     if (wants_open_dialog) {
         sceneDirectoryList(interface->files);
         interface->file_error[0] = '\0';
-        interface->path_input[0] = '\0';
+        interface->path_input[0] = interface->scene_search[0] = '\0';
+        interface->highlighted_file = listedFile(interface->files, interface->path);
+        if (interface->highlighted_file < 0 && interface->files->count > 0) interface->highlighted_file = 0;
+        interface->previewed_file = -1;
         ImGui::OpenPopup("Open scene");
     }
     ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
     if (ImGui::BeginPopupModal("Open scene", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-        char directory[MAX_PATH_LENGTH - 80];
-        sceneDirectoryPath(directory, sizeof(directory));
-        ImGui::TextDisabled("%s", directory);
-        ImGui::BeginChild("files", ImVec2(460.0f, 220.0f), ImGuiChildFlags_Borders);
-        for (int i = 0; i < interface->files->count; i++) {
-            if (!ImGui::Selectable(interface->files->names[i])) continue;
-            snprintf(requested_path, sizeof(requested_path), "%s/%s.scene", directory, interface->files->names[i]);
+        const SceneFileList* files = interface->files;
+        int* highlighted = &interface->highlighted_file;
+        const float preview_side = 320.0f, height = fminf(preview_side + 230.0f, fmaxf(io->DisplaySize.y - 160.0f, 200.0f));
+        ImGui::BeginGroup();
+        ImGui::SetNextItemWidth(270.0f);
+        if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+        const bool searches = ImGui::InputTextWithHint("##search", "Search", interface->scene_search, sizeof(interface->scene_search));
+        // Every word has to be in the name, the category or the description
+        int shown[MAX_LISTED_SCENES], shown_count = 0, position = -1;
+        for (int i = 0; i < files->count; i++) {
+            const SceneFileEntry* entry = &files->entries[i];
+            char words[sizeof(interface->scene_search)], readable_name[64], readable_category[64];
+            snprintf(words, sizeof(words), "%s", interface->scene_search);
+            readableName(entry->name, readable_name, sizeof(readable_name));
+            readableName(entry->category, readable_category, sizeof(readable_category));
+            bool is_shown = true;
+            char* rest = nullptr;
+            for (const char* word = strtok_r(words, " ", &rest); word; word = strtok_r(nullptr, " ", &rest)) {
+                const char* const texts[] = {entry->name, readable_name, readable_category, entry->description};
+                bool is_found = false;
+                for (const char* text : texts) is_found = is_found || ImStristr(text, nullptr, word, nullptr);
+                is_shown = is_shown && is_found;
+            }
+            if (!is_shown) continue;
+            if (i == *highlighted) position = shown_count;
+            shown[shown_count++] = i;
+        }
+        if (position < 0 || searches) {
+            position = shown_count > 0 ? 0 : -1;
+            // The first one with the text in its name is better than the ones that only mention it
+            for (int i = shown_count - 1; i >= 0 && interface->scene_search[0]; i--) {
+                char readable_name[64];
+                readableName(files->entries[shown[i]].name, readable_name, sizeof(readable_name));
+                if (ImStristr(readable_name, nullptr, interface->scene_search, nullptr)) position = i;
+            }
+        }
+        const int step = (int)ImGui::IsKeyPressed(ImGuiKey_DownArrow) - (int)ImGui::IsKeyPressed(ImGuiKey_UpArrow);
+        if (step != 0 && shown_count > 0) position = (position + step + shown_count) % shown_count;
+        *highlighted = position >= 0 ? shown[position] : -1;
+        const bool scrolls = step != 0 || searches || ImGui::IsWindowAppearing(), mouse_has_moved = io->MouseDelta.x != 0.0f || io->MouseDelta.y != 0.0f;
+        const bool is_enter = ImGui::GetActiveID() != ImGui::GetID("##path") && (ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false));
+        bool is_chosen = is_enter && *highlighted >= 0;
+        if (is_enter && !is_chosen) ImGui::SetKeyboardFocusHere(-1); // Enter leaves the text
+
+        const int current = listedFile(files, interface->path);
+        ImGui::BeginChild("files", ImVec2(270.0f, height - ImGui::GetFrameHeightWithSpacing()), ImGuiChildFlags_Borders);
+        if (shown_count == 0) ImGui::TextDisabled(files->count > 0 ? "Nothing found" : "There are no scenes");
+        for (int i = 0; i < shown_count; i++) {
+            const SceneFileEntry* entry = &files->entries[shown[i]];
+            char readable[64], label[160];
+            if (i == 0 || strcmp(entry->category, files->entries[shown[i - 1]].category) != 0) {
+                readableName(entry->category, readable, sizeof(readable));
+                ImGui::SeparatorText(entry->category[0] ? readable : "Other scenes");
+            }
+            readableName(entry->name, readable, sizeof(readable));
+            snprintf(label, sizeof(label), "%s%s##%d", readable, shown[i] == current ? "  (open)" : "", shown[i]);
+            if (ImGui::Selectable(label, shown[i] == *highlighted)) {
+                *highlighted = shown[i];
+                is_chosen = true;
+            }
+            if (ImGui::IsItemHovered() && mouse_has_moved) *highlighted = shown[i];
+            if (shown[i] == *highlighted && scrolls) ImGui::SetScrollHereY();
         }
         ImGui::EndChild();
-        ImGui::SetNextItemWidth(380.0f);
+        ImGui::EndGroup();
+
+        ImGui::SameLine();
+        ImGui::BeginChild("preview", ImVec2(preview_side + 100.0f, height));
+        if (*highlighted >= 0) {
+            const SceneFileEntry* entry = &files->entries[*highlighted];
+            if (interface->previewed_file != *highlighted) {
+                char path[MAX_PATH_LENGTH];
+                sceneEntryPath(entry, path, sizeof(path));
+                interface->previewed_file = *highlighted;
+                interface->preview_error[0] = '\0';
+                if (!sceneFileLoad(interface->preview, path, scratch, interface->preview_error, sizeof(interface->preview_error))) memset(interface->preview, 0, sizeof(Scene));
+            }
+            const ImVec2 corner = ImGui::GetCursorScreenPos();
+            const float side = fminf(preview_side, height - 120.0f);
+            if (interface->preview_error[0]) ImGui::TextWrapped("%s", interface->preview_error);
+            else {
+                drawPreview(ImGui::GetWindowDrawList(), scratch, interface->preview, ImVec2(corner.x + 0.5f * (preview_side + 100.0f - side), corner.y), side);
+                ImGui::Dummy(ImVec2(preview_side, side));
+            }
+            char readable[64];
+            readableName(entry->name, readable, sizeof(readable));
+            ImGui::SeparatorText(readable);
+            if (entry->description[0]) ImGui::TextWrapped("%s", entry->description);
+            else ImGui::TextDisabled("Without description. It is the comment at the start of its file");
+        }
+        ImGui::EndChild();
+
+        ImGui::SetNextItemWidth(420.0f);
+        bool opens_path = false;
         bool is_entered = ImGui::InputTextWithHint("##path", "or the path of another file", interface->path_input, sizeof(interface->path_input), ImGuiInputTextFlags_EnterReturnsTrue);
         ImGui::SameLine();
-        ImGui::BeginDisabled(!interface->path_input[0]);
-        if (ImGui::Button("Open", ImVec2(72.0f, 0.0f)) || (is_entered && interface->path_input[0])) snprintf(requested_path, sizeof(requested_path), "%s", interface->path_input);
+        ImGui::BeginDisabled(!interface->path_input[0] && *highlighted < 0);
+        if (ImGui::Button("Open", ImVec2(110.0f, 0.0f)) || is_entered) is_chosen = opens_path = true; // a path that is written comes first
         ImGui::EndDisabled();
-        if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) ImGui::CloseCurrentPopup();
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(110.0f, 0.0f)) || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) ImGui::CloseCurrentPopup();
+        else if (opens_path && interface->path_input[0]) snprintf(requested_path, sizeof(requested_path), "%s", interface->path_input);
+        else if (is_chosen && *highlighted >= 0) sceneEntryPath(&files->entries[*highlighted], requested_path, sizeof(requested_path));
         if (requested_path[0]) {
             requested_action = FILE_ACTION_OPEN;
             ImGui::CloseCurrentPopup();
