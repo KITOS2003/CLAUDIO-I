@@ -1,0 +1,101 @@
+# ondas
+
+A simulator of waves in two dimensions, in real time, with an editor to draw what they
+run into: obstacles, mirrors, lenses, cavities, crystals.
+
+![Waves around obstacles, in 3D](images/simulation.png)
+![A lens in the scene editor](images/editor.png)
+
+- The wave equation is solved with Runge-Kutta 4 and the cut cell method, so curved
+  boundaries are followed exactly instead of as a staircase of cells. It is second order accurate
+- Shapes are made of lines, circles, ellipses, parabolas and Bezier curves
+- Boundaries can be Dirichlet (also oscillating), Neumann, absorbing or periodic
+- Lenses with another wave speed, pulses, laser-like beams, and shapes repeated in patterns
+- It uses all the cores, and AVX2 if the processor has it. With a Ryzen 7 5700U a grid of
+  1024 x 1024 runs at 60 fps
+
+## Requirements
+
+Linux with Wayland on x86-64, and a graphics driver with Vulkan 1.3.
+
+To compile it:
+
+- **GCC 15 or newer.** Older versions don't have `#embed`, which includes the font. Debian 13,
+  for instance, has GCC 14 and can't compile it
+- `glslang`, for the shaders
+- `git`, `wayland-scanner` and an internet connection, only to prepare the dependencies
+
+The code only uses the C standard library. The dependencies (GLFW, Dear ImGui and the Vulkan
+loader) are downloaded by a script and linked statically. Only the Wayland and xkbcommon
+libraries, which every Wayland desktop has, are loaded from the system.
+
+**NixOS**, or any system with Nix: only `git` and GCC are needed, the script gets the rest.
+
+**Debian and derivatives**, if their GCC is new enough (`gcc --version`):
+
+    sudo apt install git gcc g++ glslang-tools libwayland-bin libwayland-client0 libwayland-cursor0 libxkbcommon0
+
+The driver is in `mesa-vulkan-drivers` for AMD and Intel. In other distributions the packages
+have similar names.
+
+## Compilation
+
+    ./vendor.sh     # only once: downloads and compiles the dependencies in vendor/
+    ./build.sh      # makes build/ondas_release and build/ondas_debug
+
+Together they take about a minute. `./build.sh release` makes only the fast version, and
+`./build.sh release double` one that computes with `double` instead of `float`, slower and only
+useful for very big grids. To check that everything works:
+
+    build/tests_release
+
+## Use
+
+    build/ondas_release                         # a scene with some obstacles
+    build/ondas_release --3d
+    build/ondas_release --scene laser
+    build/ondas_release --scene lens --edit     # in the scene editor
+
+| Option | |
+|---|---|
+| `--scene NAME_OR_FILE` | One of the included scenes, or the path of a file |
+| `--edit` | Start in the scene editor |
+| `--3d` | Start in 3D |
+| `--grid SIZE` | Vertices per side, 1024 by default |
+| `--cells-per-vertex COUNT` | More cells for each vertex, for more precision |
+| `--damping VALUE` | Instead of the one of the scene |
+| `--threads COUNT` | One for each physical core by default |
+| `--no-ao` | Without ambient occlusion, faster in 3D |
+| `--no-pinning` | Let the system move the threads between cores |
+| `--help` | List the options and the scenes |
+
+The included scenes are `brewster`, `crystal`, `ellipse`, `heart`, `laser`, `lens`, `obstacles`,
+`parabola` and `periodic`.
+
+### Keys
+
+| | |
+|---|---|
+| Space | Pause |
+| R | Restart |
+| N | Next scene |
+| Tab | Change between 2D and 3D |
+| Wheel, drag | Zoom and move the view in 2D |
+| Drag, W A S D Q E | Look around and move in 3D (Shift: faster) |
+| O | Orbit around the grid in 3D |
+| Esc | Cancel, deselect, or quit if not in the editor |
+
+### Editor
+
+The "+" buttons place a new shape: click in the view, or drag to choose its size. "Draw" makes
+one point by point, and Enter closes it. Click a shape to select it, drag it to move it, and use its handles to
+change it: white squares are its points, the green circle rotates it and the green square
+resizes it. The right click menu has the rest, like turning a shape into a lens or repeating it
+in a pattern. The panel on the left has the exact values, and Ctrl+click on a slider lets you
+type them.
+
+Undo, copy, paste and save have the usual shortcuts. The Help menu has the complete list,
+including how to align things with each other.
+
+Scenes are text files that can also be written by hand. The format is described in
+[`src/scene_file.h`](src/scene_file.h), and [`scenes`](scenes) has examples.
