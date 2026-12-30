@@ -479,6 +479,106 @@ static void shapeTypeButtons(Scene* scene, uint64_t shapes) {
     }
 }
 
+// The motion of several shapes, without the lenses
+struct CommonMotion {
+    bool has_shapes, is_common;
+    Motion motion;         // of the first one
+    Vector2 center;        // of all of them
+    Vector2 turning_point; // the center if they don't turn
+    double radius;         // from the turning point to the farthest one of theirs, approximately but never less
+};
+
+static CommonMotion commonMotion(const Scene* scene, uint64_t shapes) {
+    CommonMotion common = {};
+    common.is_common = true;
+    uint64_t solids = 0;
+    for (int i = 0; i < scene->shape_count; i++) solids |= (shapes >> i & 1) && scene->shapes[i].type != SHAPE_LENS ? (uint64_t)1 << i : 0;
+    if (solids == 0) return common;
+    const int first = __builtin_ctzll(solids);
+    common.has_shapes = true;
+    common.motion = scene->shapes[first].motion;
+    common.center = sceneShapeCenter(scene, first);
+    common.turning_point = {common.center.x + common.motion.center_offset.x, common.center.y + common.motion.center_offset.y};
+    Vector2 low, high;
+    sceneItemsBounds(scene, {solids, 0}, &low, &high);
+    if (solids & (solids - 1)) common.center = {0.5 * (low.x + high.x), 0.5 * (low.y + high.y)};
+    if (common.motion.angular_velocity == 0.0) common.turning_point = common.center;
+    for (int i = first + 1; i < scene->shape_count; i++) {
+        if (!(solids >> i & 1)) continue;
+        const Motion *a = &common.motion, *b = &scene->shapes[i].motion;
+        const Vector2 center = sceneShapeCenter(scene, i);
+        common.is_common = common.is_common && a->velocity.x == b->velocity.x && a->velocity.y == b->velocity.y && a->angular_frequency == b->angular_frequency && a->angular_velocity == b->angular_velocity
+            && (a->angular_velocity == 0.0 || hypot(center.x + b->center_offset.x - common.turning_point.x, center.y + b->center_offset.y - common.turning_point.y) < 1e-6);
+    }
+    common.radius = hypot(fmax(high.x - common.turning_point.x, common.turning_point.x - low.x), fmax(high.y - common.turning_point.y, common.turning_point.y - low.y));
+    return common;
+}
+
+static void motionSliders(Scene* scene, uint64_t shapes) {
+    const CommonMotion common = commonMotion(scene, shapes);
+    if (!common.has_shapes) return;
+    ImGui::PushID("motion");
+    ImGui::SeparatorText("Motion");
+    if (!common.is_common) ImGui::TextDisabled("They move in different ways. Any change here\nmakes them move together, like the first one");
+    Motion motion = common.motion;
+    Vector2 turning_point = common.turning_point;
+    const double wave_speed = scene->wave_speed, max_speed = MAX_SHAPE_SPEED * wave_speed;
+    double speed = hypot(motion.velocity.x, motion.velocity.y), direction = speed > 0.0 ? atan2(motion.velocity.y, motion.velocity.x) * 180.0 / M_PI : 0.0;
+    bool has_changed = false;
+    int type = speed == 0.0 ? 0 : motion.angular_frequency == 0.0 ? 1 : 2;
+    const char* const type_names[] = {"Still", "Constant speed", "Back and forth"};
+    if (ImGui::Combo("Along a line", &type, type_names, ARRAY_COUNT(type_names))) {
+        has_changed = true;
+        if (type == 2) speed = 0.15 * wave_speed;
+        else if (type == 1 && speed == 0.0) speed = 0.2 * wave_speed;
+        else if (type == 0) speed = 0.0;
+        motion.angular_frequency = type == 2 ? speed / 0.2 : 0.0;
+    }
+    // What the rotation leaves
+    const double max_line_speed = fmax(max_speed - fabs(motion.angular_velocity) * M_PI / 180.0 * common.radius, 0.001 * wave_speed);
+    if (type == 1) {
+        has_changed |= numberSlider("Speed", &speed, 0.001 * wave_speed, max_line_speed, 0.001 * wave_speed, max_line_speed, "%.4g");
+    } else if (type == 2) {
+        double distance = speed / motion.angular_frequency, period = 2.0 * M_PI / motion.angular_frequency;
+        const double max_distance = max_line_speed / motion.angular_frequency, min_period = 2.0 * M_PI * distance / max_line_speed;
+        const bool changes_distance = numberSlider("Distance", &distance, 0.005, fmin(max_distance, 1.0), 0.001, max_distance, "%.4g");
+        ImGui::SetItemTooltip("To each side of where it is drawn");
+        const bool changes_period = numberSlider("Period", &period, min_period, fmax(20.0 / wave_speed, 2.0 * min_period), min_period, 1e4 / wave_speed, "%.4g", ImGuiSliderFlags_Logarithmic);
+        ImGui::SetItemTooltip("Time to go and come back. The shortest one depends on the distance");
+        if (changes_distance || changes_period) {
+            has_changed = true;
+            if (changes_period) motion.angular_frequency = 2.0 * M_PI / period;
+            speed = distance * motion.angular_frequency;
+        }
+    }
+    if (type != 0) has_changed |= numberSlider("Direction", &direction, -180.0, 180.0, -360.0, 360.0, "%.4g deg");
+    const double max_turn = fmax(max_speed - speed, 0.0) / common.radius * 180.0 / M_PI;
+    const bool turned = motion.angular_velocity != 0.0;
+    has_changed |= numberSlider("Turning speed", &motion.angular_velocity, -fmin(max_turn, 180.0), fmin(max_turn, 180.0), -max_turn, max_turn, "%.4g deg/time");
+    ImGui::SetItemTooltip("Counterclockwise. Its farthest point can't go faster than half of the speed of the waves");
+    if (turned) {
+        has_changed |= pointSlider("Turns around", &turning_point.x);
+        if (hypot(turning_point.x - common.center.x, turning_point.y - common.center.y) > 1e-9 && ImGui::Button("Turn around its center")) {
+            turning_point = common.center;
+            has_changed = true;
+        }
+    }
+    if (type != 0 || turned) {
+        const double fastest = speed + fabs(motion.angular_velocity) * M_PI / 180.0 * common.radius;
+        ImGui::TextDisabled("Up to %.0f%% of the speed of the waves", 100.0 * fastest / wave_speed);
+        if (fastest > max_speed * 1.001) ImGui::TextDisabled("The maximum is %.0f%%", 100.0 * MAX_SHAPE_SPEED);
+    }
+    if (has_changed) {
+        // Without rounding errors in the usual directions
+        double x = cos(direction * M_PI / 180.0), y = sin(direction * M_PI / 180.0);
+        if (fabs(x) < 1e-12) x = 0.0;
+        if (fabs(y) < 1e-12) y = 0.0;
+        motion.velocity = speed > 0.0 ? Vector2{speed * x, speed * y} : Vector2{};
+        sceneSetMotion(scene, shapes, motion, turning_point);
+    }
+    ImGui::PopID();
+}
+
 // Of all the lenses in shapes, the rest don't change. If they have different values, the
 // sliders say it and changing one gives the same value to all of them.
 static void lensSliders(Scene* scene, uint64_t shapes) {
@@ -720,7 +820,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
             const DragType drag = interface->drag;
             if (interface->measure_tool != MEASURE_NONE) interface->measure_tool = MEASURE_NONE;
-            else if (drag == DRAG_SELECTION || drag == DRAG_HANDLE || drag == DRAG_ROTATION || drag == DRAG_SCALE || drag == DRAG_SPACING || drag == DRAG_COPY_ROTATION) {
+            else if (drag == DRAG_SELECTION || drag == DRAG_HANDLE || drag == DRAG_ROTATION || drag == DRAG_SCALE || drag == DRAG_SPACING || drag == DRAG_COPY_ROTATION || drag == DRAG_MOTION) {
                 memcpy(scene, &interface->history[interface->history_position], sizeof(Scene));
                 interface->drag = DRAG_NONE;
             } else if (drag == DRAG_AREA) {
@@ -817,6 +917,9 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                                    "  rotate every copy in its place. The green circle rotates the whole set\n"
                                    "  In its panel, Pattern makes several rows: grid, triangular, honeycomb or kagome. The orange circle\n"
                                    "  of the last row changes the step between them. Disorder moves every copy at random\n"
+                                   "  Motion, at the end of its panel, makes a shape or a group move at a constant speed, back and forth, or\n"
+                                   "  turn. Drag the red circle to change its speed and direction (Shift: in steps of 15 degrees) or how far\n"
+                                   "  it goes, and the red square to change the point it turns around\n"
                                    "  Its first copy and these circles are only aligned with the repeater itself and with what was\n"
                                    "  marked with A\n"
                                    "  Hold A to align: click one or two things and drag another. With one it follows its center,\n"
@@ -1256,6 +1359,8 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             ImGui::SameLine();
             if (ImGui::Button("Delete")) wants_delete = true;
 
+            const double previous_orientation = alignmentOrientation(scene, {shape_bit, 0});
+            const ShapeForm previous_form = shape->form;
             const bool is_grating = shape->form == FORM_GRATING, has_fixed_sides = shape->form == FORM_RECTANGLE || shape->form == FORM_MIRROR || shape->form == FORM_BICONVEX || is_grating;
             if (shape->form == FORM_RECTANGLE) {
                 Rectangle rectangle = sceneGetRectangle(scene, shape_index);
@@ -1424,6 +1529,15 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                     }
                 }
             }
+            // With the sliders it also turns with the shape
+            const double rotation = shape->form == previous_form ? remainder(alignmentOrientation(scene, {shape_bit, 0}) - previous_orientation, 360.0) : 0.0;
+            if (rotation != 0.0 && shape->repeater.count <= 1 && !motionIsStill(&shape->motion)) {
+                Motion* motion = &shape->motion;
+                const double c = cos(rotation * M_PI / 180.0), d = sin(rotation * M_PI / 180.0);
+                motion->velocity = {c * motion->velocity.x - d * motion->velocity.y, d * motion->velocity.x + c * motion->velocity.y};
+                motion->center_offset = {c * motion->center_offset.x - d * motion->center_offset.y, d * motion->center_offset.x + c * motion->center_offset.y};
+            }
+            motionSliders(scene, shape_bit);
             ImGui::PopID();
         }
 
@@ -1449,6 +1563,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             if (ImGui::Button("Duplicate")) wants_duplicate = true;
             ImGui::SameLine();
             if (ImGui::Button("Delete")) wants_delete = true;
+            motionSliders(scene, group.shapes);
             ImGui::PopID();
         }
 
@@ -1540,6 +1655,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             else snprintf(label, sizeof(label), "%d  %s, %d curve%s", i + 1, type_name, shape->curve_count, shape->curve_count == 1 ? "" : "s");
             const size_t length = strlen(label);
             if (shape->repeater.count > 1) snprintf(label + length, sizeof(label) - length, ", x%d", repeaterCopyCount(&shape->repeater));
+            if (!motionIsStill(&shape->motion)) snprintf(label + strlen(label), sizeof(label) - strlen(label), ", moves");
             if (ImGui::Selectable(label, selectedItems(interface).shapes >> i & 1)) {
                 if (io->KeyCtrl) toggleItem(interface, SELECTION_SHAPE, i);
                 else selectItems(interface, {(uint64_t)1 << i, 0});
@@ -1708,9 +1824,21 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             bool is_control;
         };
         const int max_handles = 1024;
-        const int rotation_handle = -1, scale_handle = -2, spacing_handle = -3, copy_rotation_handle = -4; // instead of the curve
+        const int rotation_handle = -1, scale_handle = -2, spacing_handle = -3, copy_rotation_handle = -4, motion_handle = -5; // instead of the curve
         Handle handles[max_handles];
         int handle_count = 0;
+        // Before the others, the ones of a circle could be in the same place. The arrow is what it moves in a unit of
+        // time if the waves have speed 1, or half of the way that goes back and forth
+        const CommonMotion common_motion = interface->is_editing && interface->selection != SELECTION_NONE ? commonMotion(scene, selectedItems(interface).shapes) : CommonMotion{};
+        const bool shows_common_motion = common_motion.has_shapes && common_motion.is_common && !motionIsStill(&common_motion.motion);
+        const double motion_scale = 1.0 / (common_motion.motion.angular_frequency > 0.0 ? common_motion.motion.angular_frequency : scene->wave_speed);
+        if (shows_common_motion) {
+            const Motion* motion = &common_motion.motion;
+            const Vector2 start = common_motion.turning_point;
+            if (motion->velocity.x != 0.0 || motion->velocity.y != 0.0) handles[handle_count++] = {motion_handle, 0, {start.x + motion_scale * motion->velocity.x, start.y + motion_scale * motion->velocity.y}, true};
+            // At the center it would hide the handle that moves the shape
+            if (motion->angular_velocity != 0.0 && hypot(start.x - common_motion.center.x, start.y - common_motion.center.y) > 0.5 * pick_distance) handles[handle_count++] = {motion_handle, 1, start, false};
+        }
         if (interface->is_editing && interface->selection == SELECTION_PULSE) {
             const Pulse* pulse = &scene->pulses[interface->selected_index];
             // The one of a beam is at its left
@@ -1882,7 +2010,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             double closest = pick_distance;
             for (int i = 0; i < handle_count; i++) {
                 double distance = hypot(handles[i].position.x - mouse.x, handles[i].position.y - mouse.y);
-                if (distance >= closest || (picks_references && (handles[i].curve >= 0 || handles[i].curve == scale_handle))) continue;
+                if (distance >= closest || (picks_references && (handles[i].curve >= 0 || handles[i].curve == scale_handle || handles[i].curve == motion_handle))) continue;
                 closest = distance;
                 hovered_handle = i;
             }
@@ -2034,7 +2162,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             } else if (uses_editor && hovered_handle >= 0) {
                 const Handle* handle = &handles[hovered_handle];
                 interface->drag = handle->curve == rotation_handle ? DRAG_ROTATION : handle->curve == scale_handle ? DRAG_SCALE : handle->curve == spacing_handle ? DRAG_SPACING
-                    : handle->curve == copy_rotation_handle ? DRAG_COPY_ROTATION : DRAG_HANDLE;
+                    : handle->curve == copy_rotation_handle ? DRAG_COPY_ROTATION : handle->curve == motion_handle ? DRAG_MOTION : DRAG_HANDLE;
                 interface->drag_start = handle->position;
                 interface->drag_orientation = interface->drag == DRAG_COPY_ROTATION ? copy_orientation : selection_orientation;
                 if (interface->drag == DRAG_COPY_ROTATION) interface->drag_center = copy_center;
@@ -2240,6 +2368,29 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             sceneSetRepeater(scene, item, repeater);
             const Vector2 center = repeaterCenter(&repeater);
             sceneTranslateItems(scene, item, {center.x - previous_center.x, center.y - previous_center.y});
+        }
+        if (interface->drag == DRAG_MOTION && is_dragging) {
+            memcpy(scene, &interface->history[interface->history_position], sizeof(Scene));
+            const uint64_t shapes = selectedItems(interface).shapes;
+            const CommonMotion common = commonMotion(scene, shapes);
+            Motion motion = common.motion;
+            Vector2 turning_point = common.turning_point;
+            if (interface->drag_point == 1) {
+                turning_point = snapped_mouse;
+                if (!io->KeyAlt && hypot(mouse.x - common.center.x, mouse.y - common.center.y) < pick_distance) turning_point = common.center;
+                snprintf(drag_label, sizeof(drag_label), "turns around %.3f, %.3f", turning_point.x, turning_point.y);
+            } else {
+                const double scale = 1.0 / (motion.angular_frequency > 0.0 ? motion.angular_frequency : scene->wave_speed);
+                const double max_speed = fmax(MAX_SHAPE_SPEED * scene->wave_speed - fabs(motion.angular_velocity) * M_PI / 180.0 * common.radius, 0.001 * scene->wave_speed);
+                double distance = hypot(snapped_mouse.x - turning_point.x, snapped_mouse.y - turning_point.y);
+                double direction = distance > 0.0 ? atan2(snapped_mouse.y - turning_point.y, snapped_mouse.x - turning_point.x) : 0.0;
+                if (io->KeyShift) direction = round(direction * 12.0 / M_PI) * M_PI / 12.0;
+                const double speed = fmin(fmax(distance, 0.005) / scale, max_speed);
+                motion.velocity = {speed * cos(direction), speed * sin(direction)};
+                if (motion.angular_frequency > 0.0) snprintf(drag_label, sizeof(drag_label), "%.3f to each side, %.1f deg", speed * scale, direction * 180.0 / M_PI);
+                else snprintf(drag_label, sizeof(drag_label), "speed %.3f, %.1f deg", speed, direction * 180.0 / M_PI);
+            }
+            sceneSetMotion(scene, shapes, motion, turning_point);
         }
         if (interface->drag == DRAG_HANDLE && is_dragging) {
             memcpy(scene, &interface->history[interface->history_position], sizeof(Scene));
@@ -2616,6 +2767,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             const int edge_corners[4][2] = {{3, 0}, {1, 2}, {2, 3}, {0, 1}}; // indexed by DomainEdge
             for (int i = 0; i < 4; i++) draw_list->AddLine(corners[edge_corners[i][0]], corners[edge_corners[i][1]], boundaryColor(scene->edge_conditions[i]), 4.0f);
 
+            const ImU32 motion_color = IM_COL32(225, 60, 60, 255);
             const SceneItems selected = selectedItems(interface);
             const bool is_group = interface->selection == SELECTION_GROUP;
             const int curve_segment_count = curveSegments(scene, 64);
@@ -2696,6 +2848,67 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                     draw_list->AddCircleFilled(position, 4.0f, is_selected ? selected_color : black);
                 }
             }
+            // The paths of what moves. A selected group that moves together only has one
+            bool common_was_drawn = false;
+            for (int i = 0; i < scene->shape_count; i++) {
+                const Shape* shape = &scene->shapes[i];
+                const Motion* motion = &shape->motion;
+                const bool is_selected = selected.shapes >> i & 1;
+                if (motionIsStill(motion)) continue;
+                const ImU32 color = is_selected ? motion_color : IM_COL32(225, 60, 60, 130);
+                const float thickness = is_selected ? 2.0f : 1.5f;
+                // Its outline at both ends of the way
+                for (int end = -1; end <= 1 && is_selected && motion->angular_frequency > 0.0 && motion->angular_velocity == 0.0; end += 2) {
+                    const double x = end * motion->velocity.x / motion->angular_frequency, y = end * motion->velocity.y / motion->angular_frequency;
+                    for (int j = 0; j < shape->curve_count && repeaterPlaceCount(&shape->repeater) <= 24; j++) {
+                        const Curve* curve = &scene->curves[shape->first_curve + j];
+                        for (int copy = 0; copy < repeaterPlaceCount(&shape->repeater); copy++) {
+                            Vector2 offset;
+                            if (!repeaterOffset(&shape->repeater, copy, &offset)) continue;
+                            for (int k = 0; k <= 32; k++) {
+                                const Vector2 point = curveEvaluate(curve, curve->t_start + (curve->t_end - curve->t_start) * k / 32);
+                                draw_list->PathLineTo(ImVec2(origin.x + (float)(point.x + offset.x + x) * pixels_per_unit, origin.y - (float)(point.y + offset.y + y) * pixels_per_unit));
+                            }
+                            draw_list->PathStroke(IM_COL32(225, 60, 60, 110), 1.5f);
+                        }
+                    }
+                }
+                const bool uses_common = is_selected && shows_common_motion;
+                if (uses_common && common_was_drawn) continue;
+                common_was_drawn = common_was_drawn || uses_common;
+                const Vector2 own_center = sceneShapeCenter(scene, i);
+                const Vector2 center = uses_common ? common_motion.turning_point : Vector2{own_center.x + motion->center_offset.x, own_center.y + motion->center_offset.y};
+                const ImVec2 start = ImVec2(origin.x + (float)center.x * pixels_per_unit, origin.y - (float)center.y * pixels_per_unit);
+                const double speed = hypot(motion->velocity.x, motion->velocity.y);
+                if (speed > 0.0) {
+                    const bool goes_back = motion->angular_frequency > 0.0;
+                    const float x = (float)(motion->velocity.x / speed), y = -(float)(motion->velocity.y / speed); // on the screen
+                    const float length = (float)(speed / (goes_back ? motion->angular_frequency : scene->wave_speed)) * pixels_per_unit;
+                    const ImVec2 tip = ImVec2(start.x + length * x, start.y + length * y), other_end = ImVec2(start.x - length * x, start.y - length * y);
+                    draw_list->AddLine(goes_back ? other_end : start, tip, color, thickness);
+                    if (goes_back) draw_list->AddLine(ImVec2(other_end.x - 7.0f * y, other_end.y + 7.0f * x), ImVec2(other_end.x + 7.0f * y, other_end.y - 7.0f * x), color, thickness);
+                    // Where it goes after that, until it is far out of the domain
+                    for (float along = length + 6.0f; !goes_back && along < 4.0f * pixels_per_unit; along += 12.0f) {
+                        const ImVec2 dash = ImVec2(start.x + along * x, start.y + along * y);
+                        draw_list->AddLine(dash, ImVec2(dash.x + 5.0f * x, dash.y + 5.0f * y), color, 1.0f);
+                    }
+                    // Before the handle, that would cover it
+                    const float back = is_selected ? 6.0f : 0.0f;
+                    const ImVec2 point = ImVec2(tip.x - back * x, tip.y - back * y);
+                    draw_list->AddTriangleFilled(point, ImVec2(point.x - 11.0f * x - 5.0f * y, point.y - 11.0f * y + 5.0f * x), ImVec2(point.x - 11.0f * x + 5.0f * y, point.y - 11.0f * y - 5.0f * x), color);
+                }
+                if (motion->angular_velocity != 0.0) {
+                    // An arc around the point with an arrow in its direction, clockwise angles on the screen are positive
+                    const float radius = 20.0f, sense = motion->angular_velocity > 0.0 ? -1.0f : 1.0f, end = sense * 4.4f;
+                    draw_list->PathArcTo(start, radius, fminf(0.0f, end), fmaxf(0.0f, end), 32);
+                    draw_list->PathStroke(color, thickness);
+                    const ImVec2 tip = ImVec2(start.x + radius * cosf(end), start.y + radius * sinf(end));
+                    const float x = -sense * sinf(end), y = sense * cosf(end);
+                    draw_list->AddTriangleFilled(ImVec2(tip.x + 10.0f * x, tip.y + 10.0f * y), ImVec2(tip.x - 5.0f * y, tip.y + 5.0f * x), ImVec2(tip.x + 5.0f * y, tip.y - 5.0f * x), color);
+                    draw_list->AddLine(ImVec2(start.x - 6.0f, start.y), ImVec2(start.x + 6.0f, start.y), color, thickness);
+                    draw_list->AddLine(ImVec2(start.x, start.y - 6.0f), ImVec2(start.x, start.y + 6.0f), color, thickness);
+                }
+            }
             if (is_group && interface->tool == TOOL_SELECT) {
                 ImVec2 corners[4];
                 for (int i = 0; i < 4; i++) corners[i] = ImVec2(origin.x + (float)selection_corners[i].x * pixels_per_unit, origin.y - (float)selection_corners[i].y * pixels_per_unit);
@@ -2708,11 +2921,11 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 draw_list->AddRect(low, high, selected_color, 0.0f, 1.5f);
             }
             for (int i = 0; i < handle_count && interface->tool == TOOL_SELECT; i++) {
-                if (picks_references && (handles[i].curve >= 0 || handles[i].curve == scale_handle)) continue; // they can't be used now
+                if (picks_references && (handles[i].curve >= 0 || handles[i].curve == scale_handle || handles[i].curve == motion_handle)) continue; // they can't be used now
                 // While dragging they are one frame old, but the mouse is over the moving one
                 ImVec2 position = ImVec2(origin.x + (float)handles[i].position.x * pixels_per_unit, origin.y - (float)handles[i].position.y * pixels_per_unit);
                 bool is_transform = handles[i].curve < 0;
-                ImU32 fill = i == hovered_handle ? selected_color : handles[i].curve == spacing_handle ? IM_COL32(250, 175, 50, 255) : handles[i].curve == copy_rotation_handle ? IM_COL32(185, 125, 255, 255) : is_transform ? IM_COL32(90, 215, 130, 255) : white;
+                ImU32 fill = i == hovered_handle ? selected_color : handles[i].curve == spacing_handle ? IM_COL32(250, 175, 50, 255) : handles[i].curve == copy_rotation_handle ? IM_COL32(185, 125, 255, 255) : handles[i].curve == motion_handle ? motion_color : is_transform ? IM_COL32(90, 215, 130, 255) : white;
                 if (handles[i].is_control) {
                     draw_list->AddCircleFilled(position, 5.0f, fill);
                     draw_list->AddCircle(position, 5.0f, black, 0, 1.5f);
@@ -3172,6 +3385,9 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             Repeater repeater = sceneGetRepeater(scene, items);
             const int place_count = repeaterPlaceCount(&repeater), copies = repeaterCopyCount(&repeater) - 1;
             const int curve_count = items.shapes ? scene->shapes[interface->selected_index].curve_count : 0;
+            const Motion motion = items.shapes ? scene->shapes[interface->selected_index].motion : Motion{};
+            const Vector2 center = items.shapes ? sceneShapeCenter(scene, interface->selected_index) : Vector2{};
+            const Vector2 turning_point = {center.x + motion.center_offset.x, center.y + motion.center_offset.y};
             if (scene->shape_count + (items.shapes ? copies : 0) > MAX_SHAPES || scene->curve_count + copies * curve_count > MAX_CURVES
                 || scene->pulse_count + (items.pulses ? copies : 0) > MAX_PULSES) {
                 snprintf(interface->file_error, sizeof(interface->file_error), "There is no space to separate them in the scene. It can have %d shapes, %d curves and %d pulses.",
@@ -3192,6 +3408,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                     all.shapes |= pasted.shapes;
                     all.pulses |= pasted.pulses;
                 }
+                if (items.shapes && !motionIsStill(&motion)) sceneSetMotion(scene, all.shapes, motion, turning_point); // still together
                 scratch->used = scratch_start;
                 selectItems(interface, all);
             }

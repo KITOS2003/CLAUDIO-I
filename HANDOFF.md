@@ -23,7 +23,8 @@ GitHub (`origin`) when they want.
 The stages agreed with the user: (1) the physics and the local rebuild, without interface; (2) motion in the
 editor: constant speed, oscillation along a line or rotation, saved in the scene, with the path drawn;
 (3) moving lenses; (4) dragging shapes while the simulation runs; (5) maybe, shapes pushed by the waves.
-Shapes go through each other. Stage 1 is written and tested:
+Shapes go through each other. Stages 1 and 2 are written and tested.
+The physics and the local rebuild:
 
 - `Shape.motion`. Neumann boundaries that move are the conserving ones: c^2 u_n + V_n u_t = 0, without
   pushing the medium. Dirichlet ones have u = 0 at the moving wall. Both reflect with the Doppler effect
@@ -37,8 +38,19 @@ Shapes go through each other. Stage 1 is written and tested:
   when a shape goes through them. Without that, closed faces push their cells forever and it explodes
 - Errors with 128 cells against exact solutions are from 0.0006 to 0.005 for waves of height 1. Order 2
   with Dirichlet. Neumann has a small part of first order, seen in a moving round cavity: 0.0011 at 256 cells
-- Not done: reading and writing `motion` in the files, transforming it with the shape, the boundaries that
-  are drawn and the mask of the renderer (they stay at the first place). That is for stage 2
+
+The editor:
+
+- "Motion" at the end of the panel of a shape or a group: along a line at constant speed or back and forth,
+  and a turning speed around any point. The red circle and the red square do the same in the view
+- In the files, `moves` and `turns`. The point it turns around is stored relative to the center of the shape
+  (`sceneShapeCenter`), so it follows any way of editing it. A group moves together because all its shapes
+  have the same motion around the same point (`sceneSetMotion`)
+- In the editor shapes are drawn where they start, and the simulation shows the solid where it is now
+- The averages count as no waves the time while something covers a place
+- Too fast is an error of `simulationInitialize`, so there is no simulation until it is changed
+- In the program at 1024: eight bars that move at 96% of the requested speed, and the scene `doppler` at 100%.
+  Over 0.2 c the work is double: with its mirror at 0.24 c it was 65%
 
 ms per step with 8 threads and closed edges. The time step is also a bit smaller than in most still scenes:
 
@@ -356,7 +368,7 @@ Results must be identical with any number of threads; the tests check it.
 
 ## Check scripts, in `tools`
 
-- `editor_checks.sh`: the editor with scripted mouse and keyboard, 312 checks
+- `editor_checks.sh`: the editor with scripted mouse and keyboard, 329 checks
 - `screenshot.sh NAME [options]`: image of the window with the interface
 - `frame_times.sh [COMMIT]`: time of each part of a frame at 1024 and 2048, 2D and 3D
 - `compare_images.sh COMMIT`: same moments drawn by a commit and by the current source

@@ -101,7 +101,7 @@ int main(int argument_count, char** arguments) {
     int max_vertices_per_side = max_cells_per_side < 2048 ? max_cells_per_side : 2048;
     if (grid_size > max_vertices_per_side) max_vertices_per_side = grid_size;
     const size_t scratch_size = simulationScratchSize(max_cells_per_side);
-    MemoryArena arena = memoryArenaCreateFromSystem(simulationArenaSize(max_cells_per_side, max_thread_count) + scratch_size + 3 * (size_t)max_vertices_per_side * max_vertices_per_side * sizeof(float) + 300 * 1024 * 1024);
+    MemoryArena arena = memoryArenaCreateFromSystem(simulationArenaSize(max_cells_per_side, max_thread_count) + scratch_size + 5 * (size_t)max_vertices_per_side * max_vertices_per_side * sizeof(float) + 300 * 1024 * 1024);
     MemoryArena scratch = memoryArenaSplit(&arena, scratch_size);
     ThreadPool* pool = memoryArenaPushArray<ThreadPool>(&arena, 1);
     threadPoolInitialize(pool, &arena, max_thread_count);
@@ -156,8 +156,9 @@ int main(int argument_count, char** arguments) {
     }
 
     int boundary_vertex_count = 0;
-    int* boundary_vertices = nullptr;
-    float* boundary_amplitudes = nullptr;
+    int* boundary_vertices = memoryArenaPushArrayUncleared<int>(&arena, (size_t)max_vertices_per_side * max_vertices_per_side);
+    float* boundary_amplitudes = memoryArenaPushArrayUncleared<float>(&arena, (size_t)max_vertices_per_side * max_vertices_per_side);
+    bool boundary_is_outdated = false;
     float* averages = memoryArenaPushArrayUncleared<float>(&arena, (size_t)max_vertices_per_side * max_vertices_per_side);
     float* flows = memoryArenaPushArrayUncleared<float>(&arena, 2 * (size_t)max_vertices_per_side * max_vertices_per_side);
     double average_start_time = 0.0, average_last_time = 0.0, flow_start_time = 0.0, flow_last_time = 0.0;
@@ -207,19 +208,10 @@ int main(int argument_count, char** arguments) {
                 scratch.used = simulation_scratch_start; // the previous one may still have a part of it, if something moved
                 status->cells_per_side = (int)interface->settings.grid_size * interface->cells_per_vertex;
                 status->is_valid = simulationInitialize(simulation, &arena, &scratch, pool, interface->thread_count, scene, status->cells_per_side, max_thread_count, status->error, sizeof(status->error));
-                status->irregular_cell_count = simulation->irregular_cell_count;
                 status->time_step = simulation->time_step;
                 status->speed_ratio = 1.0;
                 boundary_vertex_count = 0;
-                if (status->is_valid) {
-                    const size_t scratch_start = scratch.used;
-                    boundary_vertices = memoryArenaPushArrayUncleared<int>(&arena, simulation->boundary_point_count);
-                    boundary_amplitudes = memoryArenaPushArrayUncleared<float>(&arena, simulation->boundary_point_count);
-                    Vector2* offsets = memoryArenaPushArrayUncleared<Vector2>(&scratch, simulation->boundary_point_count);
-                    boundary_vertex_count = simulationBoundaryVertices(simulation, &scratch, (int)interface->settings.grid_size, boundary_vertices, offsets);
-                    for (int i = 0; i < boundary_vertex_count; i++) boundary_amplitudes[i] = solidAmplitude(offsets[i].x, offsets[i].y);
-                    scratch.used = scratch_start;
-                }
+                boundary_is_outdated = true;
             }
             previous_time = glfwGetTime();
             last_change_time = previous_time;
@@ -227,6 +219,7 @@ int main(int argument_count, char** arguments) {
         } else if (status->is_valid && interface->should_step) {
             simulationAdvance(simulation, pool, interface->thread_count, simulation->time_step, 1, INFINITY);
             interfaceSampleProbes(interface);
+            boundary_is_outdated = boundary_is_outdated || simulation->preparation;
             last_change_time = glfwGetTime();
             outdated_frame_count = MAX_FRAMES_IN_FLIGHT;
         } else if (status->is_valid && !interface->is_paused) {
@@ -238,6 +231,7 @@ int main(int argument_count, char** arguments) {
             if (wanted_steps > 0) {
                 int step_count = simulationAdvance(simulation, pool, interface->thread_count, simulation->time_step, wanted_steps, max_seconds_per_frame);
                 interfaceSampleProbes(interface);
+                boundary_is_outdated = boundary_is_outdated || simulation->preparation;
                 outdated_frame_count = MAX_FRAMES_IN_FLIGHT;
                 // The time of the steps that didn't fit is lost
                 pending_time -= wanted_steps * simulation->time_step;
@@ -301,6 +295,17 @@ int main(int argument_count, char** arguments) {
                 if (restarts_flow) last_change_time = glfwGetTime();
             }
             interface->has_flows = is_needed;
+        }
+        if (outdated_frame_count > 0 && boundary_is_outdated && status->is_valid) {
+            const size_t scratch_start = scratch.used;
+            simulationUpdateBoundaryPoints(simulation);
+            status->irregular_cell_count = 0;
+            for (int row = 1; row <= simulation->rows; row++) status->irregular_cell_count += simulation->row_end_irregular[row] - simulation->row_first_irregular[row];
+            Vector2* offsets = memoryArenaPushArrayUncleared<Vector2>(&scratch, simulation->boundary_point_count);
+            boundary_vertex_count = simulationBoundaryVertices(simulation, &scratch, (int)interface->settings.grid_size, boundary_vertices, offsets);
+            for (int i = 0; i < boundary_vertex_count; i++) boundary_amplitudes[i] = solidAmplitude(offsets[i].x, offsets[i].y);
+            scratch.used = scratch_start;
+            boundary_is_outdated = false;
         }
         if (outdated_frame_count > 0) {
             for (int i = 0; i < boundary_vertex_count; i++) amplitudes[boundary_vertices[i]] = boundary_amplitudes[i];

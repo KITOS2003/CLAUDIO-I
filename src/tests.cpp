@@ -1541,7 +1541,7 @@ int main() {
             emptyScene(scene, {edge});
             const int condition = sceneAddBoundaryCondition(scene, {wall, 0.0, 0.0, 0.0, 0.0, "moving"});
             sceneAddRectangle(scene, SHAPE_OBSTACLE, condition, {{0.1, 0.0}, 0.08, 1.1, 10.0});
-            scene->shapes[0].motion = {{0.1 * speed, 0.0}, 0.0, 1.5 * speed, {0.1, 0.0}};
+            scene->shapes[0].motion = {{0.1 * speed, 0.0}, 0.0, 86.0 * speed, {0.05, 0.0}};
             sceneAddCircle(scene, SHAPE_OBSTACLE, condition, {-0.5, 0.4}, 0.2);
             scene->shapes[1].motion = {{0.9 * speed, 0.4 * speed}, 2.0 * speed, 0.0, {}};
             sceneAddCircle(scene, SHAPE_OBSTACLE, condition, {-0.2, -0.5}, 0.15);
@@ -1678,6 +1678,100 @@ int main() {
         sceneAddCircle(scene, SHAPE_LENS, 0, {0.0, 0.0}, 0.2);
         scene->shapes[4].motion.velocity.x = 0.1;
         check(!sceneValidate(scene, error, sizeof(error)), "a lens that moves is accepted");
+        scratch.used = 0;
+    }
+
+    // Motions in the editor and in the files
+    {
+        printf("\nmotions\n");
+        arena.used = arena_start;
+        scratch.used = 0;
+        Scene* scenes = memoryArenaPushArray<Scene>(&arena, 3);
+        const Motion motions[4] = {{{0.1, -0.2}, 0.0, 0.0, {}}, {{0.0, 0.3}, 1.7, 0.0, {}}, {{0.0, 0.0}, 0.0, 12.3, {}}, {{-0.05, 0.01}, 0.7, -20.0, {0.1, 1.0 / 3.0}}};
+        emptyScene(&scenes[0], {BOUNDARY_NEUMANN});
+        sceneAddCircle(&scenes[0], SHAPE_OBSTACLE, 0, {0.2, 0.1}, 0.1);
+        sceneAddRectangle(&scenes[0], SHAPE_CONTAINER, 0, {{0.0, 0.0}, 1.0, 1.5, 20.0});
+        sceneAddMirror(&scenes[0], SHAPE_OBSTACLE, 0, {{-0.3, 0.2}, 0.3, 0.6, 0.05, 35.0});
+        sceneAddGrating(&scenes[0], SHAPE_OBSTACLE, 0, {{0.3, -0.2}, 3, 0.05, 0.15, 0.8, 0.04, 10.0});
+        for (int i = 0; i < 4; i++) scenes[0].shapes[i].motion = motions[i];
+        char path[64];
+        snprintf(path, sizeof(path), "/tmp/ondas_test_%d.scene", (int)getpid());
+        const bool is_saved = sceneFileSave(&scenes[0], path, error, sizeof(error)) && sceneFileLoad(&scenes[1], path, &scratch, error, sizeof(error));
+        remove(path);
+        bool is_equal = is_saved;
+        for (int i = 0; i < 4 && is_saved; i++) is_equal = is_equal && memcmp(&scenes[0].shapes[i].motion, &scenes[1].shapes[i].motion, sizeof(Motion)) == 0;
+        check(is_equal, "a motion is not read as it was written");
+
+        // Moving, rotating and resizing the scene takes the paths with it: they end in the same place of the shape
+        double max_error = 0.0;
+        scenes[1] = scenes[0];
+        const Vector2 center = {0.3, -0.4}, move = {0.11, 0.07};
+        const double rotation = 50.0, scale = 1.3, c = scale * cos(rotation * M_PI / 180.0), d = scale * sin(rotation * M_PI / 180.0);
+        sceneRotateAndScaleItems(&scenes[1], {15, 0}, center, rotation, scale);
+        sceneTranslateItems(&scenes[1], {15, 0}, move);
+        for (int i = 0; i < 4; i++) {
+            const Placement before = motionPlacement(&scenes[0].shapes[i].motion, sceneShapeCenter(&scenes[0], i), 0.8), after = motionPlacement(&scenes[1].shapes[i].motion, sceneShapeCenter(&scenes[1], i), 0.8);
+            const double x = before.center.x - center.x, y = before.center.y - center.y;
+            max_error = fmax(max_error, hypot(center.x + c * x - d * y + move.x - after.center.x, center.y + d * x + c * y + move.y - after.center.y));
+            max_error = fmax(max_error, hypot(c * before.offset.x - d * before.offset.y - scale * after.offset.x, d * before.offset.x + c * before.offset.y - scale * after.offset.y));
+        }
+        printf("paths after moving, rotating and resizing them: %.1e\n", max_error);
+        check(max_error < 1e-12, "a path does not go with its shape");
+
+        // The walls of a grating go on moving together when it is separated, and so do the copies in the clipboard
+        SceneItems walls, pasted;
+        scenes[1] = scenes[0];
+        const Vector2 grating_center = sceneShapeCenter(&scenes[1], 3), turning_point = {grating_center.x + motions[3].center_offset.x, grating_center.y + motions[3].center_offset.y};
+        check(sceneSeparateGrating(&scenes[1], 3, &walls) && scenes[1].shape_count == 7, "a moving grating is not separated");
+        for (int i = 3; i < 7; i++) {
+            const Vector2 wall_center = sceneShapeCenter(&scenes[1], i), offset = scenes[1].shapes[i].motion.center_offset;
+            check(hypot(wall_center.x + offset.x - turning_point.x, wall_center.y + offset.y - turning_point.y) < 1e-12, "a wall turns around another point");
+        }
+        sceneCopyItems(&scenes[2], &scenes[0], {8, 0});
+        check(scenePasteItems(&scenes[1], &scenes[2], {0.1, 0.0}, &pasted) && memcmp(&scenes[1].shapes[7].motion, &motions[3], sizeof(Motion)) == 0, "a copy has other motion");
+
+        // The boundary that is drawn is the one of a shape in the new place, and it does not move without motion
+        const int n = 96;
+        emptyScene(&scenes[0], {BOUNDARY_NEUMANN});
+        sceneAddCircle(&scenes[0], SHAPE_OBSTACLE, 0, {-0.3, 0.1}, 0.23);
+        sceneAddRectangle(&scenes[0], SHAPE_OBSTACLE, 0, {{0.5, 0.2}, 0.2, 0.7, 0.0});
+        scenes[0].shapes[0].motion.velocity = {0.2, 0.1};
+        scenes[0].shapes[1].motion = {{0.0, 0.0}, 0.0, 20.0, {0.0, -0.1}};
+        const int max_points = n * n;
+        int* vertices[2];
+        Vector2* offsets[2];
+        int counts[2];
+        for (int i = 0; i < 2; i++) {
+            vertices[i] = memoryArenaPushArray<int>(&arena, max_points);
+            offsets[i] = memoryArenaPushArray<Vector2>(&arena, max_points);
+        }
+        const size_t simulation_start = arena.used;
+        if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, &scenes[0], n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+        const int start_count = simulationBoundaryVertices(simulation, &scratch, n, vertices[0], offsets[0]);
+        simulationAdvance(simulation, pool, core_count, simulation->time_step, 60, INFINITY);
+        simulationUpdateBoundaryPoints(simulation);
+        counts[0] = simulationBoundaryVertices(simulation, &scratch, n, vertices[0], offsets[0]);
+        const double time = simulation->wall_time;
+        scenes[1] = scenes[0];
+        for (int i = 0; i < 2; i++) scenes[1].shapes[i].motion = {};
+        sceneTranslateShape(&scenes[1], 0, {0.2 * time, 0.1 * time});
+        sceneRotateAndScaleShape(&scenes[1], 1, {0.5, 0.1}, 20.0 * time, 1.0);
+        arena.used = simulation_start;
+        scratch.used = 0;
+        if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, &scenes[1], n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+        counts[1] = simulationBoundaryVertices(simulation, &scratch, n, vertices[1], offsets[1]);
+        double square_sum = 0.0;
+        int common_count = 0;
+        for (int i = 0, j = 0; i < counts[0] && j < counts[1];) {
+            if (vertices[0][i] == vertices[1][j]) {
+                square_sum += pow(offsets[0][i].x - offsets[1][j].x, 2.0) + pow(offsets[0][i].y - offsets[1][j].y, 2.0);
+                common_count++;
+                i++, j++;
+            } else if (vertices[0][i] < vertices[1][j]) i++;
+            else j++;
+        }
+        printf("boundary drawn after moving: %d, %d and %d vertices, rms distance %.1e\n", start_count, counts[0], counts[1], sqrt(square_sum / common_count));
+        check(start_count > 100 && abs(counts[0] - counts[1]) <= 2 && common_count >= counts[1] - 2 && sqrt(square_sum / common_count) < 0.01, "the boundary that is drawn is not where the shape is");
         scratch.used = 0;
     }
 

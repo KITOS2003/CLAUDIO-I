@@ -46,6 +46,7 @@ enum DragType {
     DRAG_SCALE,
     DRAG_SPACING, // of a repeater
     DRAG_COPY_ROTATION, // of each copy of a repeater in its place
+    DRAG_MOTION, // its velocity or the point it turns around
     DRAG_PLACEMENT, // of something new
     DRAG_PROBE,
     DRAG_PROFILE, // one of its ends

@@ -1,0 +1,19 @@
+# The Doppler effect. A mirror goes back and forth, and a beam is reflected in it: the waves are
+# shorter while it comes towards them and longer while it goes away. A probe in the reflected beam
+# shows how the frequency changes
+wave_speed 1
+damping 0
+
+boundary mirror neumann
+boundary absorbing absorbing
+
+edges absorbing absorbing absorbing absorbing
+
+beam -0.55 -0.75 0.15 1 40 60
+
+shape obstacle rectangle
+    moves -0.2 0 1
+    line mirror 0.62 -0.9 0.72 -0.9
+    line mirror 0.72 -0.9 0.72 0.9
+    line mirror 0.72 0.9 0.62 0.9
+    line mirror 0.62 0.9 0.62 -0.9

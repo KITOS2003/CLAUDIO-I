@@ -10,6 +10,8 @@ run into: obstacles, mirrors, lenses, gratings, cavities, crystals.
   boundaries are followed exactly instead of as a staircase of cells. It is second order accurate
 - Shapes are made of lines, circles, ellipses, parabolas and Bezier curves
 - Boundaries can be Dirichlet (also oscillating), Neumann, absorbing or periodic
+- Obstacles can move at a constant speed, back and forth or turning, and the waves are reflected with
+  the Doppler effect
 - Lenses with another wave speed, pulses, laser-like beams, and shapes repeated in patterns
 - It can show the waves, their average amplitude or intensity, their energy and where it flows, with several palettes
 - Probes and profiles plot the waves, and the data, images and frames for videos can be saved
@@ -71,7 +73,7 @@ useful for very big grids. To check that everything works:
 | `--no-pinning` | Let the system move the threads between cores |
 | `--help` | List the options and the scenes |
 
-The included scenes are `beats`, `brewster`, `crystal`, `ellipse`, `focus`, `grating`, `heart`, `laser`, `lens`,
+The included scenes are `beats`, `brewster`, `crystal`, `doppler`, `ellipse`, `focus`, `grating`, `heart`, `laser`, `lens`,
 `obstacles`, `parabola` and `periodic`.
 
 ### Keys

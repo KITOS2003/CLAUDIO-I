@@ -67,6 +67,7 @@ const int TOUCHED_MARGIN = 6;
 
 struct MovingGeometry {
     Placement placements[MAX_SHAPES];
+    Vector2 centers[MAX_SHAPES]; // of the shapes at the start
     double max_speed; // of any point of the shapes, at any time
     int tiles_per_side;
     // Tiles near the shapes, before the last movement or after it: with the traced margin [0] and with the touched one [1]

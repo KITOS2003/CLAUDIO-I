@@ -17,7 +17,6 @@ static const double MIN_CELL_VOLUME = 1e-6;
 // Moving shapes are placed for every two steps, that is twice as fast as doing it in each one and
 // as exact while they are slow. The fastest point of a shape, relative to the waves:
 static const double MAX_SLOW_SPEED = 0.2;
-static const double MAX_SHAPE_SPEED = 0.5; // more has not been tested. From 1 the waves could not get away
 // What a moving Neumann boundary adds to a cell is proportional to its velocity, and could make it grow too
 // much before the shape is placed again. This limits it with a minimum mass, only small cells reach it
 static const double MAX_GROWTH = 4.0; // c / cell_size, divided by the steps of each placement
@@ -1038,6 +1037,45 @@ static void computeLayers(PrepareTask* task, const bool* has_changed) {
     }
 }
 
+// Returns how many there are, and only counts them if points is null
+static int findBoundaryPoints(const PrepareTask* task, BoundaryPoint* points) {
+    const CutCells* cells = task->cells;
+    const int n = cells->cells_per_side, stride = cells->stride, tiles_per_side = (n + TILE_CELLS - 1) / TILE_CELLS;
+    int count = 0;
+    for (int row = 0; row < n; row++) {
+        for (int column = 0; column < n; column++) {
+            if (column % TILE_CELLS == 0 && task->group_kinds[row * tiles_per_side + column / TILE_CELLS] != KIND_MIXED) {
+                column += TILE_CELLS - 1;
+                continue;
+            }
+            // The normals are as long as their fragments
+            Vector2 normal = {}, position = {};
+            double length_sum = 0.0;
+            for (int i = cells->first_fragment[(row + 1) * stride + column + 1]; i >= 0; i = cells->fragments[i].next) {
+                const BoundaryFragment* fragment = &cells->fragments[i];
+                const double length = hypot(fragment->normal.x, fragment->normal.y);
+                if (length == 0.0 || fragment->weight_sum == 0.0) continue;
+                normal = {normal.x + fragment->normal.x, normal.y + fragment->normal.y};
+                position = {position.x + length * fragment->position_sum.x / fragment->weight_sum, position.y + length * fragment->position_sum.y / fragment->weight_sum};
+                length_sum += length;
+            }
+            // The sides of something thin cancel each other
+            const double norm = hypot(normal.x, normal.y);
+            if (norm < 0.05 || norm < 0.5 * length_sum) continue;
+            if (points) {
+                const double distance = fmin(fmax((normal.x * position.x + normal.y * position.y) / (norm * length_sum), -0.7), 0.7);
+                points[count] = {row * n + column, (float)(normal.x / norm * distance), (float)(normal.y / norm * distance)};
+            }
+            count++;
+        }
+    }
+    return count;
+}
+
+void simulationUpdateBoundaryPoints(Simulation* simulation) {
+    if (simulation->preparation) simulation->boundary_point_count = findBoundaryPoints(simulation->preparation, simulation->boundary_points);
+}
+
 bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryArena* scratch, ThreadPool* pool, int thread_count,
                           const Scene* scene, int cells_per_side, int max_thread_count, char* error, size_t error_size) {
     if (cells_per_side < MIN_CELLS_PER_SIDE) fatalError("the simulation needs at least %d cells per side", MIN_CELLS_PER_SIDE);
@@ -1181,7 +1219,7 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
         double max_density = 1.0;
         for (int i = 0; i < task->density_count; i++) max_density = fmax(max_density, task->densities[i]);
         const double max_speed = cells->moving->max_speed * sqrt(max_density) / scene->wave_speed;
-        if (max_speed > MAX_SHAPE_SPEED) {
+        if (max_speed > MAX_SHAPE_SPEED * (1.0 + 1e-9)) {
             snprintf(error, error_size, "a shape moves at %.2f times the speed of the waves, the maximum is %.2f", max_speed, MAX_SHAPE_SPEED);
             scratch->used = scratch_start;
             return false;
@@ -1328,33 +1366,9 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
         simulation->beam_values = memoryArenaPushArrayUncleared<Real>(arena, value_count);
     }
 
-    for (int pass = 0; pass < 2; pass++) {
-        simulation->boundary_point_count = 0;
-        for (int row = 1; row <= n; row++) {
-            for (int cell = row * stride + 1; cell <= row * stride + n; cell++) {
-                // The normals are as long as their fragments
-                Vector2 normal = {}, position = {};
-                double length_sum = 0.0;
-                for (int i = cells->first_fragment[cell]; i >= 0; i = cells->fragments[i].next) {
-                    const BoundaryFragment* fragment = &cells->fragments[i];
-                    const double length = hypot(fragment->normal.x, fragment->normal.y);
-                    if (length == 0.0 || fragment->weight_sum == 0.0) continue;
-                    normal = {normal.x + fragment->normal.x, normal.y + fragment->normal.y};
-                    position = {position.x + length * fragment->position_sum.x / fragment->weight_sum, position.y + length * fragment->position_sum.y / fragment->weight_sum};
-                    length_sum += length;
-                }
-                // The sides of something thin cancel each other
-                const double norm = hypot(normal.x, normal.y);
-                if (norm < 0.05 || norm < 0.5 * length_sum) continue;
-                if (pass == 1) {
-                    const double distance = fmin(fmax((normal.x * position.x + normal.y * position.y) / (norm * length_sum), -0.7), 0.7);
-                    simulation->boundary_points[simulation->boundary_point_count] = {(row - 1) * n + cell - row * stride - 1, (float)(normal.x / norm * distance), (float)(normal.y / norm * distance)};
-                }
-                simulation->boundary_point_count++;
-            }
-        }
-        if (pass == 0) simulation->boundary_points = memoryArenaPushArrayUncleared<BoundaryPoint>(arena, simulation->boundary_point_count);
-    }
+    simulation->boundary_point_count = findBoundaryPoints(task, nullptr);
+    simulation->boundary_points = memoryArenaPushArrayUncleared<BoundaryPoint>(arena, task->is_moving ? (size_t)n * n : simulation->boundary_point_count);
+    findBoundaryPoints(task, simulation->boundary_points);
     if (task->is_moving) simulation->preparation = task;
     else scratch->used = scratch_start;
     return true;
@@ -2234,19 +2248,17 @@ static void writeQuantityTask(ThreadPool*, int thread_index, int thread_count, v
         float* averages = task->averages + (size_t)row * vertices_per_side;
         float* vertices = task->vertices + (size_t)row * vertices_per_side;
         for (int column = 0; column < vertices_per_side; column++) {
-            float value = task->solid_value;
-            if (2 * counts[column] >= cells_per_vertex * cells_per_vertex) {
-                value = sums[column] / (float)counts[column];
-                if (task->quantity == QUANTITY_ENERGY) {
-                    averages[column] = value;
-                } else {
-                    if (task->average_weight < 1.0f) value = averages[column] + task->average_weight * (value - averages[column]);
-                    averages[column] = value;
-                    value = task->quantity == QUANTITY_INTENSITY ? 2.0f * value : sqrtf(2.0f * value);
-                }
-                max_value = value > max_value ? value : max_value;
+            const bool is_solid = 2 * counts[column] < cells_per_vertex * cells_per_vertex;
+            float value = is_solid ? 0.0f : sums[column] / (float)counts[column];
+            if (task->quantity == QUANTITY_ENERGY) {
+                averages[column] = value;
+            } else {
+                if (task->average_weight < 1.0f) value = averages[column] + task->average_weight * (value - averages[column]);
+                averages[column] = value;
+                value = task->quantity == QUANTITY_INTENSITY ? 2.0f * value : sqrtf(2.0f * value);
             }
-            vertices[column] = value;
+            max_value = !is_solid && value > max_value ? value : max_value;
+            vertices[column] = is_solid ? task->solid_value : value;
         }
     }
     task->max_values[thread_index] = max_value;
@@ -2368,20 +2380,23 @@ float simulationAverageFlow(const Simulation* simulation, ThreadPool* pool, int 
 int simulationBoundaryVertices(const Simulation* simulation, MemoryArena* scratch, int vertices_per_side, int* vertices, Vector2* offsets) {
     const size_t scratch_start = scratch->used;
     const int cells_per_vertex = simulation->cells_per_side / vertices_per_side;
-    int* positions = memoryArenaPushArray<int>(scratch, (size_t)vertices_per_side * vertices_per_side); // in the result, plus 1
+    // The points are sorted by row, so only the vertices of the last one can have more
+    int* positions = memoryArenaPushArray<int>(scratch, vertices_per_side); // in the result, plus 1
     int* counts = memoryArenaPushArrayUncleared<int>(scratch, simulation->boundary_point_count);
-    int vertex_count = 0;
+    int vertex_count = 0, last_row = -1, first_of_row = 0;
     for (int i = 0; i < simulation->boundary_point_count; i++) {
         const BoundaryPoint* point = &simulation->boundary_points[i];
         const int column = point->cell % simulation->cells_per_side, row = point->cell / simulation->cells_per_side;
-        const int vertex = row / cells_per_vertex * vertices_per_side + column / cells_per_vertex;
-        if (positions[vertex] == 0) {
-            vertices[vertex_count] = vertex;
+        const int vertex_row = row / cells_per_vertex, vertex_column = column / cells_per_vertex;
+        if (vertex_row != last_row) first_of_row = vertex_count;
+        last_row = vertex_row;
+        if (positions[vertex_column] <= first_of_row) {
+            vertices[vertex_count] = vertex_row * vertices_per_side + vertex_column;
             offsets[vertex_count] = {};
             counts[vertex_count] = 0;
-            positions[vertex] = ++vertex_count;
+            positions[vertex_column] = ++vertex_count;
         }
-        const int position = positions[vertex] - 1;
+        const int position = positions[vertex_column] - 1;
         offsets[position].x += (column % cells_per_vertex + 0.5 + point->x) / cells_per_vertex - 0.5;
         offsets[position].y += (row % cells_per_vertex + 0.5 + point->y) / cells_per_vertex - 0.5;
         counts[position]++;

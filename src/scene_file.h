@@ -17,6 +17,8 @@
 //   rotated <degrees>                                    of the previous shape, for the editor. The curves already are
 //   speed <value>                                        of the waves inside of the previous lens
 //   slope <ratio>                                        inside divided by outside, in the boundary of the previous lens
+//   moves <velocity_x> <velocity_y> [angular_frequency]  the previous shape, that is not a lens. With a frequency it goes back and forth, and this is its velocity at the start
+//   turns <degrees_per_time> [<offset_x> <offset_y>]     the previous shape, counterclockwise. The offset is from its center to the point it turns around
 //   shape obstacle|container|lens [rectangle|circle|mirror|biconvex]   followed by its curves:
 //     line      <boundary> <x0> <y0> <x1> <y1>
 //     quadratic <boundary> <x0> <y0> ... <x2> <y2>       Bezier control points

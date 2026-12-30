@@ -101,6 +101,14 @@ bool sceneFileLoad(Scene* scene, const char* path, MemoryArena* scratch, char* e
         } else if (strcmp(keyword, "repeat") == 0) {
             first_number = 1;
             min_numbers = max_numbers = 3;
+        } else if (strcmp(keyword, "moves") == 0) {
+            first_number = 1;
+            min_numbers = 2;
+            max_numbers = 3;
+        } else if (strcmp(keyword, "turns") == 0) {
+            first_number = 1;
+            min_numbers = 1;
+            max_numbers = 3;
         } else if (strcmp(keyword, "rows") == 0) {
             first_number = 2;
             min_numbers = max_numbers = 3;
@@ -183,6 +191,16 @@ bool sceneFileLoad(Scene* scene, const char* path, MemoryArena* scratch, char* e
         } else if (strcmp(keyword, "rotated") == 0) {
             if (loaded->shape_count == 0) snprintf(message, sizeof(message), "'rotated' must come after a shape");
             else loaded->shapes[loaded->shape_count - 1].rotation = numbers[0];
+        } else if (strcmp(keyword, "moves") == 0 || strcmp(keyword, "turns") == 0) {
+            Motion* motion = loaded->shape_count > 0 ? &loaded->shapes[loaded->shape_count - 1].motion : nullptr;
+            if (!motion) snprintf(message, sizeof(message), "'%s' must come after a shape", keyword);
+            else if (strcmp(keyword, "moves") == 0) {
+                motion->velocity = {numbers[0], numbers[1]};
+                motion->angular_frequency = numbers[2];
+            } else {
+                motion->angular_velocity = numbers[0];
+                motion->center_offset = {numbers[1], numbers[2]};
+            }
         } else if (strcmp(keyword, "damping") == 0) {
             loaded->damping = numbers[0];
         } else if (strcmp(keyword, "pulse") == 0 || strcmp(keyword, "beam") == 0) {
@@ -365,6 +383,23 @@ bool sceneFileSave(const Scene* scene, const char* path, char* error, size_t err
         if (shape->rotation != 0.0) {
             fputs("    rotated", file);
             writeNumber(file, shape->rotation);
+            fputc('\n', file);
+        }
+        const Motion* motion = &shape->motion;
+        if (motion->velocity.x != 0.0 || motion->velocity.y != 0.0) {
+            fputs("    moves", file);
+            writeNumber(file, motion->velocity.x);
+            writeNumber(file, motion->velocity.y);
+            if (motion->angular_frequency > 0.0) writeNumber(file, motion->angular_frequency);
+            fputc('\n', file);
+        }
+        if (motion->angular_velocity != 0.0) {
+            fputs("    turns", file);
+            writeNumber(file, motion->angular_velocity);
+            if (motion->center_offset.x != 0.0 || motion->center_offset.y != 0.0) {
+                writeNumber(file, motion->center_offset.x);
+                writeNumber(file, motion->center_offset.y);
+            }
             fputc('\n', file);
         }
         for (int j = 0; j < shape->curve_count; j++) {

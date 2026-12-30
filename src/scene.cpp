@@ -91,16 +91,16 @@ bool motionIsStill(const Motion* motion) {
     return motion->velocity.x == 0.0 && motion->velocity.y == 0.0 && motion->angular_velocity == 0.0;
 }
 
-Placement motionPlacement(const Motion* motion, double time) {
-    const double frequency = motion->angular_frequency, angle = motion->angular_velocity * time;
+Placement motionPlacement(const Motion* motion, Vector2 shape_center, double time) {
+    const double frequency = motion->angular_frequency, angular_velocity = motion->angular_velocity * RADIANS_PER_DEGREE, angle = angular_velocity * time;
     const double duration = frequency > 0.0 ? sin(frequency * time) / frequency : time, speed = frequency > 0.0 ? cos(frequency * time) : 1.0;
     Placement placement;
-    placement.center = motion->center;
+    placement.center = {shape_center.x + motion->center_offset.x, shape_center.y + motion->center_offset.y};
     placement.offset = {motion->velocity.x * duration, motion->velocity.y * duration};
     placement.cosine = cos(angle);
     placement.sine = sin(angle);
     placement.velocity = {motion->velocity.x * speed, motion->velocity.y * speed};
-    placement.angular_velocity = motion->angular_velocity;
+    placement.angular_velocity = angular_velocity;
     return placement;
 }
 
@@ -256,7 +256,7 @@ bool sceneValidate(const Scene* scene, char* error, size_t error_size) {
         }
         if (!repeaterValidate(&shape->repeater, "shape", i + 1, error, error_size)) return false;
         const Motion* motion = &shape->motion;
-        if (!isfinite(motion->velocity.x) || !isfinite(motion->velocity.y) || !isfinite(motion->center.x) || !isfinite(motion->center.y) || !isfinite(motion->angular_velocity) || !(motion->angular_frequency >= 0.0 && isfinite(motion->angular_frequency))) {
+        if (!isfinite(motion->velocity.x) || !isfinite(motion->velocity.y) || !isfinite(motion->center_offset.x) || !isfinite(motion->center_offset.y) || !isfinite(motion->angular_velocity) || !(motion->angular_frequency >= 0.0 && isfinite(motion->angular_frequency))) {
             snprintf(error, error_size, "the motion of shape %d has invalid values", i + 1);
             return false;
         }
@@ -370,6 +370,7 @@ void sceneSetShapeType(Scene* scene, int shape_index, ShapeType type) {
     shape->type = type;
     shape->wave_speed = type == SHAPE_LENS ? scene->wave_speed / 1.5 : 0.0;
     shape->slope_ratio = type == SHAPE_LENS ? 1.0 : 0.0;
+    if (type == SHAPE_LENS) shape->motion = {};
 }
 
 void sceneAddCurve(Scene* scene, int boundary_condition, Curve curve) {
@@ -629,6 +630,7 @@ double gratingMinLength(const Grating* grating) {
 
 bool sceneSeparateGrating(Scene* scene, int shape_index, SceneItems* walls) {
     const Shape grating = scene->shapes[shape_index];
+    const Vector2 center = sceneShapeCenter(scene, shape_index);
     const int count = grating.curve_count / 4;
     int total_copies = count * repeaterPlaceCount(&grating.repeater);
     for (int i = 0; i < scene->shape_count; i++) total_copies += i == shape_index ? 0 : repeaterPlaceCount(&scene->shapes[i].repeater);
@@ -645,6 +647,7 @@ bool sceneSeparateGrating(Scene* scene, int shape_index, SceneItems* walls) {
         wall->curve_count = 4;
         walls->shapes |= (uint64_t)1 << (shape_index + i);
     }
+    if (!motionIsStill(&grating.motion)) sceneSetMotion(scene, walls->shapes, grating.motion, {center.x + grating.motion.center_offset.x, center.y + grating.motion.center_offset.y});
     return true;
 }
 
@@ -748,6 +751,11 @@ void sceneRotateAndScaleShape(Scene* scene, int shape_index, Vector2 center, dou
     if (shape->form == FORM_FREE && !sceneIsEllipse(scene, shape_index)) shape->rotation = remainder(shape->rotation + rotation, 360.0);
     Vector2* const steps[2] = {&shape->repeater.step, &shape->repeater.row_step};
     for (Vector2* step : steps) *step = {c * step->x - d * step->y, d * step->x + c * step->y};
+    // It goes in the same direction with respect to the shape. Its size doesn't change how fast it is
+    Motion* motion = &shape->motion;
+    const Vector2 offset = motion->center_offset;
+    motion->center_offset = {c * offset.x - d * offset.y, d * offset.x + c * offset.y};
+    if (rotation != 0.0) motion->velocity = {(c * motion->velocity.x - d * motion->velocity.y) / scale, (d * motion->velocity.x + c * motion->velocity.y) / scale};
     for (int i = 0; i < shape->curve_count; i++) {
         Curve* curve = &scene->curves[shape->first_curve + i];
         if (curve->type == CURVE_CUSTOM) continue;
@@ -814,9 +822,35 @@ void sceneSetRepeater(Scene* scene, SceneItems item, Repeater repeater) {
 }
 
 void sceneRotateCopies(Scene* scene, int shape_index, Vector2 center, double rotation) {
-    const Repeater repeater = scene->shapes[shape_index].repeater;
+    Shape* shape = &scene->shapes[shape_index];
+    const Repeater repeater = shape->repeater;
+    const Motion motion = shape->motion;
     sceneRotateAndScaleShape(scene, shape_index, center, rotation, 1.0);
-    scene->shapes[shape_index].repeater = repeater;
+    shape->repeater = repeater;
+    if (repeater.count > 1) shape->motion = motion; // all of them move together, that has not been rotated
+}
+
+Vector2 sceneShapeCenter(const Scene* scene, int shape_index) {
+    const Shape* shape = &scene->shapes[shape_index];
+    // With other axes the box of something that is not symmetric would have its center in another place
+    const double rotation = shape->form == FORM_MIRROR ? sceneGetMirror(scene, shape_index).rotation : shape->rotation;
+    Vector2 low, high;
+    sceneItemsBounds(scene, {(uint64_t)1 << shape_index, 0}, &low, &high, rotation, true);
+    const double x = 0.5 * (low.x + high.x), y = 0.5 * (low.y + high.y), c = cos(rotation * RADIANS_PER_DEGREE), d = sin(rotation * RADIANS_PER_DEGREE);
+    const Vector2 copies_center = repeaterCenter(&shape->repeater);
+    return {c * x - d * y + copies_center.x, d * x + c * y + copies_center.y};
+}
+
+void sceneSetMotion(Scene* scene, uint64_t shapes, Motion motion, Vector2 turning_point) {
+    if (motion.velocity.x == 0.0 && motion.velocity.y == 0.0) motion.angular_frequency = 0.0;
+    for (int i = 0; i < scene->shape_count; i++) {
+        if (!(shapes >> i & 1) || scene->shapes[i].type == SHAPE_LENS) continue;
+        const Vector2 center = sceneShapeCenter(scene, i);
+        motion.center_offset = {turning_point.x - center.x, turning_point.y - center.y};
+        // Without rounding errors, around its center it is zero
+        if (motion.angular_velocity == 0.0 || hypot(motion.center_offset.x, motion.center_offset.y) < 1e-9) motion.center_offset = {};
+        scene->shapes[i].motion = motion;
+    }
 }
 
 void sceneRemoveItems(Scene* scene, SceneItems items) {
@@ -875,6 +909,7 @@ void sceneCopyItems(Scene* copy, const Scene* scene, SceneItems items) {
         copy->shapes[copy->shape_count - 1].rotation = shape->rotation;
         copy->shapes[copy->shape_count - 1].wave_speed = shape->wave_speed;
         copy->shapes[copy->shape_count - 1].slope_ratio = shape->slope_ratio;
+        copy->shapes[copy->shape_count - 1].motion = shape->motion;
         for (int j = 0; j < shape->curve_count; j++) {
             const Curve* curve = &scene->curves[shape->first_curve + j];
             sceneAddCurve(copy, curve->boundary_condition, *curve);
@@ -929,6 +964,7 @@ bool scenePasteItems(Scene* scene, const Scene* copy, Vector2 offset, SceneItems
         scene->shapes[scene->shape_count - 1].rotation = shape->rotation;
         scene->shapes[scene->shape_count - 1].wave_speed = shape->wave_speed;
         scene->shapes[scene->shape_count - 1].slope_ratio = shape->slope_ratio;
+        scene->shapes[scene->shape_count - 1].motion = shape->motion;
         for (int j = 0; j < shape->curve_count; j++) {
             const Curve* curve = &copy->curves[shape->first_curve + j];
             sceneAddCurve(scene, conditions[curve->boundary_condition], *curve);

@@ -76,14 +76,14 @@ struct Repeater {
 
 // Closed contour: every curve starts where the previous one ends. Only gratings have several,
 // of 4 lines each one.
-// The whole shape turns around a center, that goes with it. At the start of the simulation it is
-// where it was drawn. Without a frequency it moves at a constant velocity, with it this is the
-// velocity at the start of an oscillation along a line. Zeros if it does not move.
+// The whole shape, with all its copies, turns around a point that goes with it. At the start of the
+// simulation it is where it was drawn. Without a frequency it moves at a constant velocity, with it
+// this is the velocity at the start of an oscillation along a line. Zeros if it does not move.
 struct Motion {
     Vector2 velocity;
     double angular_frequency;
-    double angular_velocity; // radians per unit of time, counterclockwise
-    Vector2 center;
+    double angular_velocity; // degrees per unit of time, counterclockwise
+    Vector2 center_offset;   // from the center of the shape, see sceneShapeCenter, to the point it turns around
 };
 
 // Where a motion has taken something at some time, and how fast it goes there
@@ -91,7 +91,7 @@ struct Placement {
     Vector2 center, offset; // the center at the start, and how far it is from it now
     double cosine, sine;    // of the angle
     Vector2 velocity;
-    double angular_velocity;
+    double angular_velocity; // in radians
 };
 
 struct Shape {
@@ -237,7 +237,7 @@ bool scenePasteItems(Scene* scene, const Scene* copy, Vector2 offset, SceneItems
 int repeaterPlaceCount(const Repeater* repeater);
 bool repeaterOffset(const Repeater* repeater, int copy, Vector2* offset, bool is_exact = false);
 bool motionIsStill(const Motion* motion);
-Placement motionPlacement(const Motion* motion, double time);
+Placement motionPlacement(const Motion* motion, Vector2 shape_center, double time);
 int repeaterCopyCount(const Repeater* repeater); // without the empty places
 Vector2 repeaterCenter(const Repeater* repeater); // of the whole set, from the first copy
 // Box of all the offsets, with its axes rotated
@@ -250,6 +250,10 @@ Repeater sceneGetRepeater(const Scene* scene, SceneItems item);
 void sceneSetRepeater(Scene* scene, SceneItems item, Repeater repeater);
 // Keeps the rotation it has, that will not come from its curves anymore. Not for gratings, with several contours.
 void sceneFreeForm(Scene* scene, int shape_index);
+// Of all its copies. It keeps its place in the shape when it is moved, rotated or resized
+Vector2 sceneShapeCenter(const Scene* scene, int shape_index);
+// The same motion for all of them but the lenses, turning around the same point
+void sceneSetMotion(Scene* scene, uint64_t shapes, Motion motion, Vector2 turning_point);
 // Turns every copy in its place, around a center that is given for the first one.
 void sceneRotateCopies(Scene* scene, int shape_index, Vector2 center, double rotation);
 // Only for shapes with that form. The lines keep their boundary conditions.

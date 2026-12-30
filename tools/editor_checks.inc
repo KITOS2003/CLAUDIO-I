@@ -57,7 +57,7 @@ static void testInput(Interface* i, GLFWwindow*) {
     if (f == 144) s->damping = 0.5; CHORD(147, ImGuiKey_Q, false)
     if (f == 151) { expect(!i->should_quit && ImGui::IsPopupOpen("Unsaved changes", ImGuiPopupFlags_AnyPopup), "quitting with changes asks first"); }
     TAP(152, ImGuiKey_Escape) if (f == 156) expect(!i->should_quit && i->pending_action == FILE_ACTION_NONE && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup), "Esc cancels");
-    CHORD(157, ImGuiKey_O, false) if (f == 161) { expect(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup) && i->files->count == 12, "open dialog lists the scenes"); } TAP(162, ImGuiKey_Escape)
+    CHORD(157, ImGuiKey_O, false) if (f == 161) { expect(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup) && i->files->count == 13, "open dialog lists the scenes"); } TAP(162, ImGuiKey_Escape)
     if (f == 166) { memcpy(i->saved_scene, s, sizeof(Scene)); } TAP(167, ImGuiKey_N) if (f == 171) expect(strstr(i->path, "/scenes/") != nullptr, "N opens the next scene");
     if (f == 172) { i->settings.grid_size = 256; i->cells_per_vertex = 2; i->should_restart = true; } if (f == 176) expect(i->status.cells_per_side == 512, "the resolution can change while running");
     CHORD(178, ImGuiKey_N, false) if (f == 182) expect(s->shape_count == 0 && !i->path[0] && i->status.is_valid && i->is_editing, "new scene");
@@ -559,4 +559,38 @@ static void testInput15(Interface* i) {
     if (f == 133) s->pulses[0].focus_distance = 0.2;
     DRAGFROM(136, -0.24, 0.0, -0.5, 0.2) if (f == 150) { expect(fabs(beam.direction - 90.0) < 1.0 && beam.focus_distance == 0.2, "the arrow can be dragged with the focus next to it"); printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
     if (f == 84) { expect(i->probe_count == 1 && NEAR(i->probes[0].x, 0.4) && NEAR(i->probes[0].y, 0.5) && i->settings.top_down_view.center_x == 0, "the first probe can be dragged while it is placed"); }
+}
+
+// T16: motion
+static void testInput16(Interface* i) {
+    ImGuiIO* io = &ImGui::GetIO(); Scene* s = i->scene; static int frame, n; static double cx, cy; int f = ++frame; i->guides_enabled = false;
+    const Motion m = s->shape_count ? s->shapes[0].motion : Motion{}; const bool ok = i->status.is_valid && !i->status.error[0];
+    if (f == 5) { i->is_editing = true; i->is_paused = true; s->shape_count = s->curve_count = s->pulse_count = 0; sceneAddRectangle(s, SHAPE_OBSTACLE, 0, {{0.0, 0.0}, 0.1, 0.6, 0.0}); sceneSetMotion(s, 1, {{0.3, 0.0}, 0.0, 0.0, {}}, {}); selectItems(i, {1, 0}); }
+    if (f == 9) { expect(ok && i->simulation->preparation, "a moving shape is simulated"); n = i->history_count; }
+    DRAGFROM(10, 0.3, 0.0, 0.0, 0.4) if (f == 23) { expect(NEAR(m.velocity.x, 0.0) && NEAR(m.velocity.y, 0.4) && ok && i->history_count == n + 1, "the arrow changes its velocity"); }
+    DRAGFROM(24, 0.0, 0.4, 0.9, 0.0) if (f == 37) { printf("       %f %f\n", m.velocity.x, m.velocity.y); expect(NEAR(m.velocity.x, 0.5) && ok, "that has a maximum"); }
+    CHORD(38, ImGuiKey_Z, false) if (f == 42) expect(NEAR(m.velocity.y, 0.4), "and can be undone");
+    // back and forth: the handle is half of the way
+    if (f == 43) sceneSetMotion(s, 1, {{0.2, 0.0}, 1.0, 0.0, {}}, {}); if (f == 47) n = i->history_count;
+    DRAGFROM(48, 0.2, 0.0, 0.3, 0.0) if (f == 61) expect(NEAR(m.velocity.x, 0.3) && m.angular_frequency == 1.0 && ok, "the way of an oscillation, with the same period");
+    // rotation, and the point it turns around
+    if (f == 62) sceneSetMotion(s, 1, {{0.0, 0.0}, 0.0, 30.0, {}}, {0.0, -0.2});
+    DRAGFROM(68, 0.0, -0.2, 0.2, 0.2) if (f == 81) expect(NEAR(m.center_offset.x, 0.2) && NEAR(m.center_offset.y, 0.2) && m.angular_velocity == 30.0 && ok, "the point it turns around");
+    DRAGFROM(82, 0.2, 0.2, 0.005, 0.005) if (f == 95) expect(m.center_offset.x == 0.0 && m.center_offset.y == 0.0, "goes back to the center");
+    // its motion goes with it
+    if (f == 96) sceneSetMotion(s, 1, {{0.2, 0.0}, 0.0, 10.0, {}}, {0.0, -0.2});
+    DRAGFROM(102, 0.0, 0.1, 0.3, 0.1) if (f == 115) expect(NEAR(sceneGetRectangle(s, 0).center.x, 0.3) && NEAR(m.center_offset.y, -0.2) && NEAR(m.center_offset.x, 0.0) && NEAR(m.velocity.x, 0.2), "a shape is moved with its motion");
+    CHORD(116, ImGuiKey_D, false) if (f == 122) { expect(s->shape_count == 2 && s->shapes[1].motion.angular_velocity == 10.0 && NEAR(s->shapes[1].motion.center_offset.y, -0.2), "a copy has the same motion"); }
+    // groups
+    if (f == 123) { selectItems(i, {3, 0}); CommonMotion common = commonMotion(s, 3); expect(!common.is_common, "each one turns around its own point"); sceneSetMotion(s, 3, {{0.2, 0.0}, 0.0, 0.0, {}}, {}); }
+    if (f == 127) { CommonMotion common = commonMotion(s, 3); expect(common.is_common, "a group with the same motion"); n = i->history_count; cx = common.center.x; cy = common.center.y; }
+    DRAGFROM(128, cx + 0.2, cy, cx, cy + 0.1) if (f == 141) { expect(NEAR(m.velocity.y, 0.1) && NEAR(m.velocity.x, 0.0) && !memcmp(&s->shapes[0].motion, &s->shapes[1].motion, sizeof(Motion)) && ok && i->history_count == n + 1, "has a single arrow for all of it"); }
+    // lenses
+    if (f == 142) { selectItems(i, {1, 0}); sceneSetShapeType(s, 0, SHAPE_LENS); } if (f == 146) expect(motionIsStill(&m) && ok, "a lens stops moving");
+    // too fast
+    if (f == 147) { sceneSetShapeType(s, 0, SHAPE_OBSTACLE); sceneSetMotion(s, 1, {{0.8, 0.0}, 0.0, 0.0, {}}, {}); } if (f == 151) { expect(!i->status.is_valid && strstr(i->status.error, "0.80 times"), "too fast shows an error"); printf("       %s\n", i->status.error); }
+    if (f == 152) { sceneSetMotion(s, 1, {{0.3, 0.0}, 0.0, 0.0, {}}, {}); sceneSetMotion(s, 2, {}, {}); i->is_paused = false; }
+    if (f == 156) { expect(ok, "slower fixes it"); } if (f == 220) { printf("       time %.2f, %d cells next to a boundary\n", i->status.time, i->status.irregular_cell_count); expect(i->status.time > 0.05 && i->status.irregular_cell_count < 2000, "it runs");
+        const double x = sceneShapeCenter(s, 0).x + 0.3 * i->status.time, y = sceneShapeCenter(s, 0).y; const int k = simulationCell(i->simulation, (int)((x + 1) * 64), (int)((y + 1) * 64)); expect(i->simulation->center_is_solid[k], "and the solid is where it should");
+        printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
 }

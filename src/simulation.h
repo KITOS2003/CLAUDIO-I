@@ -205,6 +205,8 @@ static inline int simulationCell(const Simulation* simulation, int column, int r
     return (row + simulation->first_row + 1) * simulation->stride + column + simulation->first_column + 1;
 }
 
+const double MAX_SHAPE_SPEED = 0.5; // of moving shapes, relative to the waves. More has not been tested, and from 1 the waves could not get away
+
 const int MIN_CELLS_PER_SIDE = 8;
 const int MAX_CELLS_PER_SIDE = 8192;
 
@@ -228,13 +230,16 @@ int simulationAdvance(Simulation* simulation, ThreadPool* pool, int thread_count
 // Returns the maximum absolute value of the others.
 float simulationWriteVertices(const Simulation* simulation, ThreadPool* pool, int thread_count, float* vertices, int vertices_per_side, float solid_value);
 
+// Finds the boundary points where moving shapes are now. Without them it does nothing.
+void simulationUpdateBoundaryPoints(Simulation* simulation);
+
 // Vertices with some boundary point, and their closest position in the boundary, relative to them
 // and in vertices. Returns how many there are, never more than boundary_point_count.
 int simulationBoundaryVertices(const Simulation* simulation, MemoryArena* scratch, int vertices_per_side, int* vertices, Vector2* offsets);
 
 // The same as simulationWriteVertices for the averages and the energy. averages has the average of the square of the
 // displacement in each vertex, and before using it the current one is added with
-// average_weight, from 0 to 1 (then the previous ones are not read). For the energy it is
+// average_weight, from 0 to 1 (then the previous ones are not read). While something covers a vertex it has no waves. For the energy it is
 // only a copy of the result.
 float simulationWriteQuantity(const Simulation* simulation, ThreadPool* pool, int thread_count, Quantity quantity, float* averages, float average_weight,
                               float* vertices, int vertices_per_side, float solid_value);

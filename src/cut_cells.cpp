@@ -465,7 +465,7 @@ static bool fillBuckets(EdgeBuckets* buckets, int group, MemoryArena* arena) {
 static void placeMovingEdges(MovingGeometry* moving, EdgeBuckets* buckets, const Scene* scene, double time) {
     const int n = buckets->cells_per_side, tiles_per_side = moving->tiles_per_side;
     const double scale = n * 0.5;
-    for (int i = 0; i < scene->shape_count; i++) moving->placements[i] = motionPlacement(&scene->shapes[i].motion, time);
+    for (int i = 0; i < scene->shape_count; i++) moving->placements[i] = motionPlacement(&scene->shapes[i].motion, moving->centers[i], time);
     for (int i = buckets->fixed_edge_count; i < buckets->edge_count; i++) {
         const FlatEdge* drawn = &buckets->moving_edges[i - buckets->fixed_edge_count];
         const Placement* placement = &moving->placements[surfaceMovingShape(drawn->surface)];
@@ -681,10 +681,13 @@ bool cutCellsCompute(CutCells* cells, MemoryArena* arena, ThreadPool* pool, int 
         FlatEdge* drawn = memoryArenaPushArrayUncleared<FlatEdge>(arena, moving_count);
         memcpy(drawn, edges + buckets.fixed_edge_count, moving_count * sizeof(FlatEdge));
         buckets.moving_edges = drawn;
+        for (int i = 0; i < scene->shape_count; i++) moving->centers[i] = sceneShapeCenter(scene, i);
         for (int i = 0; i < moving_count; i++) {
-            const Motion* motion = &scene->shapes[surfaceMovingShape(drawn[i].surface)].motion;
-            const double radius = hypot(drawn[i].start[0] / (n * 0.5) - 1.0 - motion->center.x, drawn[i].start[1] / (n * 0.5) - 1.0 - motion->center.y);
-            moving->max_speed = fmax(moving->max_speed, hypot(motion->velocity.x, motion->velocity.y) + fabs(motion->angular_velocity) * radius);
+            const int shape_index = surfaceMovingShape(drawn[i].surface);
+            const Motion* motion = &scene->shapes[shape_index].motion;
+            const Vector2 center = {moving->centers[shape_index].x + motion->center_offset.x, moving->centers[shape_index].y + motion->center_offset.y};
+            const double radius = hypot(drawn[i].start[0] / (n * 0.5) - 1.0 - center.x, drawn[i].start[1] / (n * 0.5) - 1.0 - center.y);
+            moving->max_speed = fmax(moving->max_speed, hypot(motion->velocity.x, motion->velocity.y) + fabs(motion->angular_velocity) * M_PI / 180.0 * radius);
         }
         for (int axis = 0; axis < 2; axis++) {
             buckets.bucket_start[1][axis] = memoryArenaPushArrayUncleared<int>(arena, n + 2);
