@@ -23,7 +23,7 @@ GitHub (`origin`) when they want.
 The stages agreed with the user: (1) the physics and the local rebuild, without interface; (2) motion in the
 editor: constant speed, oscillation along a line or rotation, saved in the scene, with the path drawn;
 (3) moving lenses; (4) dragging shapes while the simulation runs; (5) maybe, shapes pushed by the waves.
-Shapes go through each other. Stages 1, 2 and 3 are written and tested.
+Shapes go through each other. Stages 1 to 4 are written and tested.
 The physics and the local rebuild:
 
 - `Shape.motion`. Neumann boundaries that move are the conserving ones: c^2 u_n + V_n u_t = 0, without
@@ -51,6 +51,17 @@ Lenses (stage 3):
   fast loop of the regular ones
 - The speed limits are relative to the slowest lens of the scene, even if it does not move
 - In the program at 1024 the scene `scan` runs at 92% of the requested speed, 2.2 to 2.5 ms per step
+
+Dragging in the simulation (stage 4), in 2D, with "Drag shapes":
+
+- It is a displacement added to the motion of the shape (`shifts` and `target_shifts`). The mouse only says where it has to
+  go: it follows at up to 0.5 times the speed of the slowest waves, minus its own motion, and it gets there after it is released
+- The scene does not change, and Restart takes everything back
+- In a still scene the first time that a shape is dragged everything is prepared again in the same place, without losing
+  the waves (`simulationMakeMovable`): 60 ms at 1024, 250 ms at 2048
+- Shapes that are not moving cost nothing (`is_resting`, and `still_shapes` in `placeMovingEdges`), but until Restart
+  the time step is the one of moving shapes, almost half in simple scenes
+- A repeater is dragged with all its copies: the whole `crystal` takes 16 ms per step at 1024 while it moves
 
 The editor:
 
@@ -381,7 +392,7 @@ Results must be identical with any number of threads; the tests check it.
 
 ## Check scripts, in `tools`
 
-- `editor_checks.sh`: the editor with scripted mouse and keyboard, 329 checks
+- `editor_checks.sh`: the editor with scripted mouse and keyboard, 345 checks
 - `screenshot.sh NAME [options]`: image of the window with the interface
 - `frame_times.sh [COMMIT]`: time of each part of a frame at 1024 and 2048, 2D and 3D
 - `compare_images.sh COMMIT`: same moments drawn by a commit and by the current source

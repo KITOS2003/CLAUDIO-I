@@ -17,6 +17,7 @@ static const double MIN_CELL_VOLUME = 1e-6;
 // Moving shapes are placed for every two steps, that is twice as fast as doing it in each one and
 // as exact while they are slow. The fastest point of a shape, relative to the waves:
 static const double MAX_SLOW_SPEED = 0.2;
+static const double DRAG_DELAY = 0.03; // of what is dragged, in the time that waves of speed 1 take
 // What a moving Neumann boundary adds to a cell is proportional to its velocity, and could make it grow too
 // much before the shape is placed again. This limits it with a minimum mass, only small cells reach it
 static const double MAX_GROWTH = 4.0; // c / cell_size, divided by the steps of each placement
@@ -393,6 +394,10 @@ struct PrepareTask {
     const uint8_t *traced_tiles, *touched_tiles; // see MovingGeometry
     bool is_moving;
     int steps_per_movement, steps_left; // before moving the shapes again
+    int own_steps_per_movement;         // when nothing is dragged
+    bool is_resting;                    // nothing will move until something is dragged
+    double slowest_speed;               // of the waves in any medium
+    Vector2 shifts[MAX_SHAPES], target_shifts[MAX_SHAPES]; // of the shapes that are dragged, at the end of the last movement
     MemoryArena* arena; // of the simulation, only used by thread 0
     const Scene* scene;
     CutCells* cells;
@@ -814,9 +819,9 @@ static void prepareTask(ThreadPool* pool, int thread_index, int, void* data) {
                     column += TILE_CELLS - 1;
                     continue;
                 }
-                if (states[cell] != CELL_FLUID) continue;
                 const int grid_cell = simulationCell(simulation, column, row);
-                simulation->mass[grid_cell] = task->mass[cell];
+                simulation->mass[grid_cell] = states[cell] == CELL_FLUID ? task->mass[cell] : 0.0;
+                if (states[cell] != CELL_FLUID) continue;
                 if (states[cell - 1] != CELL_FLUID) *++fluid_run = {grid_cell, 0};
                 fluid_run->cell_count++;
 
@@ -1083,7 +1088,7 @@ void simulationUpdateBoundaryPoints(Simulation* simulation) {
 }
 
 bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryArena* scratch, ThreadPool* pool, int thread_count,
-                          const Scene* scene, int cells_per_side, int max_thread_count, char* error, size_t error_size) {
+                          const Scene* scene, int cells_per_side, int max_thread_count, char* error, size_t error_size, const GeometryStart* start) {
     if (cells_per_side < MIN_CELLS_PER_SIDE) fatalError("the simulation needs at least %d cells per side", MIN_CELLS_PER_SIDE);
     if (!sceneValidate(scene, error, error_size)) return false;
     const size_t scratch_start = scratch->used;
@@ -1145,7 +1150,7 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
         simulation->layer_rows = (Real*)memoryArenaPushUncleared(arena, BUFFERED_STAGES * LAYER_FIELDS * START_RING_ROWS * simulation->row_buffer_stride * max_thread_count * sizeof(Real), 64);
     }
     CutCells* cells = memoryArenaPushArray<CutCells>(scratch, 1);
-    if (!cutCellsCompute(cells, scratch, pool, thread_count, scene, n)) {
+    if (!cutCellsCompute(cells, scratch, pool, thread_count, scene, n, start)) {
         snprintf(error, error_size, "the shapes are too complex");
         scratch->used = scratch_start;
         return false;
@@ -1164,7 +1169,7 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
             }
             if (cells->moving) max_speed = fmax(max_speed, 1.0); // what covers it can go away
             for (int i = 0; i < scene->shape_count; i++) {
-                if (scene->shapes[i].type == SHAPE_LENS && !motionIsStill(&scene->shapes[i].motion)) max_speed = fmax(max_speed, scene->shapes[i].wave_speed / scene->wave_speed);
+                if (scene->shapes[i].type == SHAPE_LENS && cells->moving && (cells->moving->movable_shapes >> i & 1)) max_speed = fmax(max_speed, scene->shapes[i].wave_speed / scene->wave_speed);
             }
             edge_absorptions[side] = MAX_LAYER_ABSORPTION * max_speed * scene->wave_speed / simulation->cell_size;
             max_absorption = fmax(max_absorption, edge_absorptions[side]);
@@ -1218,7 +1223,7 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
     }
     task->taken_mass = memoryArenaPushArrayUncleared<double>(scratch, domain_cell_count);
     bool has_moving_lens = false;
-    for (int i = 0; i < scene->shape_count; i++) has_moving_lens = has_moving_lens || (scene->shapes[i].type == SHAPE_LENS && !motionIsStill(&scene->shapes[i].motion));
+    for (int i = 0; i < scene->shape_count; i++) has_moving_lens = has_moving_lens || (scene->shapes[i].type == SHAPE_LENS && cells->moving && (cells->moving->movable_shapes >> i & 1));
     if (has_moving_lens) task->density = memoryArenaPushArrayUncleared<double>(scratch, domain_cell_count);
     task->row_first_source = memoryArenaPushArray<int>(scratch, simulation->rows + 2);
     for (int i = 0; i < scene->pulse_count; i++) task->pulse_copy_count += repeaterPlaceCount(&scene->pulses[i].repeater);
@@ -1236,7 +1241,8 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
             scratch->used = scratch_start;
             return false;
         }
-        task->steps_per_movement = max_speed <= MAX_SLOW_SPEED ? 2 : 1;
+        task->steps_per_movement = task->own_steps_per_movement = max_speed <= MAX_SLOW_SPEED ? 2 : 1;
+        task->slowest_speed = scene->wave_speed / sqrt(max_density);
     }
     threadPoolRun(pool, thread_count, prepareTask, task);
     for (size_t i = 0; i < domain_cell_count && task->density; i++) task->density[i] = cells->volume[i] > 0.0 ? cells->mass[i] / cells->volume[i] : 0.0;
@@ -1385,6 +1391,79 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
     if (task->is_moving) simulation->preparation = task;
     else scratch->used = scratch_start;
     return true;
+}
+
+bool simulationMakeMovable(Simulation* simulation, MemoryArena* arena, size_t arena_start, MemoryArena* scratch, size_t scratch_start, ThreadPool* pool, int thread_count,
+                           const Scene* scene, uint64_t shapes, char* error, size_t error_size) {
+    // Everything is computed again in the same place, and the waves are kept at the end of scratch
+    GeometryStart start = {simulation->time, shapes, {}};
+    Vector2 target_shifts[MAX_SHAPES] = {}, shifts[MAX_SHAPES] = {};
+    if (const PrepareTask* preparation = simulation->preparation) {
+        const MovingGeometry* moving = preparation->cells->moving;
+        if (simulation->wall_time > 0.0) start.time = simulation->wall_time;
+        start.movable_shapes |= moving->movable_shapes;
+        memcpy(start.shifts, moving->shifts, sizeof(start.shifts));
+        memcpy(shifts, preparation->shifts, sizeof(shifts));
+        memcpy(target_shifts, preparation->target_shifts, sizeof(target_shifts));
+    }
+    const double time = simulation->time;
+    const size_t cell_count = (size_t)simulation->stride * (simulation->rows + 2);
+    const size_t flux_count = simulation->has_layers ? layerRowOffset(simulation, simulation->rows + 1) : 0;
+    const size_t kept_size = (2 * cell_count + LAYER_FIELDS * flux_count) * sizeof(Real) + cell_count, scratch_capacity = scratch->capacity;
+    scratch->used = scratch_start;
+    if (memoryArenaAvailable(scratch) < kept_size + 64) {
+        snprintf(error, error_size, "there is not enough memory to drag a shape");
+        return false;
+    }
+    scratch->capacity = (scratch->capacity - kept_size) & ~(size_t)63;
+    Real* const kept_values = (Real*)(scratch->base + scratch->capacity);
+    uint8_t* const had_fluid = (uint8_t*)(kept_values + 2 * cell_count + LAYER_FIELDS * flux_count);
+    memcpy(kept_values, simulation->fields.displacement, cell_count * sizeof(Real));
+    memcpy(kept_values + cell_count, simulation->fields.velocity, cell_count * sizeof(Real));
+    for (int i = 0; i < LAYER_FIELDS && flux_count > 0; i++) memcpy(kept_values + 2 * cell_count + i * flux_count, simulation->fields.layer_fluxes[i], flux_count * sizeof(Real));
+    memcpy(had_fluid, simulation->has_fluid, cell_count);
+
+    arena->used = arena_start;
+    const bool is_valid = simulationInitialize(simulation, arena, scratch, pool, thread_count, scene, simulation->cells_per_side, simulation->max_thread_count, error, error_size, &start);
+    scratch->capacity = scratch_capacity;
+    if (!is_valid) return false;
+    simulation->time = time;
+    simulation->wall_time = start.time;
+    memcpy(simulation->preparation->shifts, shifts, sizeof(shifts));
+    memcpy(simulation->preparation->target_shifts, target_shifts, sizeof(target_shifts));
+    // The curves of what moves have a bit less precision, and some cell can have fluid only now
+    for (size_t cell = 0; cell < cell_count; cell++) {
+        const size_t neighbors[4] = {cell - 1, cell + 1, cell - simulation->stride, cell + simulation->stride};
+        double sums[2] = {};
+        int count = 0;
+        for (int i = 0; i < 4 && simulation->has_fluid[cell] && !had_fluid[cell]; i++) {
+            if (!had_fluid[neighbors[i]]) continue;
+            for (int j = 0; j < 2; j++) sums[j] += kept_values[j * cell_count + neighbors[i]];
+            count++;
+        }
+        Real* const values[2] = {simulation->fields.displacement, simulation->fields.velocity};
+        for (int j = 0; j < 2; j++) values[j][cell] = !simulation->has_fluid[cell] ? (Real)0 : count > 0 ? (Real)(sums[j] / count) : kept_values[j * cell_count + cell];
+    }
+    for (int i = 0; i < LAYER_FIELDS && flux_count > 0; i++) memcpy(simulation->fields.layer_fluxes[i], kept_values + 2 * cell_count + i * flux_count, flux_count * sizeof(Real));
+    return true;
+}
+
+bool simulationIsMovable(const Simulation* simulation, int shape_index) {
+    return simulation->preparation && (simulation->preparation->cells->moving->movable_shapes >> shape_index & 1);
+}
+
+void simulationDragShape(Simulation* simulation, int shape_index, Vector2 target_shift) {
+    PrepareTask* preparation = simulation->preparation;
+    Vector2* target = &preparation->target_shifts[shape_index];
+    if (target->x == target_shift.x && target->y == target_shift.y) return;
+    *target = target_shift;
+    if (preparation->is_resting) preparation->steps_left = 0;
+    preparation->is_resting = false;
+}
+
+void simulationShapeShifts(const Simulation* simulation, int shape_index, Vector2* shift, Vector2* target_shift) {
+    *shift = simulation->preparation ? simulation->preparation->shifts[shape_index] : Vector2{};
+    *target_shift = simulation->preparation ? simulation->preparation->target_shifts[shape_index] : Vector2{};
 }
 
 // All the stages of a step are computed in a single pass over the grid, because
@@ -1963,16 +2042,49 @@ static void pushWallsTask(ThreadPool*, int, int, void* data) {
 
 // Takes the moving shapes to where they will be at the middle of the next steps. What is around them is
 // computed again, and the cells that they cover or uncover are put right.
-static void moveShapes(Simulation* simulation, ThreadPool* pool, int thread_count, double duration) {
+static void moveShapes(Simulation* simulation, ThreadPool* pool, int thread_count, double time_step) {
     PrepareTask* task = simulation->preparation;
     CutCells* cells = task->cells;
     const Scene* scene = task->scene;
     const int n = simulation->cells_per_side, stride = cells->stride;
+    MovingGeometry* moving = cells->moving;
+    task->steps_per_movement = task->own_steps_per_movement;
+    bool is_dragging = false;
+    for (int pass = 0; pass < 2; pass++) {
+        // What is dragged goes to its target slower as it gets near, and never faster than what any shape can
+        for (int i = 0; i < scene->shape_count; i++) {
+            const Vector2 left = {task->target_shifts[i].x - task->shifts[i].x, task->target_shifts[i].y - task->shifts[i].y};
+            const double distance = hypot(left.x, left.y), duration = task->steps_per_movement * time_step;
+            moving->shift_velocities[i] = {};
+            if (distance == 0.0) continue;
+            is_dragging = true;
+            const double max_speed = fmax(MAX_SHAPE_SPEED * task->slowest_speed - moving->own_speeds[i], 0.0);
+            const bool is_last = distance < 0.01 * simulation->cell_size;
+            const double speed = fmin(distance / (is_last ? duration : fmax(DRAG_DELAY / scene->wave_speed, 2.0 * time_step)), max_speed);
+            moving->shift_velocities[i] = {speed * left.x / distance, speed * left.y / distance};
+            if (moving->own_speeds[i] + speed > MAX_SLOW_SPEED * task->slowest_speed) task->steps_per_movement = 1;
+        }
+        if (task->steps_per_movement == task->own_steps_per_movement) break; // with other duration, again
+    }
+    const double duration = task->steps_per_movement * time_step;
     simulation->wall_time = simulation->time + 0.5 * duration;
+    for (int i = 0; i < scene->shape_count && is_dragging; i++) {
+        const Vector2 velocity = moving->shift_velocities[i], previous = task->shifts[i], target = task->target_shifts[i];
+        moving->shifts[i] = {previous.x + 0.5 * duration * velocity.x, previous.y + 0.5 * duration * velocity.y};
+        task->shifts[i] = {previous.x + duration * velocity.x, previous.y + duration * velocity.y};
+        // Without rounding errors
+        if (hypot(target.x - task->shifts[i].x, target.y - task->shifts[i].y) < 1e-6 * simulation->cell_size) task->shifts[i] = target;
+    }
+    if (!is_dragging) memcpy(moving->shifts, task->shifts, sizeof(moving->shifts));
 
     cutCellsMove(cells, pool, thread_count, scene, simulation->wall_time);
     task->traced_tiles = cells->moving->tiles[0];
     task->touched_tiles = cells->moving->tiles[1];
+    if (!memchr(task->touched_tiles, 1, (size_t)moving->tiles_per_side * moving->tiles_per_side)) {
+        task->is_resting = !is_dragging && moving->max_speed == 0.0;
+        return;
+    }
+    simulation->movement_count++;
     task->changed_cell_count = task->next_cleaned[0] = task->next_cleaned[1] = task->next_kind = task->next_group = task->next_classified = task->next_weighed = task->next_taking = task->next_giving = task->next_written = 0;
     threadPoolRun(pool, thread_count, prepareTask, task);
     if (task->density) {
@@ -2157,11 +2269,11 @@ int simulationAdvance(Simulation* simulation, ThreadPool* pool, int thread_count
     for (int step_count = 0;;) {
         int* steps_left = &simulation->preparation->steps_left;
         if (*steps_left == 0) {
-            moveShapes(simulation, pool, thread_count, simulation->preparation->steps_per_movement * time_step);
-            *steps_left = simulation->preparation->steps_per_movement;
+            if (!simulation->preparation->is_resting) moveShapes(simulation, pool, thread_count, time_step);
+            *steps_left = simulation->preparation->is_resting ? max_step_count - step_count : simulation->preparation->steps_per_movement;
         }
         const int wanted_steps = max_step_count - step_count;
-        const int done_steps = advanceSteps(simulation, pool, thread_count, time_step, wanted_steps < *steps_left ? wanted_steps : *steps_left, INFINITY);
+        const int done_steps = advanceSteps(simulation, pool, thread_count, time_step, wanted_steps < *steps_left ? wanted_steps : *steps_left, simulation->preparation->is_resting ? max_seconds : INFINITY);
         *steps_left -= done_steps;
         step_count += done_steps;
         clock_gettime(CLOCK_MONOTONIC, &now);

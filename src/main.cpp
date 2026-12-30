@@ -170,6 +170,7 @@ int main(int argument_count, char** arguments) {
     const size_t simulation_arena_start = arena.used;
     const size_t simulation_scratch_start = scratch.used;
     SimulationStatus* status = &interface->status;
+    int last_movement_count = 0; // of the simulation
     double pending_time = 0.0; // time that the simulation still has to advance
     double previous_time = glfwGetTime();
     double last_change_time = previous_time; // of anything that is drawn
@@ -193,6 +194,21 @@ int main(int argument_count, char** arguments) {
         pool->pins_threads = interface->pins_threads;
         if (interface->has_input) last_change_time = current_time;
 
+        // What is dragged. The first time the simulation has to be prepared for it
+        if (interface->dragged_shape >= 0 && status->is_valid && !interface->should_restart) {
+            const Scene* scene = &interface->history[interface->history_position];
+            if (!simulationIsMovable(simulation, interface->dragged_shape)) {
+                status->is_valid = simulationMakeMovable(simulation, &arena, simulation_arena_start, &scratch, simulation_scratch_start, pool, interface->thread_count, scene, (uint64_t)1 << interface->dragged_shape, status->error, sizeof(status->error));
+                status->time_step = simulation->time_step;
+                boundary_is_outdated = true;
+                outdated_frame_count = MAX_FRAMES_IN_FLIGHT;
+                // It can take longer than a frame
+                previous_time = glfwGetTime();
+                elapsed = 0.0;
+            }
+            if (status->is_valid) simulationDragShape(simulation, interface->dragged_shape, interface->dragged_shift);
+        }
+
         // A scene with errors leaves the previous simulation as it was
         if (interface->should_restart) {
             const Scene* scene = &interface->history[interface->history_position];
@@ -210,7 +226,7 @@ int main(int argument_count, char** arguments) {
                 status->is_valid = simulationInitialize(simulation, &arena, &scratch, pool, interface->thread_count, scene, status->cells_per_side, max_thread_count, status->error, sizeof(status->error));
                 status->time_step = simulation->time_step;
                 status->speed_ratio = 1.0;
-                boundary_vertex_count = 0;
+                boundary_vertex_count = last_movement_count = 0;
                 boundary_is_outdated = true;
             }
             previous_time = glfwGetTime();
@@ -219,7 +235,8 @@ int main(int argument_count, char** arguments) {
         } else if (status->is_valid && interface->should_step) {
             simulationAdvance(simulation, pool, interface->thread_count, simulation->time_step, 1, INFINITY);
             interfaceSampleProbes(interface);
-            boundary_is_outdated = boundary_is_outdated || simulation->preparation;
+            boundary_is_outdated = boundary_is_outdated || simulation->movement_count != last_movement_count;
+            last_movement_count = simulation->movement_count;
             last_change_time = glfwGetTime();
             outdated_frame_count = MAX_FRAMES_IN_FLIGHT;
         } else if (status->is_valid && !interface->is_paused) {
@@ -231,7 +248,8 @@ int main(int argument_count, char** arguments) {
             if (wanted_steps > 0) {
                 int step_count = simulationAdvance(simulation, pool, interface->thread_count, simulation->time_step, wanted_steps, max_seconds_per_frame);
                 interfaceSampleProbes(interface);
-                boundary_is_outdated = boundary_is_outdated || simulation->preparation;
+                boundary_is_outdated = boundary_is_outdated || simulation->movement_count != last_movement_count;
+                last_movement_count = simulation->movement_count;
                 outdated_frame_count = MAX_FRAMES_IN_FLIGHT;
                 // The time of the steps that didn't fit is lost
                 pending_time -= wanted_steps * simulation->time_step;

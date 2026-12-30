@@ -239,6 +239,7 @@ bool repeaterOffset(const Repeater* repeater, int copy, Vector2* offset, bool is
 bool motionIsStill(const Motion* motion);
 Placement motionPlacement(const Motion* motion, Vector2 shape_center, double time);
 Vector2 placementPoint(const Placement* placement, Vector2 point); // where a point of the shape is
+Vector2 placementInversePoint(const Placement* placement, Vector2 position); // the point of the shape that is there
 int repeaterCopyCount(const Repeater* repeater); // without the empty places
 Vector2 repeaterCenter(const Repeater* repeater); // of the whole set, from the first copy
 // Box of all the offsets, with its axes rotated

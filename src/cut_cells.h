@@ -65,12 +65,21 @@ const int TILE_CELLS = 8;
 const int TRACED_MARGIN = 2;
 const int TOUCHED_MARGIN = 6;
 
+// To start with the shapes in other places
+struct GeometryStart {
+    double time;
+    uint64_t movable_shapes;    // the ones that can be dragged, besides the ones with a motion
+    Vector2 shifts[MAX_SHAPES]; // how far they have been dragged
+};
+
 struct MovingGeometry {
     Placement placements[MAX_SHAPES];
     Vector2 centers[MAX_SHAPES]; // of the shapes at the start
-    double max_speed; // of any point of the shapes, at any time
+    uint64_t movable_shapes;
+    Vector2 shifts[MAX_SHAPES], shift_velocities[MAX_SHAPES]; // added to the motions of the scene
+    double own_speeds[MAX_SHAPES], max_speed; // of any point of the shapes, at any time, without what they are dragged
     int tiles_per_side;
-    // Tiles near the shapes, before the last movement or after it: with the traced margin [0] and with the touched one [1]
+    // Tiles near the shapes that have changed, before the last movement or after it: with the traced margin [0] and with the touched one [1]
     uint8_t* tiles[2];
     uint8_t* near_tiles[2]; // near them now
     struct EdgeBuckets* buckets;
@@ -98,7 +107,7 @@ static inline bool nextTouchedCells(const uint8_t* tiles, int tile_stride, int c
 // The result is allocated in arena. The scene must be valid. Returns false if its
 // boundary is too complex for the available memory. The order of the fragments can
 // change between calls, but not the order of the ones of each cell.
-bool cutCellsCompute(CutCells* cells, MemoryArena* arena, ThreadPool* pool, int thread_count, const Scene* scene, int cells_per_side);
+bool cutCellsCompute(CutCells* cells, MemoryArena* arena, ThreadPool* pool, int thread_count, const Scene* scene, int cells_per_side, const GeometryStart* start = nullptr);
 // Takes the moving shapes to where they are at some time, and computes the cells of the traced tiles
 // again. Shapes must move less than a cell each time. Returns false if there are too many fragments, then some are missing.
 bool cutCellsMove(CutCells* cells, ThreadPool* pool, int thread_count, const Scene* scene, double time);

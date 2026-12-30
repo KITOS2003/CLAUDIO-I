@@ -229,15 +229,27 @@ static int curveSegments(const Scene* scene, int max_count) {
 }
 
 // Shows where the lenses are over the simulation, that only has the waves.
-// Where they are at some time
-static void drawLenses(ImDrawList* draw_list, MemoryArena* scratch, const Scene* scene, double time, const Matrix4* view_projection, ImVec2 view_position, ImVec2 view_size, bool has_outline) {
+// Where a shape is now in the simulation
+static Placement currentPlacement(const Interface* interface, int shape_index) {
+    const Scene* scene = interface->scene;
+    Placement placement = motionPlacement(&scene->shapes[shape_index].motion, sceneShapeCenter(scene, shape_index), interface->status.time);
+    if (interface->status.is_valid) {
+        Vector2 shift, target_shift;
+        simulationShapeShifts(interface->simulation, shape_index, &shift, &target_shift);
+        placement.offset = {placement.offset.x + shift.x, placement.offset.y + shift.y};
+    }
+    return placement;
+}
+
+static void drawLenses(ImDrawList* draw_list, MemoryArena* scratch, const Interface* interface, const Matrix4* view_projection, ImVec2 view_position, ImVec2 view_size, bool has_outline) {
+    const Scene* scene = interface->scene;
     draw_list->PushClipRect(view_position, ImVec2(view_position.x + view_size.x, view_position.y + view_size.y), true);
     const int max_segment_count = curveSegments(scene, 32);
     int drawn_count = 0;
     for (int i = 0; i < scene->shape_count; i++) {
         const Shape* shape = &scene->shapes[i];
         if (shape->type != SHAPE_LENS) continue;
-        const Placement placement = motionPlacement(&shape->motion, sceneShapeCenter(scene, i), time);
+        const Placement placement = currentPlacement(interface, i);
         const bool is_convex = shape->form == FORM_RECTANGLE || shape->form == FORM_CIRCLE || shape->form == FORM_BICONVEX || shape->form == FORM_GRATING || sceneIsEllipse(scene, i);
         for (int copy = 0; copy < repeaterPlaceCount(&shape->repeater) && drawn_count < MAX_TOTAL_COPIES; copy++) {
             Vector2 offset;
@@ -425,7 +437,7 @@ static void drawLensesOnSurface(ImDrawList* draw_list, const Interface* interfac
     for (int i = 0; i < scene->shape_count; i++) {
         const Shape* shape = &scene->shapes[i];
         if (shape->type != SHAPE_LENS) continue;
-        const Placement placement = motionPlacement(&shape->motion, sceneShapeCenter(scene, i), interface->status.time);
+        const Placement placement = currentPlacement(interface, i);
         for (int copy = 0; copy < repeaterPlaceCount(&shape->repeater); copy++) {
             Vector2 offset;
             if (!repeaterOffset(&shape->repeater, copy, &offset)) continue;
@@ -681,7 +693,7 @@ void interfaceInitialize(Interface* interface, MemoryArena* arena, GLFWwindow* w
     interface->files = memoryArenaPushArray<SceneFileList>(arena, 1);
     interface->settings.top_down_view = {0.0f, 0.0f, 1.0f};
     interface->settings.camera = cameraOrbitAtTime(0.0);
-    interface->guides_enabled = interface->alignment_turns = true;
+    interface->guides_enabled = interface->alignment_turns = interface->shape_drag_enabled = true;
     startEmptyScene(interface);
 
     ImGui::SetAllocatorFunctions([](size_t size, void* allocator) { return blockAllocate((BlockAllocator*)allocator, size); },
@@ -766,6 +778,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
     ImGui_ImplGlfw_NewFrame();
     interface->has_input = interface->window_has_changed || ImGui::GetCurrentContext()->InputEventsQueue.Size > 0;
     interface->window_has_changed = false;
+    interface->dragged_shape = -1;
     ImGui::NewFrame();
 
     ImGuiIO* io = &ImGui::GetIO();
@@ -903,7 +916,8 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                                    "P  save an image of the view, in the directory captures\n\n"
                                    "2D view\n"
                                    "  Wheel  zoom          Drag  move the view\n"
-                                   "  Probe, Profile  plot the waves at a point or along a line. Drag them to move them\n\n"
+                                   "  Probe, Profile  plot the waves at a point or along a line. Drag them to move them\n"
+                                   "  Drag a shape  move it while the waves go on (Shift: in a straight line). Restart takes it back\n\n"
                                    "3D view\n"
                                    "  Drag  look around          W A S D Q E  move (Shift: faster)\n"
                                    "  O  orbit          F  ambient occlusion\n\n"
@@ -1066,6 +1080,9 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         if (settings->view_mode == VIEW_MODE_2D) {
             ImGui::SliderFloat("Zoom", &settings->top_down_view.zoom, 0.2f, 50.0f, "%.2f", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
             if (ImGui::Button("Reset view")) settings->top_down_view = {0.0f, 0.0f, 1.0f};
+            ImGui::SameLine();
+            ImGui::Checkbox("Drag shapes", &interface->shape_drag_enabled);
+            ImGui::SetItemTooltip("With the mouse, while the waves go on. They follow it at up to half of the speed\nof the waves. The scene does not change, and Restart takes them back");
         } else {
             ImGui::SliderFloat("Wave height", &interface->height_scale, 0.005f, 1.0f, "%.3f", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
             float degrees = settings->camera.vertical_field_of_view * 180.0f / (float)M_PI;
@@ -2036,8 +2053,9 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         SelectionType picked = SELECTION_NONE;
         int picked_index = 0, picked_curve = 0, picked_copy = 0;
         double picked_position = -1.0; // in the curve, from 0 to 1. Negative if it is not over an outline
-        if (view_is_hovered && interface->is_editing && interface->tool == TOOL_SELECT && (opens_menu || (hovered_handle < 0 && interface->drag == DRAG_NONE))) {
-            for (int i = 0; i < scene->pulse_count; i++) {
+        const bool can_drag_shapes = !interface->is_editing && interface->shape_drag_enabled && interface->measure_tool == MEASURE_NONE && interface->status.is_valid;
+        if (view_is_hovered && ((interface->is_editing && interface->tool == TOOL_SELECT && (opens_menu || (hovered_handle < 0 && interface->drag == DRAG_NONE))) || (can_drag_shapes && interface->drag == DRAG_NONE))) {
+            for (int i = 0; i < scene->pulse_count && interface->is_editing; i++) {
                 const Pulse* pulse = &scene->pulses[i];
                 for (int copy = 0; copy < repeaterPlaceCount(&pulse->repeater); copy++) {
                     Vector2 offset;
@@ -2051,6 +2069,12 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             int inside_shape = -1, inside_container = -1, inside_copy = 0;
             for (int i = 0; i < scene->shape_count && picked != SELECTION_PULSE; i++) {
                 const Shape* shape = &scene->shapes[i];
+                // In the simulation it can be in other place
+                Vector2 point = mouse;
+                if (!interface->is_editing) {
+                    const Placement placement = currentPlacement(interface, i);
+                    point = placementInversePoint(&placement, mouse);
+                }
                 // Only the copies that have the mouse near
                 Vector2 shape_low, shape_high;
                 sceneItemsBounds(scene, {(uint64_t)1 << i, 0}, &shape_low, &shape_high, 0.0, true);
@@ -2060,7 +2084,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 for (int copy = 0; copy < repeaterPlaceCount(&shape->repeater) && copy < MAX_COPIES; copy++) {
                     Vector2 offset;
                     if (!repeaterOffset(&shape->repeater, copy, &offset)) continue;
-                    const double x = mouse.x - offset.x, y = mouse.y - offset.y;
+                    const double x = point.x - offset.x, y = point.y - offset.y;
                     if (x < shape_low.x - margin || x > shape_high.x + margin || y < shape_low.y - margin || y > shape_high.y + margin) continue;
                     offsets[near_count] = offset;
                     copies[near_count] = copy;
@@ -2075,7 +2099,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                         const Vector2 side = {b.x - a.x, b.y - a.y};
                         const double length_squared = side.x * side.x + side.y * side.y;
                         for (int l = 0; l < near_count; l++) {
-                            const Vector2 offset = {mouse.x - offsets[l].x - a.x, mouse.y - offsets[l].y - a.y};
+                            const Vector2 offset = {point.x - offsets[l].x - a.x, point.y - offsets[l].y - a.y};
                             double t = length_squared > 0.0 ? (side.x * offset.x + side.y * offset.y) / length_squared : 0.0;
                             t = fmin(fmax(t, 0.0), 1.0);
                             double distance = hypot(offset.x - t * side.x, offset.y - t * side.y);
@@ -2156,6 +2180,12 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                         if (hypot(interface->probes[i].x - mouse.x, interface->probes[i].y - mouse.y) > 1.5 * pick_distance) continue;
                         interface->drag = DRAG_PROBE;
                         interface->drag_point = i;
+                    }
+                    if (interface->drag == DRAG_VIEW && picked == SELECTION_SHAPE) {
+                        Vector2 target_shift;
+                        interface->drag = DRAG_SHAPE;
+                        interface->pressed_index = picked_index;
+                        simulationShapeShifts(interface->simulation, picked_index, &interface->dragged_shift_start, &target_shift);
                     }
                 }
                 interface->measure_tool = MEASURE_NONE;
@@ -2267,6 +2297,13 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             top_down_view->center_y += io->MouseDelta.y / pixels_per_unit;
         }
         bool is_dragging = ImGui::IsMouseDragging(ImGuiMouseButton_Left, 3.0f);
+        if (interface->drag == DRAG_SHAPE && is_dragging && interface->status.is_valid) {
+            interface->dragged_shape = interface->pressed_index;
+            Vector2 offset = {mouse.x - interface->drag_start.x, mouse.y - interface->drag_start.y};
+            if (io->KeyShift) (fabs(offset.x) > fabs(offset.y) ? offset.y : offset.x) = 0.0;
+            // Not far out of the domain
+            interface->dragged_shift = {fmin(fmax(interface->dragged_shift_start.x + offset.x, -4.0), 4.0), fmin(fmax(interface->dragged_shift_start.y + offset.y, -4.0), 4.0)};
+        }
         if (interface->drag == DRAG_SELECTION && is_dragging) {
             memcpy(scene, &interface->history[interface->history_position], sizeof(Scene));
             Vector2 offset = {mouse.x - interface->drag_start.x, mouse.y - interface->drag_start.y};
@@ -2760,7 +2797,35 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
 
         // Draw the scene over the simulation
         const Matrix4 view_projection = topDownViewProjection(top_down_view, view_size.x, view_size.y);
-        drawLenses(draw_list, scratch, scene, interface->status.time, &view_projection, view_position, view_size, !interface->is_editing);
+        drawLenses(draw_list, scratch, interface, &view_projection, view_position, view_size, !interface->is_editing);
+        // In the simulation, the outline of what a click would drag, and of where the dragged ones are going
+        for (int i = 0; i < 2 * scene->shape_count && !interface->is_editing && interface->status.is_valid; i++) {
+            const int shape_index = i / 2;
+            const Shape* shape = &scene->shapes[shape_index];
+            const bool is_target = i % 2 == 1;
+            Placement placement = currentPlacement(interface, shape_index);
+            Vector2 shift, target_shift;
+            simulationShapeShifts(interface->simulation, shape_index, &shift, &target_shift);
+            if (shape_index == interface->dragged_shape) target_shift = interface->dragged_shift; // also while it is paused
+            if (is_target ? hypot(target_shift.x - shift.x, target_shift.y - shift.y) * pixels_per_unit < 1.0 : (picked != SELECTION_SHAPE || picked_index != shape_index) && !(interface->drag == DRAG_SHAPE && interface->pressed_index == shape_index)) continue;
+            if (is_target) placement.offset = {placement.offset.x + target_shift.x - shift.x, placement.offset.y + target_shift.y - shift.y};
+            draw_list->PushClipRect(view_position, ImVec2(view_position.x + view_size.x, view_position.y + view_size.y), true);
+            for (int copy = 0; copy < repeaterPlaceCount(&shape->repeater) && copy < MAX_COPIES; copy++) {
+                Vector2 offset;
+                if (!repeaterOffset(&shape->repeater, copy, &offset)) continue;
+                for (int j = 0; j < shape->curve_count; j++) {
+                    const Curve* curve = &scene->curves[shape->first_curve + j];
+                    const int segment_count = curve->type == CURVE_LINE ? 1 : curveSegments(scene, 32);
+                    for (int k = 0; k <= segment_count; k++) {
+                        Vector2 point = curveEvaluate(curve, curve->t_start + (curve->t_end - curve->t_start) * k / segment_count);
+                        point = placementPoint(&placement, {point.x + offset.x, point.y + offset.y});
+                        draw_list->PathLineTo(ImVec2(origin.x + (float)point.x * pixels_per_unit, origin.y - (float)point.y * pixels_per_unit));
+                    }
+                    draw_list->PathStroke(is_target ? IM_COL32(225, 60, 60, 170) : IM_COL32(40, 120, 235, 255), is_target ? 1.5f : 2.5f);
+                }
+            }
+            draw_list->PopClipRect();
+        }
         if (interface->is_editing) {
             const ImU32 white = IM_COL32(255, 255, 255, 255), black = IM_COL32(20, 22, 28, 255), selected_color = IM_COL32(40, 120, 235, 255);
             draw_list->PushClipRect(view_position, ImVec2(view_position.x + view_size.x, view_position.y + view_size.y));

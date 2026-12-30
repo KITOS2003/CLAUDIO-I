@@ -51,6 +51,7 @@ enum DragType {
     DRAG_PROBE,
     DRAG_PROFILE, // one of its ends
     DRAG_AREA, // selects what is inside
+    DRAG_SHAPE, // in the simulation, without changing the scene
 };
 
 // Things that would lose unsaved changes
@@ -135,6 +136,10 @@ struct Interface {
     MeasureTool measure_tool;
     Vector2 probes[MAX_PROBES];
     int probe_count;
+    // Shape that is being dragged in the simulation, -1 if there is none, and how far from its place in the scene it has to go
+    bool shape_drag_enabled;
+    int dragged_shape;
+    Vector2 dragged_shift, dragged_shift_start;
     ProbeSamples* probe_samples;
     float shown_probe_time;
     bool has_profile;

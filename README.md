@@ -11,7 +11,7 @@ run into: obstacles, mirrors, lenses, gratings, cavities, crystals.
 - Shapes are made of lines, circles, ellipses, parabolas and Bezier curves
 - Boundaries can be Dirichlet (also oscillating), Neumann, absorbing or periodic
 - Obstacles and lenses can move at a constant speed, back and forth or turning, and the waves are reflected with
-  the Doppler effect
+  the Doppler effect. They can also be dragged with the mouse while the waves go on
 - Lenses with another wave speed, pulses, laser-like beams, and shapes repeated in patterns
 - It can show the waves, their average amplitude or intensity, their energy and where it flows, with several palettes
 - Probes and profiles plot the waves, and the data, images and frames for videos can be saved
@@ -88,6 +88,7 @@ The included scenes are `beats`, `brewster`, `crystal`, `doppler`, `ellipse`, `f
 | C | Next palette |
 | P | Save an image of the view |
 | Wheel, drag | Zoom and move the view in 2D |
+| Drag a shape | In 2D, move it while the waves go on (Shift: in a straight line). Restart takes it back |
 | Drag, W A S D Q E | Look around and move in 3D (Shift: faster) |
 | O | Orbit around the grid in 3D |
 | Esc | Cancel, deselect, or quit if not in the editor |

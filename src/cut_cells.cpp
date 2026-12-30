@@ -471,7 +471,16 @@ static bool fillBuckets(EdgeBuckets* buckets, int group, MemoryArena* arena) {
 static void placeMovingEdges(MovingGeometry* moving, EdgeBuckets* buckets, const Scene* scene, double time) {
     const int n = buckets->cells_per_side, tiles_per_side = moving->tiles_per_side;
     const double scale = n * 0.5;
-    for (int i = 0; i < scene->shape_count; i++) moving->placements[i] = motionPlacement(&scene->shapes[i].motion, moving->centers[i], time);
+    uint64_t still_shapes = 0; // since the last time. Nothing changes near them
+    for (int i = 0; i < scene->shape_count; i++) {
+        const Placement previous = moving->placements[i];
+        Placement* placement = &moving->placements[i];
+        *placement = motionPlacement(&scene->shapes[i].motion, moving->centers[i], time);
+        const Vector2 shift = moving->shifts[i], velocity = moving->shift_velocities[i];
+        placement->offset = {placement->offset.x + shift.x, placement->offset.y + shift.y};
+        placement->velocity = {placement->velocity.x + velocity.x, placement->velocity.y + velocity.y};
+        if (memcmp(&previous, placement, sizeof(Placement)) == 0) still_shapes |= (uint64_t)1 << i;
+    }
     for (int i = buckets->fixed_edge_count; i < buckets->edge_count; i++) {
         const FlatEdge* drawn = &buckets->moving_edges[i - buckets->fixed_edge_count];
         const Placement* placement = &moving->placements[surfaceMovingShape(drawn->surface)];
@@ -495,6 +504,7 @@ static void placeMovingEdges(MovingGeometry* moving, EdgeBuckets* buckets, const
         int previous[4] = {0, -1, 0, -1}; // curves have many edges in the same tiles
         for (int i = buckets->fixed_edge_count; i < buckets->edge_count; i++) {
             const FlatEdge* edge = &buckets->edges[i];
+            if (still_shapes >> surfaceMovingShape(edge->surface) & 1) continue;
             const double low_y = fmin(edge->start[1], edge->end[1]), high_y = fmax(edge->start[1], edge->end[1]);
             const double low_x = fmin(edge->start[0], edge->end[0]), high_x = fmax(edge->start[0], edge->end[0]);
             // Far from the domain they don't change anything
@@ -528,7 +538,7 @@ static void placeMovingEdges(MovingGeometry* moving, EdgeBuckets* buckets, const
     }
 }
 
-bool cutCellsCompute(CutCells* cells, MemoryArena* arena, ThreadPool* pool, int thread_count, const Scene* scene, int cells_per_side) {
+bool cutCellsCompute(CutCells* cells, MemoryArena* arena, ThreadPool* pool, int thread_count, const Scene* scene, int cells_per_side, const GeometryStart* start) {
     const int n = cells_per_side;
     const int stride = n + 2;
     const size_t cell_count = (size_t)stride * stride;
@@ -573,7 +583,7 @@ bool cutCellsCompute(CutCells* cells, MemoryArena* arena, ThreadPool* pool, int 
         const int shape_index = turn % scene->shape_count;
         const Shape* shape = &scene->shapes[shape_index];
         if (turn == scene->shape_count) buckets.fixed_edge_count = edge_count;
-        const bool is_moving = !motionIsStill(&shape->motion);
+        const bool is_moving = !motionIsStill(&shape->motion) || (start && (start->movable_shapes >> shape_index & 1));
         if (is_moving != (turn >= scene->shape_count)) continue;
         has_motion = has_motion || is_moving;
         // Contours are numbered in the order of the shapes, lenses depend on it
@@ -693,13 +703,16 @@ bool cutCellsCompute(CutCells* cells, MemoryArena* arena, ThreadPool* pool, int 
             const Motion* motion = &scene->shapes[shape_index].motion;
             const Vector2 center = {moving->centers[shape_index].x + motion->center_offset.x, moving->centers[shape_index].y + motion->center_offset.y};
             const double radius = hypot(drawn[i].start[0] / (n * 0.5) - 1.0 - center.x, drawn[i].start[1] / (n * 0.5) - 1.0 - center.y);
-            moving->max_speed = fmax(moving->max_speed, hypot(motion->velocity.x, motion->velocity.y) + fabs(motion->angular_velocity) * M_PI / 180.0 * radius);
+            moving->movable_shapes |= (uint64_t)1 << shape_index;
+            moving->own_speeds[shape_index] = fmax(moving->own_speeds[shape_index], hypot(motion->velocity.x, motion->velocity.y) + fabs(motion->angular_velocity) * M_PI / 180.0 * radius);
+            moving->max_speed = fmax(moving->max_speed, moving->own_speeds[shape_index]);
         }
         for (int axis = 0; axis < 2; axis++) {
             buckets.bucket_start[1][axis] = memoryArenaPushArrayUncleared<int>(arena, n + 2);
             buckets.bucket_edges[1][axis] = memoryArenaPushArrayUncleared<int>(arena, bucket_size);
         }
-        placeMovingEdges(moving, &buckets, scene, 0.0);
+        if (start) memcpy(moving->shifts, start->shifts, sizeof(moving->shifts));
+        placeMovingEdges(moving, &buckets, scene, start ? start->time : 0.0);
     }
 
     const int max_thread_count = has_motion ? pool->thread_count : thread_count; // movements can use more than this call
@@ -750,6 +763,7 @@ bool cutCellsMove(CutCells* cells, ThreadPool* pool, int thread_count, const Sce
     for (int set = 0; set < 2; set++) {
         for (size_t i = 0; i < tile_count; i++) moving->tiles[set][i] |= moving->near_tiles[set][i];
     }
+    if (!memchr(moving->tiles[1], 1, tile_count)) return true;
     task->touched_tiles = moving->tiles[0];
     task->free_fragments = moving->free_fragments;
     if (task->free_fragment_count < 0) task->free_fragment_count = 0; // when all of them were used

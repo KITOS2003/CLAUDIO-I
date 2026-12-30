@@ -594,3 +594,30 @@ static void testInput16(Interface* i) {
         const double x = sceneShapeCenter(s, 0).x + 0.3 * i->status.time, y = sceneShapeCenter(s, 0).y; const int k = simulationCell(i->simulation, (int)((x + 1) * 64), (int)((y + 1) * 64)); expect(i->simulation->center_is_solid[k], "and the solid is where it should");
         printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
 }
+
+// T17: shapes dragged while the simulation runs
+static void testInput17(Interface* i) {
+    ImGuiIO* io = &ImGui::GetIO(); Scene* s = i->scene; static int frame, kept; static double time, step; static Vector2 last; int f = ++frame;
+    Vector2 shift = {}, target = {}; if (i->status.is_valid && s->shape_count > 0) simulationShapeShifts(i->simulation, 0, &shift, &target);
+    const bool ok = i->status.is_valid && !i->status.error[0]; const float view = i->settings.top_down_view.center_x;
+    auto isSolid = [&](double x, double y) { const int n = i->simulation->cells_per_side; return i->simulation->center_is_solid[simulationCell(i->simulation, (int)((x + 1) * 0.5 * n), (int)((y + 1) * 0.5 * n))] != 0; };
+    if (f == 5) { i->is_editing = true; i->is_paused = true; s->shape_count = s->curve_count = s->pulse_count = 0; sceneAddCircle(s, SHAPE_OBSTACLE, 0, {0.0, 0.0}, 0.2); sceneAddCircle(s, SHAPE_LENS, 0, {0.6, 0.6}, 0.2); sceneAddBeam(s, {-0.6, -0.2}, 0.15, 1.0, 0.0, 40.0); }
+    if (f == 9) { i->is_editing = false; i->is_paused = false; i->simulation_speed = 1.0; i->settings.view_mode = VIEW_MODE_2D; } if (f == 30) { expect(ok && !i->simulation->preparation && i->status.time > 0.0, "a still scene runs"); time = i->status.time; step = i->status.time_step; kept = i->history_count; }
+    if (f == 31) MOVE(0.05, 0.05); if (f == 33) DOWN; if (f == 34) MOVE(0.1, 0.1); if (f == 36) MOVE(0.35, -0.05);
+    if (f == 40) { expect(ok && i->drag == DRAG_SHAPE && simulationIsMovable(i->simulation, 0) && !simulationIsMovable(i->simulation, 1), "a shape can be dragged"); expect(i->status.time > time && i->status.time < time + 1.0, "without starting again"); expect(NEAR(target.x, 0.3) && NEAR(target.y, -0.1), "it goes where the mouse is");
+        expect(view == 0.0f, "the view does not move"); expect(shift.x > 0.0 && shift.x < 0.3, "but not at once"); }
+    if (f == 41) UP; if (f == 43) time = i->status.time;
+    if (f > 43 && f < 1990 && shift.x == target.x && shift.y == target.y && kept >= 0) { printf("       arrived %.2f later\n", i->status.time - time); expect(NEAR(shift.x, 0.3), "it arrives after it is released"); last = shift; kept = -kept; frame = 1999; }
+    if (f == 1990) expect(false, "it arrives after it is released");
+    if (f == 2006) { expect(isSolid(0.3, -0.1) && isSolid(0.45, -0.1) && !isSolid(-0.05, 0.1), "the solid is where it was taken"); expect(i->history_count == -kept && s->curves[0].parameters[0] == 0.0, "the scene is the same"); }
+    // the other one, without losing the first
+    if (f == 2007) MOVE(0.6, 0.6); if (f == 2009) DOWN; if (f == 2010) MOVE(0.5, 0.6); if (f == 2012) MOVE(0.4, 0.5); if (f == 2015) { expect(ok && simulationIsMovable(i->simulation, 0) && simulationIsMovable(i->simulation, 1) && shift.x == last.x && shift.y == last.y, "another one can be dragged later"); }
+    if (f == 2016) UP; if (f == 2018) { Vector2 a, b; simulationShapeShifts(i->simulation, 1, &a, &b); expect(NEAR(b.x, -0.2) && NEAR(b.y, -0.1) && a.x < 0.0, "a lens too"); }
+    // where it is now is where it can be taken from
+    if (f == 2019) MOVE(-0.1, 0.0); if (f == 2021) DOWN; if (f == 2022) MOVE(-0.2, 0.0); if (f == 2024) MOVE(-0.3, 0.0); if (f == 2026) { expect(i->drag == DRAG_VIEW && view != 0.0f, "where it was, the view is moved"); } if (f == 2027) { UP; } if (f == 2029) i->settings.top_down_view = {0.0f, 0.0f, 1.0f};
+    if (f == 2030) MOVE(0.3, -0.1); if (f == 2032) { i->is_paused = true; DOWN; } if (f == 2033) MOVE(0.3, 0.1); if (f == 2035) MOVE(0.3, 0.3); if (f == 2038) { expect(NEAR(target.y, 0.3) && shift.y == last.y, "paused, it waits"); UP; }
+    if (f == 2041) i->is_paused = false; if (f == 2060) expect(shift.y > last.y, "and then it goes");
+    // off, and restart
+    if (f == 2061) { i->shape_drag_enabled = false; MOVE(shift.x, shift.y); } if (f == 2063) DOWN; if (f == 2064) MOVE(0.0, 0.0); if (f == 2067) { expect(i->drag == DRAG_VIEW, "it can be turned off"); UP; } if (f == 2069) i->settings.top_down_view = {0.0f, 0.0f, 1.0f};
+    if (f == 2070) i->should_restart = true; if (f == 2075) { expect(ok && !i->simulation->preparation && isSolid(0.0, 0.0) && !isSolid(0.4, -0.1) && i->status.time < time && i->status.time_step == step, "restart takes everything back"); printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
+}

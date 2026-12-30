@@ -1739,6 +1739,69 @@ int main() {
             check(max_height < 2.0, "shapes that move through absorbing edges make the waves grow");
         }
 
+        // Shapes that are dragged. The scene is still until then, and at the end it is the one with them in the new place
+        for (int test = 0; test < 4; test++) {
+            const Vector2 shifts[2] = {{0.45, -0.2}, {-0.3, 0.25}};
+            const int thread_counts[] = {1, 3, 8}, call_steps[] = {1, 7, 50}, n = 92;
+            uint64_t expected = 0;
+            double kept_error = 0.0, max_height = 0.0, geometry_error = 0.0;
+            // The mass of cells next to a Dirichlet boundary does not matter, and depends a lot on the distance to it
+            int changed_count = 0; // almost empty cells, moving curves have a bit less precision
+            for (int i = 0; i < 3; i++) {
+                createScene(test == 1 ? BOUNDARY_DIRICHLET : BOUNDARY_NEUMANN, test < 2 ? BOUNDARY_PERIODIC : BOUNDARY_ABSORBING, 0.0);
+                addMovingLenses(test == 3 ? 0.1 : 0.0);
+                sceneAddPulse(scene, {-0.6, -0.7}, 0.1, 1.0);
+                scene->pulses[0].angular_frequency = test == 2 ? 15.0 : 0.0;
+                arena.used = arena_start;
+                scratch.used = 0;
+                if (!simulationInitialize(simulation, &arena, &scratch, pool, thread_counts[i], scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+                const double time_step = 0.25 * simulation->cell_size;
+                for (int step = 0; step < 120;) step += simulationAdvance(simulation, pool, thread_counts[i], time_step, call_steps[i] < 120 - step ? call_steps[i] : 120 - step, INFINITY);
+                const size_t value_count = (size_t)simulation->stride * (simulation->rows + 2), copy_start = arena.used;
+                // At the end of the arena, that is used again
+                Real* previous = (Real*)(arena.base + arena.capacity - (value_count + 8) * sizeof(Real));
+                previous = (Real*)((uintptr_t)previous & ~(uintptr_t)63);
+                check((uint8_t*)previous > arena.base + copy_start, "there is no space for the test");
+                memcpy(previous, simulation->fields.displacement, value_count * sizeof(Real));
+                if (!simulationMakeMovable(simulation, &arena, arena_start, &scratch, 0, pool, thread_counts[i], scene, 0b100010, error, sizeof(error))) fatalError("%s", error);
+                for (size_t cell = 0; cell < value_count; cell++) if (simulation->has_fluid[cell]) kept_error = fmax(kept_error, fabs(simulation->fields.displacement[cell] - previous[cell]));
+                check(simulationIsMovable(simulation, 1) && simulationIsMovable(simulation, 5) && (test == 3 || !simulationIsMovable(simulation, 2)), "the shapes that were asked for can't be moved");
+                // One of them changes its mind, and the other starts later
+                const int total_steps = 700;
+                for (int step = 0; step < total_steps;) {
+                    simulationDragShape(simulation, 1, step < 150 ? Vector2{-0.4, -0.3} : shifts[0]);
+                    if (step >= 100) simulationDragShape(simulation, 5, shifts[1]);
+                    const int next_stop = step < 100 ? 100 : step < 150 ? 150 : total_steps;
+                    step += simulationAdvance(simulation, pool, thread_counts[i], time_step, call_steps[i] < next_stop - step ? call_steps[i] : next_stop - step, INFINITY);
+                }
+                uint64_t hash = 14695981039346656037u;
+                for (size_t cell = 0; cell < value_count; cell++) {
+                    uint64_t bits = 0;
+                    memcpy(&bits, &simulation->fields.displacement[cell], sizeof(Real));
+                    hash = (hash ^ bits) * 1099511628211u;
+                    max_height = fmax(max_height, fabs(simulation->fields.displacement[cell]));
+                }
+                if (i == 0) expected = hash;
+                check(hash == expected, "what happens after dragging depends on the threads or the calls");
+                if (test == 3) continue; // the others go on moving
+                Vector2 shift, target;
+                simulationShapeShifts(simulation, 1, &shift, &target);
+                check(shift.x == shifts[0].x && shift.y == shifts[0].y && simulation->preparation->is_resting, "a shape has not arrived where it was dragged");
+                sceneTranslateItems(scene, {0b10, 0}, shifts[0]);
+                sceneTranslateItems(scene, {0b100000, 0}, shifts[1]);
+                const size_t simulation_end = arena.used;
+                Simulation* moved = memoryArenaPushArray<Simulation>(&arena, 1);
+                if (!simulationInitialize(moved, &arena, &scratch, pool, thread_counts[i], scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+                for (size_t cell = 0; cell < value_count; cell++) {
+                    if (test != 1 && moved->has_fluid[cell] && simulation->has_fluid[cell]) geometry_error = fmax(geometry_error, fabs(moved->mass[cell] - simulation->mass[cell]));
+                    changed_count += moved->has_fluid[cell] != simulation->has_fluid[cell];
+                }
+                arena.used = simulation_end;
+            }
+            printf("dragged %s: waves kept to %.1e, masses to %.1e, maximum %.2f\n", test == 0 ? "through periodic edges" : test == 1 ? "with Dirichlet" : test == 2 ? "with a beam and absorbing edges" : "while others move", kept_error, geometry_error, max_height);
+            check(kept_error < 0.01 && geometry_error < 0.02 && changed_count <= 6 && max_height < 2.0, "dragging a shape does not work");
+        }
+
         createScene(BOUNDARY_NEUMANN, BOUNDARY_NEUMANN, 0.6);
         arena.used = arena_start;
         scratch.used = 0;

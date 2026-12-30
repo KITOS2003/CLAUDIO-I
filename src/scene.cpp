@@ -109,6 +109,11 @@ Vector2 placementPoint(const Placement* placement, Vector2 point) {
     return {placement->center.x + placement->offset.x + placement->cosine * x - placement->sine * y, placement->center.y + placement->offset.y + placement->sine * x + placement->cosine * y};
 }
 
+Vector2 placementInversePoint(const Placement* placement, Vector2 position) {
+    const double x = position.x - placement->center.x - placement->offset.x, y = position.y - placement->center.y - placement->offset.y;
+    return {placement->center.x + placement->cosine * x + placement->sine * y, placement->center.y - placement->sine * x + placement->cosine * y};
+}
+
 int repeaterPlaceCount(const Repeater* repeater) {
     return (int)(repeater->count * (repeater->row_count > 1 ? repeater->row_count : 1));
 }

@@ -6,6 +6,8 @@
 
 #include <stdint.h>
 
+struct GeometryStart; // see cut_cells.h
+
 // Solves density * u_tt = div(stiffness * grad(u)) - damping * density * u_t with the
 // cut cell method. c^2 = stiffness / density, and both are constant in each medium.
 //
@@ -187,6 +189,7 @@ struct Simulation {
     int* row_end_irregular;
 
     struct PrepareTask* preparation; // null if nothing moves
+    int movement_count; // of the ones that have changed something
     double wall_time; // when the moving shapes are where the equations have them
 };
 
@@ -219,7 +222,16 @@ size_t simulationScratchSize(int cells_per_side);
 // thread_count is only for this call, steps can use up to max_thread_count.
 // If the scene is not valid it returns false and writes a message to error.
 bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryArena* scratch, ThreadPool* pool, int thread_count,
-                          const Scene* scene, int cells_per_side, int max_thread_count, char* error, size_t error_size);
+                          const Scene* scene, int cells_per_side, int max_thread_count, char* error, size_t error_size, const GeometryStart* start = nullptr);
+
+// Shapes that are dragged go towards where they are told, added to their motion and never faster than MAX_SHAPE_SPEED.
+// They have to be movable: the ones with a motion are, and simulationMakeMovable adds others without losing the waves. The
+// arenas go back to what they had used before simulationInitialize, with the same scene. If it fails there is no simulation.
+bool simulationMakeMovable(Simulation* simulation, MemoryArena* arena, size_t arena_start, MemoryArena* scratch, size_t scratch_start, ThreadPool* pool, int thread_count,
+                           const Scene* scene, uint64_t shapes, char* error, size_t error_size);
+bool simulationIsMovable(const Simulation* simulation, int shape_index);
+void simulationDragShape(Simulation* simulation, int shape_index, Vector2 target_shift);
+void simulationShapeShifts(const Simulation* simulation, int shape_index, Vector2* shift, Vector2* target_shift);
 
 // Steps of Runge-Kutta 4, up to max_step_count or until max_seconds have passed.
 // The time is only checked every steps_per_pass steps. Returns how many were done, at least one. time_step must not be greater than
