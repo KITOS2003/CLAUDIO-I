@@ -40,22 +40,21 @@ struct CellFluxes {
 };
 
 // Rows of the temporaries of the time step, for each field
-static const int BUFFERED_STAGES = 4; // the inputs of stages 1, 2 and 3, and the result
+static const int BUFFERED_STAGES = 3; // the inputs of stages 1, 2 and 3
 static const int RING_ROWS = 4;  // per thread, a power of two
 static const int LIMIT_ROWS = 8; // per limit between two bands, half at each side
 static const int MIN_STREAMING_THREADS = 5; // less can't use all the bandwidth of the memory
 static const int MIN_BAND_ROWS = LIMIT_ROWS; // so that two limits never share rows
 
 // Columns that a block leaves to the next one, for each row and field: two of the
-// inputs of stages 1, 2 and 3, and three of the result. In whole cache lines.
+// inputs of stages 1, 2 and 3. In whole cache lines.
 static const int BLOCK_EDGE_INPUTS = 2;
-static const int BLOCK_EDGE_RESULTS = 3;
-static const int BLOCK_EDGE_STRIDE = 32;
+static const int BLOCK_EDGE_STRIDE = 16;
 static const int MIN_BLOCK_COLUMNS = 16;
 
 size_t simulationArenaSize(int cells_per_side, int max_thread_count) {
     size_t cells = (size_t)(cells_per_side + 2) * (cells_per_side + 2);
-    size_t row_buffers = (size_t)max_thread_count * BUFFERED_STAGES * 2 * (RING_ROWS + LIMIT_ROWS) * (cells_per_side + 32) * sizeof(Real);
+    size_t row_buffers = (size_t)max_thread_count * 2 * (BUFFERED_STAGES * (RING_ROWS + LIMIT_ROWS) + 1) * (cells_per_side + 32) * sizeof(Real);
     row_buffers += (size_t)(cells_per_side + 2) * BLOCK_EDGE_STRIDE * sizeof(Real);
     return row_buffers + cells * (4 * sizeof(Real) + sizeof(double) + 2 + sizeof(IrregularCell) + sizeof(RegularRun) + sizeof(CellRun) + sizeof(BoundarySource)
         + BEAM_VALUES_PER_CELL * sizeof(Real)) + cells / CELLS_PER_BEAM_RUN * sizeof(BeamRun) + 1024 * 1024;
@@ -626,6 +625,7 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
     simulation->row_buffer_stride = (size_t)(stride + 15) & ~(size_t)15; // whole cache lines
     const size_t row_buffer_size = BUFFERED_STAGES * 2 * simulation->row_buffer_stride * max_thread_count;
     simulation->thread_rows = (Real*)memoryArenaPush(arena, row_buffer_size * RING_ROWS * sizeof(Real), 64);
+    simulation->result_rows = (Real*)memoryArenaPush(arena, 2 * simulation->row_buffer_stride * max_thread_count * sizeof(Real), 64);
     simulation->limit_rows = (Real*)memoryArenaPush(arena, row_buffer_size * LIMIT_ROWS * sizeof(Real), 64);
     simulation->block_edges = (Real*)memoryArenaPush(arena, (size_t)stride * BLOCK_EDGE_STRIDE * sizeof(Real), 64);
     simulation->has_fluid = memoryArenaPushArrayUncleared<uint8_t>(arena, cell_count);
@@ -788,6 +788,17 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
 // stage is ready, the previous row of the next stage is computed while its data is
 // still in the cache.
 //
+// The equation is linear, y' = A y + g(t), and then Runge-Kutta 4 can be nested:
+//
+//     y1     = y + h/4 (A y  + g0)
+//     y2     = y + h/3 (A y1 + (g0 + gm) / 2)
+//     y3     = y + h/2 (A y2 + (g0 + 2 gm) / 3)
+//     result = y + h   (A y3 + (g0 + 4 gm + g1) / 6)
+//
+// with g0, gm and g1 at the start, middle and end of the step. Expanding it gives
+// the same polynomial of A and the same weights of g as the usual formula, but no
+// sum of the slopes has to be kept, and the result is only written in the last stage.
+//
 // Every thread has a band of rows. Each stage needs the neighboring rows of the
 // previous one, so in a first phase every stage does one row less than the
 // previous one at each side of the band. What is missing around the limits between
@@ -807,8 +818,8 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
 //
 // Normally the processor reads from memory what it is going to overwrite. In grids
 // that don't fit in the cache that takes a big part of the time, so the result is
-// also computed in a few rows, and copied when complete with instructions that
-// write directly to memory (streaming). In smaller grids that is slower.
+// computed in a row apart, and copied with instructions that write directly to
+// memory (streaming). In smaller grids that is slower.
 //
 // In big grids not even those few rows fit in the cache, so in the first phase bands
 // are divided in blocks of columns, computed one after another. A block is one
@@ -844,17 +855,18 @@ struct StepContext {
     double time_step;
     SimulationFields start, result;
     bool is_streaming;
+    // Combined for the nested stages, see above
     double boundary_values[4][MAX_BOUNDARY_CONDITIONS];
     Real beam_factors[4][MAX_PULSES][2]; // of the two values of each cell
 
     int first_row, last_row; // band of the thread, both included
     Real* ring_rows;
+    Real* result_rows; // a row of each field, when streaming
     Real* lower_limit_rows; // null if there is no other band there
     Real* upper_limit_rows;
 };
 
 // Row of the displacement (field 0) or the velocity (field 1) that a stage reads.
-// Stage 4 is the result of the step while it is not complete, when streaming.
 // Next to periodic edges, rows can be out of the grid.
 static inline Real* stageInputRow(const StepContext* context, int stage, int field, int row) {
     const Simulation* simulation = context->simulation;
@@ -877,35 +889,17 @@ static inline Real* stageInputRow(const StepContext* context, int stage, int fie
     return context->ring_rows + (buffer * RING_ROWS + row % RING_ROWS) * simulation->row_buffer_stride;
 }
 
-// Adds the slope of a stage (v, acceleration) to the result of the step, and
-// computes the input of the next stage. The first stage initializes the result
-// and the last one has no next stage.
-static inline __attribute__((always_inline)) void accumulateStage(int i, bool is_first, bool is_last, Real weight, Real next_time, Real acceleration,
-                                                                  const Real* __restrict start_u, const Real* __restrict start_v, const Real* __restrict v,
-                                                                  Real* __restrict sum_u, Real* __restrict sum_v,
-                                                                  Real* __restrict next_u, Real* __restrict next_v) {
-    sum_u[i] = (is_first ? start_u[i] : sum_u[i]) + weight * v[i];
-    sum_v[i] = (is_first ? start_v[i] : sum_v[i]) + weight * acceleration;
-    if (is_last) return;
-    next_u[i] = start_u[i] + next_time * v[i];
-    next_v[i] = start_v[i] + next_time * acceleration;
-}
-
 static inline __attribute__((always_inline)) void computeStageRow(const StepContext* context, int stage, int row, int first_column, int last_column) {
     const Simulation* simulation = context->simulation;
     const int n = simulation->cells_per_side;
-    const double stage_weights[4] = {1.0 / 6.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 6.0};
-    const double next_times[4] = {0.5, 0.5, 1.0, 0.0};
-    const Real weight = stage_weights[stage] * context->time_step;
-    const Real next_time = next_times[stage] * context->time_step;
+    const double step_fractions[4] = {1.0 / 4.0, 1.0 / 3.0, 1.0 / 2.0, 1.0};
+    const Real step = step_fractions[stage] * context->time_step;
 
     // All of these are indexed by the column, starting at 1
     Real* u = stageInputRow(context, stage, 0, row);
     const Real* v = stageInputRow(context, stage, 1, row);
     const Real* below = stageInputRow(context, stage, 0, row - 1);
     const Real* above = stageInputRow(context, stage, 0, row + 1);
-    Real* __restrict next_u = stage < 3 ? stageInputRow(context, stage + 1, 0, row) : nullptr;
-    Real* __restrict next_v = stage < 3 ? stageInputRow(context, stage + 1, 1, row) : nullptr;
 
     const int grid_row = row < 1 ? row + n : row;
     const int first_cell = grid_row * simulation->stride;
@@ -913,8 +907,9 @@ static inline __attribute__((always_inline)) void computeStageRow(const StepCont
     const Real* __restrict start_v = context->start.velocity + first_cell;
     Real* result_u = context->result.displacement + first_cell;
     Real* result_v = context->result.velocity + first_cell;
-    Real* __restrict sum_u = context->is_streaming ? stageInputRow(context, 4, 0, row) : result_u;
-    Real* __restrict sum_v = context->is_streaming ? stageInputRow(context, 4, 1, row) : result_v;
+    // The input of the next stage or, in the last one, the result
+    Real* __restrict next_u = stage < 3 ? stageInputRow(context, stage + 1, 0, row) : context->is_streaming ? context->result_rows : result_u;
+    Real* __restrict next_v = stage < 3 ? stageInputRow(context, stage + 1, 1, row) : context->is_streaming ? context->result_rows + simulation->row_buffer_stride : result_v;
 
     // What the previous block computed in this row. Rows around the limits are not
     // reused, they still have it.
@@ -923,17 +918,10 @@ static inline __attribute__((always_inline)) void computeStageRow(const StepCont
     const bool has_previous_block = is_reused && first_column > 1;
     const bool has_next_block = is_reused && last_column < n;
     Real* input_edges = simulation->block_edges + (size_t)grid_row * BLOCK_EDGE_STRIDE + stage * 2 * BLOCK_EDGE_INPUTS;
-    Real* result_edges = simulation->block_edges + (size_t)grid_row * BLOCK_EDGE_STRIDE + 3 * 2 * BLOCK_EDGE_INPUTS;
     if (has_previous_block && stage < 3) {
         for (int i = 0; i < BLOCK_EDGE_INPUTS; i++) {
             next_u[first_column - BLOCK_EDGE_INPUTS + i] = input_edges[i];
             next_v[first_column - BLOCK_EDGE_INPUTS + i] = input_edges[BLOCK_EDGE_INPUTS + i];
-        }
-    }
-    if (has_previous_block && stage == 0 && context->is_streaming) {
-        for (int i = 0; i < BLOCK_EDGE_RESULTS; i++) {
-            sum_u[first_column - BLOCK_EDGE_RESULTS + i] = result_edges[i];
-            sum_v[first_column - BLOCK_EDGE_RESULTS + i] = result_edges[BLOCK_EDGE_RESULTS + i];
         }
     }
 
@@ -942,28 +930,27 @@ static inline __attribute__((always_inline)) void computeStageRow(const StepCont
         u[n + 1] = u[1];
     }
 
-    const Real damping = simulation->damping;
+    const Real step_damping = step * (Real)simulation->damping;
     for (int run = simulation->row_first_run[grid_row]; run < simulation->row_first_run[grid_row + 1]; run++) {
-        const Real coefficient = simulation->regular_runs[run].coefficient;
+        const Real step_coefficient = step * simulation->regular_runs[run].coefficient;
         const int run_start = simulation->regular_runs[run].first_cell - first_cell;
         const int run_end = run_start + simulation->regular_runs[run].cell_count;
         const int first = run_start > first_column ? run_start : first_column;
         const int last = run_end < last_column + 1 ? run_end : last_column + 1;
-        // The same loop for the first, middle and last stages, so that the compiler
-        // can vectorize each of them without conditions. It needs to know that what
-        // is written never overlaps what is read (ivdep), or it does one cell at a time.
-        #define REGULAR_CELLS(is_first, is_last)                                                                                        \
+        // The first stage starts from its own input, so it reads less. The compiler needs
+        // to know that what is written never overlaps what is read (ivdep), or it does
+        // one cell at a time.
+        #define REGULAR_CELLS(start_u, start_v)                                                                                         \
             _Pragma("GCC ivdep")                                                                                                        \
             for (int i = first; i < last; i++) {                                                                                        \
-                Real acceleration = coefficient * (u[i - 1] + u[i + 1] + below[i] + above[i] - (Real)4 * u[i]) - damping * v[i];        \
-                accumulateStage(i, is_first, is_last, weight, next_time, acceleration, start_u, start_v, v, sum_u, sum_v, next_u, next_v);\
+                const Real center_u = u[i], center_v = v[i];                                                                            \
+                next_u[i] = start_u + step * center_v;                                                                                  \
+                next_v[i] = start_v + (step_coefficient * (u[i - 1] + u[i + 1] + below[i] + above[i] - (Real)4 * center_u) - step_damping * center_v); \
             }
         if (stage == 0) {
-            REGULAR_CELLS(true, false)
-        } else if (stage < 3) {
-            REGULAR_CELLS(false, false)
+            REGULAR_CELLS(center_u, center_v)
         } else {
-            REGULAR_CELLS(false, true)
+            REGULAR_CELLS(start_u[i], start_v[i])
         }
         #undef REGULAR_CELLS
     }
@@ -986,7 +973,8 @@ static inline __attribute__((always_inline)) void computeStageRow(const StepCont
             const BoundarySource* source = &simulation->sources[irregular->first_source + k];
             acceleration += source->coefficient * context->boundary_values[stage][source->boundary_condition];
         }
-        accumulateStage(i, stage == 0, stage == 3, weight, next_time, acceleration, start_u, start_v, v, sum_u, sum_v, next_u, next_v);
+        next_u[i] = start_u[i] + step * v[i];
+        next_v[i] = start_v[i] + step * acceleration;
     }
     // The beams add their acceleration after the rest. Their values are zero in the solid
     for (int run = simulation->row_first_beam_run ? simulation->row_first_beam_run[grid_row] : 0; simulation->row_first_beam_run && run < simulation->row_first_beam_run[grid_row + 1]; run++) {
@@ -998,8 +986,7 @@ static inline __attribute__((always_inline)) void computeStageRow(const StepCont
         const Real cosine = context->beam_factors[stage][beam->pulse][0], sine = context->beam_factors[stage][beam->pulse][1];
         for (int i = first; i < last; i++) {
             const Real acceleration = cosine * values[2 * (i - run_start)] + sine * values[2 * (i - run_start) + 1];
-            sum_v[i] += weight * acceleration;
-            if (stage < 3) next_v[i] += next_time * acceleration;
+            next_v[i] += step * acceleration;
         }
     }
 
@@ -1011,18 +998,13 @@ static inline __attribute__((always_inline)) void computeStageRow(const StepCont
         return;
     }
     if (!context->is_streaming) return;
-    // The next columns are not complete, the next block will do it
-    for (int i = 0; has_next_block && i < BLOCK_EDGE_RESULTS; i++) {
-        result_edges[i] = sum_u[last_column + 1 + i];
-        result_edges[BLOCK_EDGE_RESULTS + i] = sum_v[last_column + 1 + i];
-    }
     for (int run = simulation->row_first_fluid_run[grid_row]; run < simulation->row_first_fluid_run[grid_row + 1]; run++) {
         const int run_start = simulation->fluid_runs[run].first_cell - first_cell;
         const int run_end = run_start + simulation->fluid_runs[run].cell_count;
         const int first = run_start > first_column ? run_start : first_column;
         const int last = run_end < last_column + 1 ? run_end : last_column + 1;
         for (int field = 0; field < 2; field++) {
-            const Real* source = field == 0 ? sum_u : sum_v;
+            const Real* source = field == 0 ? next_u : next_v;
             Real* destination = field == 0 ? result_u : result_v;
             int i = first;
             for (; i < last && (uintptr_t)(destination + i) % 16 != 0; i++) destination[i] = source[i];
@@ -1070,6 +1052,7 @@ static void advanceTask(ThreadPool* pool, int thread_index, int thread_count, vo
         const size_t rows_size = BUFFERED_STAGES * 2 * simulation->row_buffer_stride;
         const int upper_limit = (thread_index + 1) % thread_count;
         context.ring_rows = simulation->thread_rows + thread_index * RING_ROWS * rows_size;
+        context.result_rows = simulation->result_rows + thread_index * 2 * simulation->row_buffer_stride;
         context.lower_limit_rows = has_lower_limit ? simulation->limit_rows + thread_index * LIMIT_ROWS * rows_size : nullptr;
         context.upper_limit_rows = has_upper_limit ? simulation->limit_rows + upper_limit * LIMIT_ROWS * rows_size : nullptr;
     }
@@ -1083,19 +1066,35 @@ static void advanceTask(ThreadPool* pool, int thread_index, int thread_count, vo
     double time = simulation->time;
 
     for (int step = 1;; step++) {
-        const double stage_times[4] = {0.0, 0.5, 0.5, 1.0};
-        for (int stage = 0; stage < 4; stage++) {
+        {
+            // Weights of the values at the start, middle and end of the step
+            const double stage_weights[4][3] = {{1.0, 0.0, 0.0}, {1.0 / 2.0, 1.0 / 2.0, 0.0}, {1.0 / 3.0, 2.0 / 3.0, 0.0}, {1.0 / 6.0, 4.0 / 6.0, 1.0 / 6.0}};
             for (int i = 0; i < simulation->boundary_condition_count; i++) {
                 const BoundaryCondition* condition = &simulation->boundary_conditions[i];
-                double stage_time = time + stage_times[stage] * time_step;
-                context.boundary_values[stage][i] = condition->offset
-                    + condition->amplitude * sin(condition->angular_frequency * stage_time + condition->phase * M_PI / 180.0);
+                double values[3];
+                for (int moment = 0; moment < 3; moment++) {
+                    values[moment] = condition->offset
+                        + condition->amplitude * sin(condition->angular_frequency * (time + 0.5 * moment * time_step) + condition->phase * M_PI / 180.0);
+                }
+                for (int stage = 0; stage < 4; stage++) {
+                    const double* weights = stage_weights[stage];
+                    context.boundary_values[stage][i] = weights[0] * values[0] + weights[1] * values[1] + weights[2] * values[2];
+                }
             }
             for (int i = 0; i < MAX_PULSES; i++) {
-                const double phase = simulation->beam_frequencies[i] * (time + stage_times[stage] * time_step);
-                const double growth = fmin(phase / (2.0 * M_PI * BEAM_START_PERIODS), 1.0), envelope = growth * growth * (3.0 - 2.0 * growth);
-                context.beam_factors[stage][i][0] = envelope * cos(phase);
-                context.beam_factors[stage][i][1] = envelope * sin(phase);
+                if (simulation->beam_frequencies[i] == 0.0) continue;
+                double cosines[3], sines[3];
+                for (int moment = 0; moment < 3; moment++) {
+                    const double phase = simulation->beam_frequencies[i] * (time + 0.5 * moment * time_step);
+                    const double growth = fmin(phase / (2.0 * M_PI * BEAM_START_PERIODS), 1.0), envelope = growth * growth * (3.0 - 2.0 * growth);
+                    cosines[moment] = envelope * cos(phase);
+                    sines[moment] = envelope * sin(phase);
+                }
+                for (int stage = 0; stage < 4; stage++) {
+                    const double* weights = stage_weights[stage];
+                    context.beam_factors[stage][i][0] = weights[0] * cosines[0] + weights[1] * cosines[1] + weights[2] * cosines[2];
+                    context.beam_factors[stage][i][1] = weights[0] * sines[0] + weights[1] * sines[1] + weights[2] * sines[2];
+                }
             }
         }
 

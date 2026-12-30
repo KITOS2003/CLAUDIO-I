@@ -105,6 +105,7 @@ struct Simulation {
     int max_thread_count;
     size_t row_buffer_stride;
     Real* thread_rows;
+    Real* result_rows;
     Real* limit_rows;
     Real* block_edges;
 

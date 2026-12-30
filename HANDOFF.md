@@ -38,9 +38,8 @@ into `main` or pushed, the user has not asked for it.
 Ideas proposed, the user has not answered: removing single copies of a repeater (defects and
 waveguides in crystals), and cutting a pattern with an outline.
 
-Optimization is on hold, confirmed again by the user: "not yet". At 2048 the limit is the processor,
-not the graphics, see Speed. The candidate that was mentioned is moving the steps to the
-graphics card, with a small prototype to measure first.
+Optimization of the steps in the processor is active again, the user asked for it. The graphics card
+is for later, and the version for the processor stays. See Speed.
 
 ## Now: polishing the editor and the usability at 1024
 
@@ -214,8 +213,26 @@ budget of 12 (`max_seconds_per_frame` in `src/main.cpp`), because the last one s
 inside of the budget and ends after it, and copying to the vertices adds 4 ms. Not
 starting a step that doesn't fit was proposed and the user said no for now.
 
-Tried and rejected: two time steps per pass (no useful gain) and sharing vertices
-between triangles with indices (slower).
+Tried and rejected: two time steps per pass (no useful gain, but with the old formula, see
+below) and sharing vertices between triangles with indices (slower).
+
+Runge-Kutta 4 is nested (see the comment in `src/simulation.cpp`), without sums of the slopes.
+ms per step without graphics, 8 threads, median of 5, before and after:
+
+| Cells | Before | Nested |
+|---|---|---|
+| 256 | 0.0344 | 0.0297 |
+| 512 | 0.1165 | 0.0933 |
+| 1024 | 0.853 | 0.824 |
+| 2048 | 3.23 | 3.09 |
+| 4096 | 11.63 | 11.25 |
+
+Results differ from older commits by rounding only (2000 steps at 256 with double: 1e-14 in u),
+so `bench_simulation.sh` prints other hashes for them. Measured limits: about 2.8 GHz with all the
+cores and 25 GB/s reading and writing. A step reads and writes at least 16 bytes per cell, which is
+0.66 ms at 1024 and 2.6 at 2048: only several steps per pass can go much lower. That was tried
+when the sums had to be kept too, so it is worth trying again. No measurable gain: fused
+multiply-add, streaming 32 bytes at a time, other costs to divide the bands.
 
 ## Where things are
 
