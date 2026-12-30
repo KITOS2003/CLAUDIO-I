@@ -51,6 +51,7 @@ enum ShapeForm {
     FORM_CIRCLE,    // a whole ellipse with equal radii
     FORM_MIRROR,    // a symmetric parabola and the three lines of its back
     FORM_BICONVEX,  // two equal circular arcs, the usual section of a lens
+    FORM_GRATING,   // a line of rectangles with the same distance between them, the first and the last longer
 };
 
 // The places of the copies when there are several rows
@@ -73,7 +74,8 @@ struct Repeater {
     int64_t seed;       // other one, other random places
 };
 
-// Closed contour: every curve starts where the previous one ends.
+// Closed contour: every curve starts where the previous one ends. Only gratings have several,
+// of 4 lines each one.
 struct Shape {
     ShapeType type;
     int first_curve, curve_count;
@@ -107,6 +109,15 @@ struct Biconvex {
     double rotation;          // of its axis, in degrees
 };
 
+// A wall with slits. Of a single one, the spacing is only two times its width
+struct Grating {
+    Vector2 center;
+    int slit_count;
+    double slit_width, spacing; // the spacing is between the centers of the slits
+    double length, thickness;   // of all of it. The thickness is in the direction of its axis
+    double rotation;            // of its axis, in degrees
+};
+
 // Part of the initial state or, with a frequency, the source of a beam: from its
 // center, a wave goes only in its direction with the profile
 // height * exp(-(distance to the axis / radius)^2). Other waves go through it.
@@ -124,6 +135,7 @@ const int MAX_BOUNDARY_CONDITIONS = 32;
 const int MAX_SHAPES = 64;
 const int MAX_CURVES = 512;
 const int MAX_PULSES = 16;
+const int MAX_SLITS = 60;
 const int MAX_COPIES = 2500;        // of a repeater, with the places that its pattern leaves empty
 const int MAX_TOTAL_COPIES = 10000; // of all of them
 
@@ -172,6 +184,7 @@ void sceneAddCircle(Scene* scene, ShapeType type, int boundary_condition, Vector
 void sceneAddRectangle(Scene* scene, ShapeType type, int boundary_condition, Rectangle rectangle);
 void sceneAddMirror(Scene* scene, ShapeType type, int boundary_condition, Mirror mirror);
 void sceneAddBiconvex(Scene* scene, ShapeType type, int boundary_condition, Biconvex biconvex);
+void sceneAddGrating(Scene* scene, ShapeType type, int boundary_condition, Grating grating);
 void sceneAddPulse(Scene* scene, Vector2 center, double radius, double height);
 void sceneAddBeam(Scene* scene, Vector2 center, double radius, double height, double direction, double angular_frequency);
 
@@ -209,7 +222,7 @@ Vector2 repeaterRegularRowStep(const Repeater* repeater);
 // Of a single shape or pulse. Changing it keeps the center of all the copies.
 Repeater sceneGetRepeater(const Scene* scene, SceneItems item);
 void sceneSetRepeater(Scene* scene, SceneItems item, Repeater repeater);
-// Keeps the rotation it has, that will not come from its curves anymore.
+// Keeps the rotation it has, that will not come from its curves anymore. Not for gratings, with several contours.
 void sceneFreeForm(Scene* scene, int shape_index);
 // Turns every copy in its place, around a center that is given for the first one.
 void sceneRotateCopies(Scene* scene, int shape_index, Vector2 center, double rotation);
@@ -222,6 +235,15 @@ bool sceneIsMirror(const Scene* scene, int shape_index); // its curves are the o
 Biconvex sceneGetBiconvex(const Scene* scene, int shape_index);
 void sceneSetBiconvex(Scene* scene, int shape_index, Biconvex biconvex);
 bool sceneIsBiconvex(const Scene* scene, int shape_index);
+Grating sceneGetGrating(const Scene* scene, int shape_index);
+// The scene must have space for the curves of the new slits, 4 for each one
+void sceneSetGrating(Scene* scene, int shape_index, Grating grating);
+bool sceneIsGrating(const Scene* scene, int shape_index);
+double gratingMinLength(const Grating* grating); // what the slits need
+// Turns each wall into a rectangle, in the places after the grating. Without space returns false and changes nothing.
+bool sceneSeparateGrating(Scene* scene, int shape_index, SceneItems* walls);
+// Index in the shape of the curve that starts where another one ends
+int shapeNextCurve(const Shape* shape, int curve_index);
 // From the center of a biconvex lens to where it focuses the rays close to its axis.
 // Negative if it spreads them, infinite if it does nothing.
 double sceneFocalDistance(const Scene* scene, int shape_index);

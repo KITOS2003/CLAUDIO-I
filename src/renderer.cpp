@@ -24,6 +24,11 @@ struct GridPushConstants {
     float ambient_occlusion_strength;
     uint32_t vertices_per_occlusion;
     uint32_t occlusion_size;
+    uint32_t palette;
+    float color_curvature;
+    Vector3 camera_position;
+    float solid_height;
+    float light_strength;
 };
 
 // The grid is drawn in blocks of this size, see shaders/grid.vert
@@ -108,7 +113,8 @@ static bool recreateSwapchain(Renderer* renderer) {
     swapchain_info.imageColorSpace = renderer->surface_format.colorSpace;
     swapchain_info.imageExtent = extent;
     swapchain_info.imageArrayLayers = 1;
-    swapchain_info.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    renderer->can_capture = capabilities.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    swapchain_info.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | (renderer->can_capture ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0);
     swapchain_info.preTransform = capabilities.currentTransform;
     swapchain_info.compositeAlpha = (capabilities.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR)
         ? VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR : VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
@@ -335,6 +341,22 @@ void rendererInitialize(Renderer* renderer, MemoryArena* scratch, GLFWwindow* wi
         renderer->depth_view = createImageView(renderer->device, renderer->depth_image, DEPTH_FORMAT, VK_IMAGE_ASPECT_DEPTH_BIT);
     }
 
+    // Captures
+    {
+        VkBufferCreateInfo buffer_info = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        buffer_info.size = (VkDeviceSize)renderer->attachment_extent.width * renderer->attachment_extent.height * 4;
+        buffer_info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        vulkanCheck(vkCreateBuffer(renderer->device, &buffer_info, nullptr, &renderer->capture_buffer), "vkCreateBuffer");
+        VkMemoryRequirements requirements;
+        vkGetBufferMemoryRequirements(renderer->device, renderer->capture_buffer, &requirements);
+        renderer->capture_memory = allocateGpuMemory(renderer, requirements.size, requirements.memoryTypeBits,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        vulkanCheck(vkBindBufferMemory(renderer->device, renderer->capture_buffer, renderer->capture_memory, 0), "vkBindBufferMemory");
+        void* mapped;
+        vulkanCheck(vkMapMemory(renderer->device, renderer->capture_memory, 0, VK_WHOLE_SIZE, 0, &mapped), "vkMapMemory");
+        renderer->captured_pixels = (const uint8_t*)mapped;
+    }
+
     // Amplitude buffers, one per frame in flight, all in the same allocation
     {
         VkBufferCreateInfo buffer_info = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -418,7 +440,7 @@ void rendererInitialize(Renderer* renderer, MemoryArena* scratch, GLFWwindow* wi
 
     // Pipelines
     {
-        VkPushConstantRange push_constants = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(GridPushConstants)};
+        VkPushConstantRange push_constants = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(GridPushConstants)};
         VkPipelineLayoutCreateInfo layout_info = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         layout_info.setLayoutCount = 1;
         layout_info.pSetLayouts = &renderer->descriptor_set_layout;
@@ -567,6 +589,15 @@ void rendererInitialize(Renderer* renderer, MemoryArena* scratch, GLFWwindow* wi
     scratch->used = scratch_start;
 }
 
+float solidAmplitude(double x, double y) {
+    uint32_t bits;
+    memcpy(&bits, &SOLID_AMPLITUDE, sizeof(bits));
+    bits |= (uint32_t)(1024 + (int)lround(x * 1000.0)) | (uint32_t)(1024 + (int)lround(y * 1000.0)) << 11;
+    float amplitude;
+    memcpy(&amplitude, &bits, sizeof(amplitude));
+    return amplitude;
+}
+
 float* rendererBeginFrame(Renderer* renderer) {
     FrameResources* frame = &renderer->frames[renderer->frame_index];
     vulkanCheck(vkWaitForFences(renderer->device, 1, &frame->finished, VK_TRUE, UINT64_MAX), "vkWaitForFences");
@@ -595,7 +626,7 @@ float* rendererBeginFrame(Renderer* renderer) {
     return nullptr;
 }
 
-void rendererEndFrame(Renderer* renderer, const RenderSettings* settings) {
+void rendererEndFrame(Renderer* renderer, const RenderSettings* settings, CapturedImage* capture) {
     FrameResources* frame = &renderer->frames[renderer->frame_index];
     VkCommandBuffer commands = frame->command_buffer;
     VkExtent2D extent = renderer->swapchain_extent;
@@ -615,16 +646,21 @@ void rendererEndFrame(Renderer* renderer, const RenderSettings* settings) {
     GridPushConstants push_constants = {};
     push_constants.grid_size = settings->grid_size;
     push_constants.amplitude_range = settings->amplitude_range;
+    push_constants.palette = (uint32_t)settings->palette;
+    push_constants.color_curvature = settings->color_curvature;
     if (settings->view_mode == VIEW_MODE_3D) {
         push_constants.view_projection = cameraViewProjection(&settings->camera, width / height);
         push_constants.height_scale = settings->height_scale;
+        push_constants.camera_position = settings->camera.position;
+        push_constants.solid_height = settings->solid_height;
+        push_constants.light_strength = settings->light_strength;
         push_constants.ambient_occlusion_strength = settings->ambient_occlusion_strength;
         push_constants.vertices_per_occlusion = (settings->grid_size + MAX_OCCLUSION_SIZE - 1) / MAX_OCCLUSION_SIZE;
         push_constants.occlusion_size = (settings->grid_size - 2 + push_constants.vertices_per_occlusion) / push_constants.vertices_per_occlusion + 1;
     } else {
         push_constants.view_projection = topDownViewProjection(&settings->top_down_view, width, height);
     }
-    vkCmdPushConstants(commands, renderer->pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push_constants), &push_constants);
+    vkCmdPushConstants(commands, renderer->pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push_constants), &push_constants);
 
     // Ambient occlusion
     if (push_constants.ambient_occlusion_strength > 0.0f) {
@@ -729,7 +765,7 @@ void rendererEndFrame(Renderer* renderer, const RenderSettings* settings) {
         for (int row = 0; row < blocks_per_side; row++) {
             for (int column = 0; column < blocks_per_side; column++) {
                 Vector3 low = {((float)(column * BLOCK_SIZE) + 0.5f) * spacing - 1.0f, ((float)(row * BLOCK_SIZE) + 0.5f) * spacing - 1.0f, -max_height};
-                Vector3 high = {fminf(low.x + BLOCK_SIZE * spacing, 1.0f), fminf(low.y + BLOCK_SIZE * spacing, 1.0f), max_height};
+                Vector3 high = {fminf(low.x + BLOCK_SIZE * spacing, 1.0f), fminf(low.y + BLOCK_SIZE * spacing, 1.0f), fmaxf(max_height, push_constants.solid_height)};
 
                 float pixels_between_vertices;
                 if (settings->view_mode == VIEW_MODE_3D) {
@@ -797,6 +833,41 @@ void rendererEndFrame(Renderer* renderer, const RenderSettings* settings) {
         dependency.pImageMemoryBarriers = &barrier;
         vkCmdPipelineBarrier2(commands, &dependency);
     }
+    if (capture && renderer->can_capture) {
+        VkImageMemoryBarrier2 barrier = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+        barrier.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+        barrier.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+        barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+        barrier.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.image = renderer->swapchain_images[renderer->image_index];
+        barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        VkDependencyInfo dependency = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        dependency.imageMemoryBarrierCount = 1;
+        dependency.pImageMemoryBarriers = &barrier;
+        vkCmdPipelineBarrier2(commands, &dependency);
+
+        VkBufferImageCopy region = {};
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageExtent = {extent.width, extent.height, 1};
+        vkCmdCopyImageToBuffer(commands, barrier.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, renderer->capture_buffer, 1, &region);
+
+        barrier.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+        barrier.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+        barrier.dstAccessMask = 0;
+        barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        barrier.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        VkMemoryBarrier2 copy_barrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        copy_barrier.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+        copy_barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        copy_barrier.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+        copy_barrier.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+        dependency.memoryBarrierCount = 1;
+        dependency.pMemoryBarriers = &copy_barrier;
+        vkCmdPipelineBarrier2(commands, &dependency);
+    }
     vulkanCheck(vkEndCommandBuffer(commands), "vkEndCommandBuffer");
 
     // Submit and present
@@ -806,7 +877,7 @@ void rendererEndFrame(Renderer* renderer, const RenderSettings* settings) {
         wait_info.stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
         VkSemaphoreSubmitInfo signal_info = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
         signal_info.semaphore = renderer->render_finished[renderer->image_index];
-        signal_info.stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+        signal_info.stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_COPY_BIT;
         VkCommandBufferSubmitInfo command_info = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
         command_info.commandBuffer = commands;
         VkSubmitInfo2 submit_info = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
@@ -831,6 +902,13 @@ void rendererEndFrame(Renderer* renderer, const RenderSettings* settings) {
             vulkanCheck(result, "vkQueuePresentKHR");
         }
     }
+    if (capture) {
+        *capture = {};
+        if (renderer->can_capture) {
+            vulkanCheck(vkWaitForFences(renderer->device, 1, &frame->finished, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+            *capture = {renderer->captured_pixels, (int)extent.width, (int)extent.height, renderer->surface_format.format == VK_FORMAT_B8G8R8A8_UNORM};
+        }
+    }
     renderer->frame_index = (renderer->frame_index + 1) % MAX_FRAMES_IN_FLIGHT;
 }
 
@@ -844,6 +922,8 @@ void rendererShutdown(Renderer* renderer) {
         vkDestroyFence(device, frame.finished, nullptr);
         vkDestroyBuffer(device, frame.amplitude_buffer, nullptr);
     }
+    vkDestroyBuffer(device, renderer->capture_buffer, nullptr);
+    vkFreeMemory(device, renderer->capture_memory, nullptr);
     vkDestroyBuffer(device, renderer->occlusion_heights_buffer, nullptr);
     vkDestroyBuffer(device, renderer->occlusion_buffer, nullptr);
     vkDestroyPipeline(device, renderer->pipeline, nullptr);

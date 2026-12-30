@@ -1,0 +1,18 @@
+# Two tuning forks with similar frequencies, 40 and 44, one next to the other. Everywhere
+# the waves get stronger and weaker every 2 pi / (44 - 40) = 1.57. To see it, put a probe
+# with "Probe" and make "Time shown" bigger.
+# The slope is what oscillates: each one lets the waves of the other pass almost untouched.
+wave_speed 1
+damping 0
+
+boundary absorbing absorbing
+boundary fork_40   neumann 0 30 40 0
+boundary fork_44   neumann 0 30 44 0
+
+edges absorbing absorbing absorbing absorbing
+
+shape obstacle circle
+    ellipse fork_40 -0.5  0.045 0.03 0.03 0
+
+shape obstacle circle
+    ellipse fork_44 -0.5 -0.045 0.03 0.03 0

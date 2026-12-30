@@ -11,7 +11,7 @@
 
 static const char* const BOUNDARY_TYPE_KEYWORDS[] = {"dirichlet", "neumann", "absorbing", "periodic"}; // indexed by BoundaryType
 static const char* const SHAPE_TYPE_KEYWORDS[] = {"obstacle", "container", "lens"};                           // indexed by ShapeType
-static const char* const SHAPE_FORM_KEYWORDS[] = {"", "rectangle", "circle", "mirror", "biconvex"}; // by ShapeForm
+static const char* const SHAPE_FORM_KEYWORDS[] = {"", "rectangle", "circle", "mirror", "biconvex", "grating"}; // by ShapeForm
 static const char* const PATTERN_KEYWORDS[] = {"grid", "triangular", "honeycomb", "kagome"}; // indexed by RepeaterPattern
 
 // The numbers of a curve are its parameters and then, if it has one, its range

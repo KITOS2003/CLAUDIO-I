@@ -273,6 +273,10 @@ bool sceneValidate(const Scene* scene, char* error, size_t error_size) {
             snprintf(error, error_size, "shape %d is not biconvex, that is two equal circular arcs", i + 1);
             return false;
         }
+        if (shape->form == FORM_GRATING && !sceneIsGrating(scene, i)) {
+            snprintf(error, error_size, "shape %d is not a grating, that is a line of rectangles with from 1 to %d equal slits between them", i + 1, MAX_SLITS);
+            return false;
+        }
         if (shape->form == FORM_CIRCLE) {
             const double* p = scene->curves[shape->first_curve].parameters;
             if (!sceneIsEllipse(scene, i) || !(fabs(p[2] - p[3]) <= 1e-6 * fabs(p[2]))) {
@@ -282,7 +286,7 @@ bool sceneValidate(const Scene* scene, char* error, size_t error_size) {
         }
         for (int j = 0; j < shape->curve_count; j++) {
             const Curve* curve = &scene->curves[shape->first_curve + j];
-            const Curve* next = &scene->curves[shape->first_curve + (j + 1) % shape->curve_count];
+            const Curve* next = &scene->curves[shape->first_curve + shapeNextCurve(shape, j)];
             if (curve->boundary_condition < 0 || curve->boundary_condition >= scene->boundary_condition_count) {
                 snprintf(error, error_size, "curve %d of shape %d has no boundary", j + 1, i + 1);
                 return false;
@@ -309,7 +313,7 @@ bool sceneValidate(const Scene* scene, char* error, size_t error_size) {
             Vector2 end = curveEvaluate(curve, curve->t_end), next_start = curveEvaluate(next, next->t_start);
             if (hypot(end.x - next_start.x, end.y - next_start.y) > 1e-6) {
                 snprintf(error, error_size, "shape %d is not closed: curve %d does not end where curve %d starts", i + 1, j + 1,
-                         (j + 1) % shape->curve_count + 1);
+                         shapeNextCurve(shape, j) + 1);
                 return false;
             }
         }
@@ -513,6 +517,112 @@ bool sceneIsMirror(const Scene* scene, int shape_index) {
     return true;
 }
 
+// Of a wall, counterclockwise. Without rotation the slits are over each other and the first wall is the lowest one
+static Vector2 gratingCorner(const Grating* grating, int wall, int corner) {
+    const double first_slit = -0.5 * (grating->slit_count - 1) * grating->spacing;
+    const bool is_right = corner == 1 || corner == 2, is_top = corner >= 2;
+    const double x = is_right ? 0.5 * grating->thickness : -0.5 * grating->thickness;
+    double y = 0.0;
+    if (is_top) y = wall == grating->slit_count ? 0.5 * grating->length : first_slit + wall * grating->spacing - 0.5 * grating->slit_width;
+    else y = wall == 0 ? -0.5 * grating->length : first_slit + (wall - 1) * grating->spacing + 0.5 * grating->slit_width;
+    const double c = cos(grating->rotation * RADIANS_PER_DEGREE), d = sin(grating->rotation * RADIANS_PER_DEGREE);
+    return {grating->center.x + c * x - d * y, grating->center.y + d * x + c * y};
+}
+
+void sceneAddGrating(Scene* scene, ShapeType type, int boundary_condition, Grating grating) {
+    sceneBeginShape(scene, type);
+    for (int i = 0; i < 8; i++) sceneAddCurve(scene, boundary_condition, curveLine({}, {}));
+    scene->shapes[scene->shape_count - 1].form = FORM_GRATING;
+    sceneSetGrating(scene, scene->shape_count - 1, grating);
+}
+
+Grating sceneGetGrating(const Scene* scene, int shape_index) {
+    const Shape* shape = &scene->shapes[shape_index];
+    const Curve *first = &scene->curves[shape->first_curve], *second = first + 4, *last = first + shape->curve_count - 4;
+    const double *a = first[0].parameters, *b = first[2].parameters, *c = second[0].parameters, *d = last[0].parameters, *e = last[2].parameters;
+    Grating grating = {};
+    grating.center = {0.5 * (a[0] + e[0]), 0.5 * (a[1] + e[1])};
+    grating.slit_count = shape->curve_count / 4 - 1;
+    grating.slit_width = hypot(c[2] - b[0], c[3] - b[1]);
+    grating.spacing = grating.slit_count > 1 ? hypot(d[0] - c[0], d[1] - c[1]) / (grating.slit_count - 1) : 2.0 * grating.slit_width;
+    grating.length = hypot(e[0] - a[2], e[1] - a[3]);
+    grating.thickness = hypot(a[2] - a[0], a[3] - a[1]);
+    grating.rotation = atan2(a[3] - a[1], a[2] - a[0]) / RADIANS_PER_DEGREE;
+    // Without the rounding errors around zero, that are ugly to read
+    double* const values[3] = {&grating.center.x, &grating.center.y, &grating.rotation};
+    for (double* value : values) *value = fabs(*value) < 1e-12 ? 0.0 : *value;
+    return grating;
+}
+
+void sceneSetGrating(Scene* scene, int shape_index, Grating grating) {
+    Shape* shape = &scene->shapes[shape_index];
+    const int added = 4 * (grating.slit_count + 1) - shape->curve_count;
+    if (scene->curve_count + added > MAX_CURVES) fatalError("the scene has too many curves");
+    if (added != 0) {
+        // The last wall is always the same one, and the new ones have the boundaries of the one before it
+        const int last = shape->first_curve + shape->curve_count - 4;
+        memmove(&scene->curves[last + added], &scene->curves[last], (scene->curve_count - last) * sizeof(Curve));
+        for (int i = last; i < last + added; i++) scene->curves[i] = scene->curves[i - 4];
+        scene->curve_count += added;
+        shape->curve_count += added;
+        for (int i = shape_index + 1; i < scene->shape_count; i++) scene->shapes[i].first_curve += added;
+    }
+    for (int i = 0; i < shape->curve_count; i++) {
+        const Vector2 start = gratingCorner(&grating, i / 4, i % 4), end = gratingCorner(&grating, i / 4, (i + 1) % 4);
+        double* p = scene->curves[shape->first_curve + i].parameters;
+        p[0] = start.x;
+        p[1] = start.y;
+        p[2] = end.x;
+        p[3] = end.y;
+    }
+}
+
+bool sceneIsGrating(const Scene* scene, int shape_index) {
+    const Shape* shape = &scene->shapes[shape_index];
+    if (shape->curve_count % 4 != 0 || shape->curve_count < 8 || shape->curve_count > 4 * (MAX_SLITS + 1)) return false;
+    for (int i = 0; i < shape->curve_count; i++) {
+        if (scene->curves[shape->first_curve + i].type != CURVE_LINE) return false;
+    }
+    const Grating grating = sceneGetGrating(scene, shape_index);
+    if (!(grating.thickness > 0.0 && grating.slit_width > 0.0 && grating.spacing > grating.slit_width && grating.length > gratingMinLength(&grating))) return false;
+    for (int i = 0; i < shape->curve_count; i++) {
+        const double* p = scene->curves[shape->first_curve + i].parameters;
+        const Vector2 corner = gratingCorner(&grating, i / 4, i % 4);
+        if (!(hypot(p[0] - corner.x, p[1] - corner.y) < 1e-6)) return false;
+    }
+    return true;
+}
+
+double gratingMinLength(const Grating* grating) {
+    return (grating->slit_count - 1) * grating->spacing + grating->slit_width;
+}
+
+bool sceneSeparateGrating(Scene* scene, int shape_index, SceneItems* walls) {
+    const Shape grating = scene->shapes[shape_index];
+    const int count = grating.curve_count / 4;
+    int total_copies = count * repeaterPlaceCount(&grating.repeater);
+    for (int i = 0; i < scene->shape_count; i++) total_copies += i == shape_index ? 0 : repeaterPlaceCount(&scene->shapes[i].repeater);
+    for (int i = 0; i < scene->pulse_count; i++) total_copies += repeaterPlaceCount(&scene->pulses[i].repeater);
+    if (scene->shape_count + count - 1 > MAX_SHAPES || total_copies > MAX_TOTAL_COPIES) return false;
+    memmove(&scene->shapes[shape_index + count], &scene->shapes[shape_index + 1], (scene->shape_count - shape_index - 1) * sizeof(Shape));
+    scene->shape_count += count - 1;
+    *walls = {};
+    for (int i = 0; i < count; i++) {
+        Shape* wall = &scene->shapes[shape_index + i];
+        *wall = grating;
+        wall->form = FORM_RECTANGLE;
+        wall->first_curve = grating.first_curve + 4 * i;
+        wall->curve_count = 4;
+        walls->shapes |= (uint64_t)1 << (shape_index + i);
+    }
+    return true;
+}
+
+int shapeNextCurve(const Shape* shape, int curve_index) {
+    if (shape->form == FORM_GRATING) return curve_index % 4 == 3 ? curve_index - 3 : curve_index + 1;
+    return (curve_index + 1) % shape->curve_count;
+}
+
 void sceneAddPulse(Scene* scene, Vector2 center, double radius, double height) {
     if (scene->pulse_count == MAX_PULSES) fatalError("the scene has too many pulses");
     scene->pulses[scene->pulse_count++] = {center, radius, height, {{0.0, 0.0}, 1}, 0.0, 0.0};
@@ -527,6 +637,7 @@ void sceneAddBeam(Scene* scene, Vector2 center, double radius, double height, do
 
 void sceneFreeForm(Scene* scene, int shape_index) {
     Shape* shape = &scene->shapes[shape_index];
+    if (shape->form == FORM_GRATING) return;
     if (shape->form == FORM_RECTANGLE) shape->rotation = sceneGetRectangle(scene, shape_index).rotation;
     else if (shape->form == FORM_MIRROR) shape->rotation = sceneGetMirror(scene, shape_index).rotation;
     else if (shape->form == FORM_BICONVEX) shape->rotation = sceneGetBiconvex(scene, shape_index).rotation;
@@ -792,7 +903,7 @@ bool scenePasteItems(Scene* scene, const Scene* copy, Vector2 offset, SceneItems
 void sceneJoinCurves(Scene* scene, int shape_index, int changed_curve) {
     const Shape* shape = &scene->shapes[shape_index];
     for (int i = 0; i < shape->curve_count; i++) {
-        int next_index = (i + 1) % shape->curve_count;
+        int next_index = shapeNextCurve(shape, i);
         Curve* curve = &scene->curves[shape->first_curve + i];
         Curve* next = &scene->curves[shape->first_curve + next_index];
         bool moves_end = curveHasFreeEnds(curve) && (!curveHasFreeEnds(next) || i != changed_curve);

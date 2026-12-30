@@ -459,6 +459,64 @@ int main() {
         }
     }
 
+    // What can be shown of the waves
+    {
+        printf("\nquantities\n");
+        const int n = max_cells;
+        const double cell_size = 2.0 / n;
+        // The energy of a Gaussian of height 1 at rest is pi / 2 with any radius, and lenses don't change it
+        for (int test = 0; test < 3; test++) {
+            arena.used = arena_start;
+            emptyScene(scene, {BOUNDARY_PERIODIC});
+            const int unused_condition = sceneAddBoundaryCondition(scene, {BOUNDARY_NEUMANN});
+            if (test > 0) sceneAddEllipse(scene, SHAPE_LENS, unused_condition, {0.3, 0.1}, 0.4, 0.3, 20.0);
+            if (test > 0) scene->shapes[0].wave_speed = 0.5;
+            if (test > 1) scene->shapes[0].slope_ratio = 3.0;
+            sceneAddPulse(scene, {-0.4, 0.4}, 0.15, 1.0); // it goes through the edges later
+            float* vertices = memoryArenaPushArray<float>(&arena, 2 * (size_t)n * n);
+            if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+            for (int moment = 0; moment < 2; moment++) {
+                double energy = 0.0;
+                const float max_value = simulationWriteQuantity(simulation, pool, 1, QUANTITY_ENERGY, vertices, 0.0f, vertices, n, 1e30f);
+                float highest = 0.0f;
+                for (int i = 0; i < n * n; i++) {
+                    energy += vertices[i] * cell_size * cell_size;
+                    highest = fmaxf(highest, vertices[i]);
+                }
+                simulationWriteQuantity(simulation, pool, 7, QUANTITY_ENERGY, vertices, 0.0f, vertices + n * n, n, 1e30f);
+                printf("energy %d, time %.2f: %.5f, exact %.5f\n", test, simulation->time, energy, 0.5 * M_PI);
+                check(fabs(energy / (0.5 * M_PI) - 1.0) < 0.02, "wrong energy");
+                check(max_value == highest, "wrong maximum of the energy");
+                check(memcmp(vertices, vertices + n * n, n * n * sizeof(float)) == 0, "the energy depends on the number of threads");
+                while (moment == 0 && simulation->time < 0.8) simulationAdvance(simulation, pool, core_count, simulation->time_step, 10, INFINITY);
+            }
+        }
+        // Standing wave cos(pi x) cos(pi t), with 4 x 4 cells in each vertex
+        {
+            arena.used = arena_start;
+            emptyScene(scene, {BOUNDARY_PERIODIC});
+            const int vertices_per_side = n / 4;
+            float* averages = memoryArenaPushArray<float>(&arena, 2 * (size_t)vertices_per_side * vertices_per_side);
+            float* vertices = averages + vertices_per_side * vertices_per_side;
+            if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+            for (int row = 1; row <= n; row++) {
+                for (int column = 1; column <= n; column++) simulation->fields.displacement[row * simulation->stride + column] = (Real)cos(M_PI * ((column - 0.5) * cell_size - 1.0));
+            }
+            const int step_count = (int)ceil(2.0 / simulation->time_step);
+            for (int i = 0; i < step_count; i++) {
+                simulationWriteQuantity(simulation, pool, core_count, QUANTITY_INTENSITY, averages, 1.0f / (float)(i + 1), vertices, vertices_per_side, 1e30f);
+                simulationAdvance(simulation, pool, core_count, 2.0 / step_count, 1, INFINITY);
+            }
+            double max_error = 0.0;
+            for (int i = 0; i < vertices_per_side * vertices_per_side; i++) {
+                const double x = (i % vertices_per_side + 0.5) * 2.0 / vertices_per_side - 1.0;
+                max_error = fmax(max_error, fabs(vertices[i] - cos(M_PI * x) * cos(M_PI * x)));
+            }
+            printf("intensity of a standing wave: max error %.1e\n", max_error);
+            check(max_error < 0.02, "wrong intensity");
+        }
+    }
+
     // Areas enclosed by the curves
     {
         printf("\nareas\n");
@@ -697,6 +755,71 @@ int main() {
         check(!sceneIsMirror(scene, 0) && sceneValidate(scene, error, sizeof(error)), "a deformed mirror is recognized");
         scene->shapes[0].form = FORM_MIRROR;
         check(!sceneValidate(scene, error, sizeof(error)), "a deformed mirror is accepted");
+    }
+
+    // Gratings keep their form, and the number of slits can change
+    {
+        printf("\ngratings\n");
+        const size_t arena_used = arena.used;
+        Scene* scene = memoryArenaPushArray<Scene>(&arena, 2);
+        char path[64], error[256] = "";
+        snprintf(path, sizeof(path), "/tmp/ondas_test_%d.scene", (int)getpid());
+        scene->wave_speed = 1.0;
+        sceneAddBoundaryCondition(scene, {BOUNDARY_NEUMANN, 0.0, 0.0, 0.0, 0.0, "wall"});
+        sceneAddBoundaryCondition(scene, {BOUNDARY_DIRICHLET, 0.0, 0.0, 0.0, 0.0, "other"});
+        sceneAddGrating(scene, SHAPE_OBSTACLE, 0, {{0.1, -0.2}, 3, 0.05, 0.15, 0.9, 0.04, 30.0});
+        sceneAddRectangle(scene, SHAPE_OBSTACLE, 1, {{0.7, 0.7}, 0.1, 0.2, 0.0});
+        const auto isGrating = [&](int slit_count, double slit_width, double spacing, double length, double thickness, double rotation) {
+            const Grating grating = sceneGetGrating(scene, 0);
+            const double difference = fabs(grating.center.x - 0.1) + fabs(grating.center.y + 0.2) + fabs(grating.slit_width - slit_width) + fabs(grating.spacing - spacing)
+                + fabs(grating.length - length) + fabs(grating.thickness - thickness) + fabs(remainder(grating.rotation - rotation, 360.0));
+            const Rectangle rectangle = sceneGetRectangle(scene, 1);
+            return sceneValidate(scene, error, sizeof(error)) && grating.slit_count == slit_count && difference < 1e-9 && scene->shapes[0].curve_count == 4 * (slit_count + 1)
+                && scene->shapes[1].first_curve == 4 * (slit_count + 1) && scene->curve_count == 4 * (slit_count + 2) && fabs(rectangle.height - 0.2) < 1e-12
+                && scene->curves[scene->curve_count - 1].boundary_condition == 1;
+        };
+        check(isGrating(3, 0.05, 0.15, 0.9, 0.04, 30.0), "wrong grating");
+        for (int i = 0; i < 100; i++) sceneRotateAndScaleShape(scene, 0, {0.3, 0.1}, 37.0, i % 2 ? 1.25 : 0.8);
+        sceneRotateAndScaleShape(scene, 0, {0.1, -0.2}, -3700.0, 1.0);
+        scene->curves[12].boundary_condition = 1; // of the last wall
+        Grating grating = {{0.1, -0.2}, 3, 0.05, 0.15, 0.9, 0.04, 30.0};
+        const int counts[] = {1, 6, 2, 3};
+        for (int count : counts) {
+            grating.slit_count = count;
+            sceneSetGrating(scene, 0, grating);
+            check(isGrating(count, 0.05, count == 1 ? 0.1 : 0.15, 0.9, 0.04, 30.0) && scene->curves[4 * count].boundary_condition == 1 && scene->curves[4 * count - 4].boundary_condition == 0,
+                  "wrong grating after changing its slits");
+        }
+        bool is_equal = sceneFileSave(scene, path, error, sizeof(error)) && sceneFileLoad(&scene[1], path, &arena, error, sizeof(error)) && scene[1].shapes[0].form == FORM_GRATING;
+        remove(path);
+        for (int i = 0; i < 16 && is_equal; i++) is_equal = memcmp(scene[0].curves[i].parameters, scene[1].curves[i].parameters, sizeof(Curve::parameters)) == 0;
+        check(is_equal, "a grating is not read as it was written");
+        // The same cells as with separate rectangles
+        memcpy(&scene[1], scene, sizeof(Scene));
+        SceneItems walls;
+        check(sceneSeparateGrating(&scene[1], 0, &walls) && walls.shapes == 0b1111 && scene[1].shape_count == 5 && scene[1].shapes[4].first_curve == 16 && sceneValidate(&scene[1], error, sizeof(error)),
+              "the walls of a grating are not rectangles");
+        for (int type = SHAPE_OBSTACLE; type <= SHAPE_LENS; type += SHAPE_LENS - SHAPE_OBSTACLE) {
+            const size_t cells_start = arena.used;
+            CutCells cells[2] = {};
+            double area = 0.0;
+            bool are_equal = true;
+            for (int i = 0; i < 2; i++) {
+                for (int j = 0; j < scene[i].shape_count; j++) sceneSetShapeType(&scene[i], j, (ShapeType)type);
+                check(cutCellsCompute(&cells[i], &arena, pool, core_count, &scene[i], 128), "the cut cells could not be computed");
+            }
+            for (int i = 0; i < cells[0].stride * cells[0].stride; i++) {
+                are_equal = are_equal && cells[0].volume[i] == cells[1].volume[i] && cells[0].mass[i] == cells[1].mass[i];
+                area += cells[0].mass[i] / (64.0 * 64.0);
+            }
+            // Of the grating and the rectangle. With the speed of new lenses the density is 1.5^2
+            const double solid = 0.04 * (0.9 - 3.0 * 0.05) + 0.1 * 0.2;
+            check(are_equal && fabs(area - (4.0 + (type == SHAPE_LENS ? 1.25 : -1.0) * solid)) < 1e-4, "a grating is not the same as its walls");
+            arena.used = cells_start;
+        }
+        scene->curves[1].parameters[2] = scene->curves[2].parameters[0] += 0.01;
+        check(!sceneValidate(scene, error, sizeof(error)), "a deformed grating is accepted");
+        arena.used = arena_used;
     }
 
     // Lenses, and the ones that are biconvex

@@ -392,12 +392,16 @@ bool cutCellsCompute(CutCells* cells, MemoryArena* arena, ThreadPool* pool, int 
         const double tolerance = 1e-4; // in cells
         const double scale = n * 0.5;
         const Curve* first_curve = &scene->curves[shape->first_curve];
-        Vector2 contour_start = curveEvaluate(first_curve, first_curve->t_start);
-        Vector2 previous = contour_start;
+        Vector2 contour_start = {}, previous = {};
+        bool is_start = true;
         for (int curve_index = 0; curve_index < shape->curve_count; curve_index++) {
             const Curve* curve = first_curve + curve_index;
             Vector2 curve_end = curveEvaluate(curve, curve->t_end);
-            bool is_last = curve_index == shape->curve_count - 1;
+            // The separate parts of a grating are the same contour, nothing is inside of two
+            const int next_index = shapeNextCurve(shape, curve_index);
+            const bool is_last = next_index <= curve_index;
+            if (is_start) previous = contour_start = curveEvaluate(curve, curve->t_start);
+            is_start = is_last;
 
             // Bisect until the curve is flat enough. The first levels are always
             // bisected, so that symmetric curves don't look flat by accident.

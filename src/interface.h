@@ -5,6 +5,7 @@
 #include "renderer.h"
 #include "scene.h"
 #include "scene_file.h"
+#include "simulation.h"
 
 struct GLFWwindow;
 
@@ -24,6 +25,7 @@ enum EditorTool { // in the order of the toolbar
     TOOL_BLOB,
     TOOL_MIRROR,
     TOOL_LENS,
+    TOOL_GRATING,
     TOOL_PULSE,
     TOOL_BEAM,
 };
@@ -45,6 +47,8 @@ enum DragType {
     DRAG_SPACING, // of a repeater
     DRAG_COPY_ROTATION, // of each copy of a repeater in its place
     DRAG_PLACEMENT, // of something new
+    DRAG_PROBE,
+    DRAG_PROFILE, // one of its ends
     DRAG_AREA, // selects what is inside
 };
 
@@ -54,6 +58,23 @@ enum FileAction {
     FILE_ACTION_NEW,
     FILE_ACTION_OPEN,
     FILE_ACTION_QUIT,
+};
+
+// What the next click in the view of the simulation places
+enum MeasureTool {
+    MEASURE_NONE,
+    MEASURE_PROBE,
+    MEASURE_PROFILE,
+};
+
+const int MAX_PROBES = 4;
+const int MAX_PROBE_SAMPLES = 8192;
+
+// Amplitude of some points in each frame, in a circular array.
+struct ProbeSamples {
+    float times[MAX_PROBE_SAMPLES];
+    float values[MAX_PROBES][MAX_PROBE_SAMPLES]; // NaN without a probe or in the solid
+    int64_t count; // since the start, only the last ones are kept
 };
 
 struct SimulationStatus {
@@ -89,8 +110,38 @@ struct Interface {
 
     float height_scale;
     bool ambient_occlusion_enabled;
+    bool light_enabled;
+    float solid_height; // of the obstacles in 3D
+    // Of the main program, only read to know the height of the waves
+    const Simulation* simulation;
+    const float* averages;
     bool orbit_enabled;
+    Quantity quantity; // what is shown
+    double averaging_time; // simulated time that the averages remember
+    bool should_restart_average;
+    // Of the quantities that are not being shown
+    float other_ranges[QUANTITY_COUNT];
+    bool other_automatic_ranges[QUANTITY_COUNT];
+    bool automatic_range; // settings.amplitude_range follows the waves, the main program changes it
+    float weak_wave_boost; // how much stronger than in a linear scale they are shown
+    bool color_bar_enabled;
     double orbit_time;
+
+    // Measures
+    MeasureTool measure_tool;
+    Vector2 probes[MAX_PROBES];
+    int probe_count;
+    ProbeSamples* probe_samples;
+    float shown_probe_time;
+    bool has_profile;
+    Vector2 profile_ends[2];
+
+    // Images of the view, saved by the main program
+    int image_countdown; // frames until saving one, so that the menus are closed. 0 for none
+    bool is_recording;   // all the frames, always with the same time between them
+    int recorded_frame_count;
+    char recording_path[MAX_PATH_LENGTH]; // directory
+    char saved_message[MAX_PATH_LENGTH + 64]; // the last thing that was saved, or why it failed
 
     // Scene. The history has every version of it, scene is a copy of one of them
     // except while something is being changed.
@@ -107,6 +158,7 @@ struct Interface {
     EditorTool tool;
     SelectionType selection;
     int selected_index, selected_curve, selected_condition;
+    double slit_spacing; // of the selected grating, to have the same one after a single slit
     SceneItems group; // only for SELECTION_GROUP
     SceneItems area_items; // that were selected before starting an area
     SelectionType pressed; // what a click in a group selects if it is not dragged
@@ -146,6 +198,10 @@ struct Interface {
 void interfaceInitialize(Interface* interface, MemoryArena* arena, GLFWwindow* window);
 // Returns false, leaving the scene as it was, and sets file_error if it fails.
 bool interfaceOpenScene(Interface* interface, const char* path, MemoryArena* scratch);
+// Saves the current amplitudes at the probes, call it when the simulation advances.
+void interfaceSampleProbes(Interface* interface);
+// Path of a new file or directory for what is saved, with a number that no other one has.
+void interfaceCapturePath(const Interface* interface, const char* suffix, char* path, size_t path_size);
 // Builds the whole interface of a frame, call it once per frame.
 void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* window);
 // Returns when the next frame can be different from the last one: with new input, or

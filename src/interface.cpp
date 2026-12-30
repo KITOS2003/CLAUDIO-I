@@ -5,6 +5,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #define GLFW_INCLUDE_NONE
@@ -127,7 +128,30 @@ static void setCondition(Scene* scene, uint64_t shapes, int condition) {
     }
 }
 
+static const char* const QUANTITY_NAMES[] = {"Waves", "Average amplitude", "Average intensity", "Energy"};
+static const char* const PALETTE_NAMES[] = {"Blue and red", "Ice and fire", "Purple and green", "Gray"};
+#define PALETTE_COLOR(red, green, blue) {red, green, blue}
+static const float PALETTE_COLORS[][3] = {
+#include "palettes.h"
+};
+static_assert(ARRAY_COUNT(PALETTE_COLORS) == ARRAY_COUNT(PALETTE_NAMES) * PALETTE_COLOR_COUNT);
+
+// Position from -1 to 1. Must match shaders/grid.vert and grid.frag
+static ImU32 paletteColor(int palette, float position) {
+    const float scaled = 2.0f * position + 2.0f;
+    const int interval = scaled < 3.0f ? (int)scaled : 3;
+    const float (*colors)[3] = &PALETTE_COLORS[palette * PALETTE_COLOR_COUNT + 1 + interval];
+    int channels[3];
+    for (int i = 0; i < 3; i++) {
+        const float linear = colors[0][i] + (colors[1][i] - colors[0][i]) * (scaled - (float)interval);
+        const float encoded = linear <= 0.0031308f ? linear * 12.92f : 1.055f * powf(linear, 1.0f / 2.4f) - 0.055f;
+        channels[i] = (int)(encoded * 255.0f + 0.5f);
+    }
+    return IM_COL32(channels[0], channels[1], channels[2], 255);
+}
+
 static const ImU32 LENS_COLOR = IM_COL32(0, 150, 136, 255);
+static const int NEW_SLITS = 3; // of a new grating
 
 // Of the arrow that shows where a beam goes, from the center of any of its copies
 static Vector2 beamArrowTip(const Pulse* pulse, Vector2 center) {
@@ -210,13 +234,13 @@ static void drawLenses(ImDrawList* draw_list, MemoryArena* scratch, const Scene*
     int drawn_count = 0;
     for (int i = 0; i < scene->shape_count; i++) {
         const Shape* shape = &scene->shapes[i];
-        const bool is_convex = shape->form == FORM_RECTANGLE || shape->form == FORM_CIRCLE || shape->form == FORM_BICONVEX || sceneIsEllipse(scene, i);
+        const bool is_convex = shape->form == FORM_RECTANGLE || shape->form == FORM_CIRCLE || shape->form == FORM_BICONVEX || shape->form == FORM_GRATING || sceneIsEllipse(scene, i);
         for (int copy = 0; copy < repeaterPlaceCount(&shape->repeater) && shape->type == SHAPE_LENS && drawn_count < MAX_TOTAL_COPIES; copy++) {
             Vector2 offset;
             if (!repeaterOffset(&shape->repeater, copy, &offset)) continue;
             drawn_count++;
             for (int pass = 0; pass < (has_outline ? 2 : 1); pass++) {
-                bool is_visible = true; // all of it is in front of the camera
+                bool is_visible = true; // all of the contour is in front of the camera
                 for (int j = 0; j < shape->curve_count; j++) {
                     const Curve* curve = &scene->curves[shape->first_curve + j];
                     const int segment_count = curve->type == CURVE_LINE ? 1 : max_segment_count;
@@ -229,17 +253,176 @@ static void drawLenses(ImDrawList* draw_list, MemoryArena* scratch, const Scene*
                         if (!is_visible) continue;
                         draw_list->PathLineTo(ImVec2(view_position.x + (0.5f + 0.5f * clip[0] / clip[3]) * view_size.x, view_position.y + (0.5f + 0.5f * clip[1] / clip[3]) * view_size.y));
                     }
+                    if (shapeNextCurve(shape, j) > j) continue; // the contour is not complete
+                    if (!is_visible) draw_list->PathClear();
+                    else if (pass == 0 && is_convex) {
+                        // Much faster, for the ones with many copies
+                        const ImDrawFlags flags = draw_list->Flags;
+                        draw_list->Flags &= ~ImDrawFlags_AAFill;
+                        draw_list->PathFillConvex(IM_COL32(0, 150, 136, 45));
+                        draw_list->Flags = flags;
+                    } else if (pass == 0) fillPath(draw_list, scratch, IM_COL32(0, 150, 136, 45));
+                    else draw_list->PathStroke(LENS_COLOR, 2.0f, ImDrawFlags_Closed);
+                    is_visible = true;
                 }
-                if (!is_visible) draw_list->PathClear();
-                else if (pass == 0 && is_convex) {
-                    // Much faster, for the ones with many copies
-                    const ImDrawFlags flags = draw_list->Flags;
-                    draw_list->Flags &= ~ImDrawFlags_AAFill;
-                    draw_list->PathFillConvex(IM_COL32(0, 150, 136, 45));
-                    draw_list->Flags = flags;
-                } else if (pass == 0) fillPath(draw_list, scratch, IM_COL32(0, 150, 136, 45));
-                else draw_list->PathStroke(LENS_COLOR, 2.0f, ImDrawFlags_Closed);
             }
+        }
+    }
+    draw_list->PopClipRect();
+}
+
+static const ImU32 PROBE_COLORS[MAX_PROBES] = {IM_COL32(255, 176, 32, 255), IM_COL32(64, 200, 120, 255), IM_COL32(220, 110, 255, 255), IM_COL32(60, 190, 255, 255)};
+
+// What is shown at a point. NaN in the solid and out of the grid.
+static float shownValue(const Interface* interface, Quantity quantity, double x, double y) {
+    const Simulation* simulation = interface->simulation;
+    if (!interface->status.is_valid || !(fabs(x) < 1.0) || !(fabs(y) < 1.0)) return NAN;
+    const int column = (int)((x + 1.0) * 0.5 * simulation->cells_per_side), row = (int)((y + 1.0) * 0.5 * simulation->cells_per_side);
+    const int cell = (row + 1) * simulation->stride + column + 1;
+    if (!simulation->has_fluid[cell] || simulation->center_is_solid[cell]) return NAN;
+    if (quantity == QUANTITY_WAVE) return (float)simulation->fields.displacement[cell];
+    const int vertices_per_side = (int)interface->settings.grid_size;
+    const int vertex_column = (int)((x + 1.0) * 0.5 * vertices_per_side), vertex_row = (int)((y + 1.0) * 0.5 * vertices_per_side);
+    float value = interface->averages[(size_t)vertex_row * vertices_per_side + vertex_column];
+    if (quantity == QUANTITY_INTENSITY) value *= 2.0f;
+    if (quantity == QUANTITY_AVERAGE_AMPLITUDE) value = sqrtf(2.0f * value);
+    return value;
+}
+
+// Height of what is drawn in 3D.
+static float surfaceHeight(const Interface* interface, float x, float y) {
+    const float value = shownValue(interface, interface->quantity, x, y);
+    return isnan(value) ? interface->settings.solid_height : value * interface->settings.height_scale;
+}
+
+void interfaceSampleProbes(Interface* interface) {
+    if (interface->probe_count == 0) return;
+    ProbeSamples* samples = interface->probe_samples;
+    const int position = (int)(samples->count++ % MAX_PROBE_SAMPLES);
+    samples->times[position] = (float)interface->simulation->time;
+    for (int i = 0; i < MAX_PROBES; i++) {
+        samples->values[i][position] = i < interface->probe_count ? shownValue(interface, QUANTITY_WAVE, interface->probes[i].x, interface->probes[i].y) : NAN;
+    }
+}
+
+void interfaceCapturePath(const Interface* interface, const char* suffix, char* path, size_t path_size) {
+    char directory[MAX_PATH_LENGTH - 80];
+    sceneDirectoryPath(directory, sizeof(directory));
+    char* slash = strrchr(directory, '/');
+    if (slash) *slash = '\0';
+    const char* name = strrchr(interface->path, '/');
+    name = name ? name + 1 : interface->path;
+    const char* extension = strrchr(name, '.');
+    const int name_length = extension ? (int)(extension - name) : (int)strlen(name);
+    snprintf(path, path_size, "%s/captures", directory);
+    mkdir(path, 0777); // it fails if it already exists
+    for (int i = 1; i < 100000; i++) {
+        snprintf(path, path_size, "%s/captures/%.*s_%d%s", directory, name_length > 0 ? name_length : 8, name_length > 0 ? name : "untitled", i, suffix);
+        if (access(path, F_OK) != 0) return;
+    }
+}
+
+struct PlotLine {
+    const float* x;
+    const float* y; // NaN where there is nothing
+    int count;
+    ImU32 color;
+};
+
+// Lines in a new rectangle of the current window, with the values under the mouse.
+static void drawPlot(const char* label, const PlotLine* lines, int line_count, float first_x, float last_x, bool has_negatives) {
+    const ImVec2 size = ImVec2(ImGui::GetContentRegionAvail().x, 92.0f);
+    const ImVec2 low = ImGui::GetCursorScreenPos(), high = ImVec2(low.x + size.x, low.y + size.y);
+    ImGui::InvisibleButton(label, size);
+    ImDrawList* draw_list = ImGui::GetWindowDrawList();
+    draw_list->AddRectFilled(low, high, IM_COL32(14, 15, 19, 255), 3.0f);
+    float range = 0.0f;
+    for (int i = 0; i < line_count; i++) {
+        for (int j = 0; j < lines[i].count; j++) range = fmaxf(range, fabsf(lines[i].y[j])); // ignores NaN
+    }
+    if (range == 0.0f || !isfinite(range)) range = 1.0f;
+    const float top = low.y + 8.0f, bottom = high.y - 8.0f, zero = has_negatives ? 0.5f * (top + bottom) : bottom;
+    const float scale = (zero - top) / range, x_scale = size.x / fmaxf(last_x - first_x, 1e-9f);
+    draw_list->AddLine(ImVec2(low.x, zero), ImVec2(high.x, zero), IM_COL32(70, 74, 84, 255));
+    draw_list->PushClipRect(low, high, true);
+    for (int i = 0; i < line_count; i++) {
+        for (int j = 0; j < lines[i].count; j++) {
+            if (isnan(lines[i].y[j])) draw_list->PathStroke(lines[i].color, 1.5f);
+            else draw_list->PathLineTo(ImVec2(low.x + (lines[i].x[j] - first_x) * x_scale, zero - lines[i].y[j] * scale));
+        }
+        draw_list->PathStroke(lines[i].color, 1.5f);
+    }
+    const ImU32 text_color = IM_COL32(170, 175, 186, 255);
+    char text[64];
+    snprintf(text, sizeof(text), "%.3g", range);
+    draw_list->AddText(ImVec2(low.x + 5.0f, low.y + 3.0f), text_color, text);
+    if (ImGui::IsItemHovered()) {
+        const float mouse_x = ImGui::GetIO().MousePos.x, x = first_x + (mouse_x - low.x) / x_scale;
+        draw_list->AddLine(ImVec2(mouse_x, low.y), ImVec2(mouse_x, high.y), IM_COL32(120, 125, 138, 255));
+        float text_y = low.y + 3.0f;
+        for (int i = -1; i < line_count; i++) {
+            float value = x;
+            if (i >= 0) {
+                int closest = 0;
+                for (int j = 1; j < lines[i].count; j++) closest = fabsf(lines[i].x[j] - x) < fabsf(lines[i].x[closest] - x) ? j : closest;
+                if (lines[i].count == 0 || isnan(lines[i].y[closest])) continue;
+                value = lines[i].y[closest];
+            }
+            snprintf(text, sizeof(text), i < 0 ? "%s %.4g" : "%.0s%.4g", label, value);
+            draw_list->AddText(ImVec2(high.x - 6.0f - ImGui::CalcTextSize(text).x, text_y), i < 0 ? text_color : lines[i].color, text);
+            text_y += ImGui::GetTextLineHeight();
+        }
+    }
+    draw_list->PopClipRect();
+}
+
+// The outlines of the lenses in 3D, over the waves and weaker where something hides them.
+static void drawLensesOnSurface(ImDrawList* draw_list, const Interface* interface, const Matrix4* view_projection, ImVec2 view_position, ImVec2 view_size) {
+    const Scene* scene = interface->scene;
+    const Vector3 camera = interface->settings.camera.position;
+    const float max_height = fmaxf(interface->settings.height_scale * interface->settings.max_amplitude, interface->settings.solid_height);
+    int copy_count = 0;
+    for (int i = 0; i < scene->shape_count; i++) copy_count += scene->shapes[i].type == SHAPE_LENS ? repeaterPlaceCount(&scene->shapes[i].repeater) : 0;
+    const bool has_few = copy_count <= 24; // many are small, and what hides them takes time to find
+    const int segment_count = has_few ? 48 : 14;
+    draw_list->PushClipRect(view_position, ImVec2(view_position.x + view_size.x, view_position.y + view_size.y), true);
+    for (int i = 0; i < scene->shape_count; i++) {
+        const Shape* shape = &scene->shapes[i];
+        for (int copy = 0; copy < repeaterPlaceCount(&shape->repeater) && shape->type == SHAPE_LENS; copy++) {
+            Vector2 offset;
+            if (!repeaterOffset(&shape->repeater, copy, &offset)) continue;
+            bool was_hidden = false;
+            for (int j = 0; j < shape->curve_count; j++) {
+                const Curve* curve = &scene->curves[shape->first_curve + j];
+                for (int k = 0; k <= segment_count; k++) {
+                    const Vector2 point = curveEvaluate(curve, curve->t_start + (curve->t_end - curve->t_start) * k / segment_count);
+                    const float x = (float)(point.x + offset.x), y = (float)(point.y + offset.y);
+                    const float height = surfaceHeight(interface, x, y) + 0.002f;
+                    float clip[4];
+                    for (int l = 0; l < 4; l++) clip[l] = view_projection->elements[0][l] * x + view_projection->elements[1][l] * y + view_projection->elements[2][l] * height + view_projection->elements[3][l];
+                    if (clip[3] <= 0.01f || fabsf(x) > 1.0f || fabsf(y) > 1.0f) { // behind the camera, or out of the grid
+                        draw_list->PathStroke(was_hidden ? IM_COL32(0, 150, 136, 70) : LENS_COLOR, 2.0f);
+                        continue;
+                    }
+                    // Go towards the camera until nothing can be higher
+                    bool is_hidden = false;
+                    const Vector3 direction = {camera.x - x, camera.y - y, camera.z - height};
+                    const float distance = sqrtf(vectorDot(direction, direction)), march_step = 0.01f;
+                    for (float t = 2.0f * march_step; has_few && !is_hidden && t < distance; t += march_step) {
+                        const float other_x = x + direction.x * t / distance, other_y = y + direction.y * t / distance, other_height = height + direction.z * t / distance;
+                        if (fabsf(other_x) >= 1.0f || fabsf(other_y) >= 1.0f || (other_height > max_height && direction.z >= 0.0f)) break;
+                        is_hidden = surfaceHeight(interface, other_x, other_y) > other_height;
+                    }
+                    const ImVec2 pixel = ImVec2(view_position.x + (0.5f + 0.5f * clip[0] / clip[3]) * view_size.x, view_position.y + (0.5f + 0.5f * clip[1] / clip[3]) * view_size.y);
+                    draw_list->PathLineTo(pixel);
+                    if (is_hidden != was_hidden) {
+                        draw_list->PathStroke(was_hidden ? IM_COL32(0, 150, 136, 70) : LENS_COLOR, 2.0f);
+                        draw_list->PathLineTo(pixel);
+                        was_hidden = is_hidden;
+                    }
+                }
+            }
+            draw_list->PathStroke(was_hidden ? IM_COL32(0, 150, 136, 70) : LENS_COLOR, 2.0f);
         }
     }
     draw_list->PopClipRect();
@@ -350,6 +533,7 @@ void interfaceInitialize(Interface* interface, MemoryArena* arena, GLFWwindow* w
     interface->saved_scene = memoryArenaPushArray<Scene>(arena, 1);
     interface->history = memoryArenaPushArray<Scene>(arena, MAX_EDIT_HISTORY);
     interface->clipboard = memoryArenaPushArray<Scene>(arena, 1);
+    interface->probe_samples = memoryArenaPushArray<ProbeSamples>(arena, 1);
     interface->files = memoryArenaPushArray<SceneFileList>(arena, 1);
     interface->settings.top_down_view = {0.0f, 0.0f, 1.0f};
     interface->settings.camera = cameraOrbitAtTime(0.0);
@@ -455,9 +639,11 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
     bool wants_open_dialog = false, wants_save = false, wants_save_as = false;
     bool wants_undo = false, wants_redo = false, wants_delete = false, wants_duplicate = false;
     bool wants_copy = false, wants_cut = false, wants_paste = false, wants_select_all = false;
-    bool pastes_at_menu = false, wants_separate = false;
+    bool pastes_at_menu = false, wants_separate = false, wants_walls = false;
     Vector2 paste_center = {settings->top_down_view.center_x, settings->top_down_view.center_y}; // or the mouse, if it is over the view
     bool shows_error = false;
+    int wanted_quantity = interface->quantity;
+    bool wants_image = false, changes_recording = false, saves_data = false;
     bool wants_next_scene = false;
     double split_position = -1.0; // where to split the selected curve, from 0 to 1
 
@@ -483,6 +669,9 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             if (ImGui::IsKeyPressed(ImGuiKey_R, false)) interface->should_restart = true;
             if (ImGui::IsKeyPressed(ImGuiKey_N, false)) wants_next_scene = true;
             if (ImGui::IsKeyPressed(ImGuiKey_F, false)) interface->ambient_occlusion_enabled = !interface->ambient_occlusion_enabled;
+            if (ImGui::IsKeyPressed(ImGuiKey_V, false)) wanted_quantity = (wanted_quantity + 1) % QUANTITY_COUNT;
+            if (ImGui::IsKeyPressed(ImGuiKey_P, false)) wants_image = true;
+            if (ImGui::IsKeyPressed(ImGuiKey_C, false)) settings->palette = (settings->palette + 1) % ARRAY_COUNT(PALETTE_NAMES);
             if (ImGui::IsKeyPressed(ImGuiKey_O, false)) interface->orbit_enabled = !interface->orbit_enabled;
             if (ImGui::Shortcut(ImGuiKey_Tab, ImGuiInputFlags_RouteGlobal)) { // owns the key, or imgui would also move the focus
                 settings->view_mode = settings->view_mode == VIEW_MODE_2D ? VIEW_MODE_3D : VIEW_MODE_2D;
@@ -498,7 +687,8 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         if (ImGui::IsKeyPressed(ImGuiKey_Backspace) && interface->drawn_point_count > 0) interface->drawn_point_count--;
         if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
             const DragType drag = interface->drag;
-            if (drag == DRAG_SELECTION || drag == DRAG_HANDLE || drag == DRAG_ROTATION || drag == DRAG_SCALE || drag == DRAG_SPACING || drag == DRAG_COPY_ROTATION) {
+            if (interface->measure_tool != MEASURE_NONE) interface->measure_tool = MEASURE_NONE;
+            else if (drag == DRAG_SELECTION || drag == DRAG_HANDLE || drag == DRAG_ROTATION || drag == DRAG_SCALE || drag == DRAG_SPACING || drag == DRAG_COPY_ROTATION) {
                 memcpy(scene, &interface->history[interface->history_position], sizeof(Scene));
                 interface->drag = DRAG_NONE;
             } else if (drag == DRAG_AREA) {
@@ -542,6 +732,9 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             if (ImGui::MenuItem("Save", "Ctrl+S")) wants_save = true;
             if (ImGui::MenuItem("Save as...", "Ctrl+Shift+S")) wants_save_as = true;
             ImGui::Separator();
+            if (ImGui::MenuItem("Save image of the view", "P")) wants_image = true;
+            if (ImGui::MenuItem(interface->is_recording ? "Stop recording" : "Record images for a video")) changes_recording = true;
+            ImGui::Separator();
             if (ImGui::MenuItem("Quit", "Ctrl+Q")) requested_action = FILE_ACTION_QUIT;
             ImGui::EndMenu();
         }
@@ -561,15 +754,18 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         }
         if (ImGui::BeginMenu("Help")) {
             ImGui::TextUnformatted("Space  pause          R  restart          N  next scene\n"
-                                   "Tab  2D / 3D          Esc  cancel, deselect or quit (not in the editor)\n\n"
+                                   "Tab  2D / 3D          C  next palette          V  waves, averages or energy\n"
+                                   "Esc  cancel, deselect or quit (not in the editor)\n\n"
+                                   "P  save an image of the view, in the directory captures\n\n"
                                    "2D view\n"
-                                   "  Wheel  zoom          Drag  move the view\n\n"
+                                   "  Wheel  zoom          Drag  move the view\n"
+                                   "  Probe, Profile  plot the waves at a point or along a line. Drag them to move them\n\n"
                                    "3D view\n"
                                    "  Drag  look around          W A S D Q E  move (Shift: faster)\n"
                                    "  O  orbit          F  ambient occlusion\n\n"
                                    "Editor\n"
                                    "  + buttons: click in the view to place it, or drag to choose its size\n"
-                                   "  (circles from their center. Shift: same width and height, or mirrors in steps of 15 degrees)\n"
+                                   "  (circles from their center. Shift: same width and height, or mirrors and gratings in steps of 15 degrees)\n"
                                    "  Click a shape to select it, drag it to move it (Shift: in a straight line)\n"
                                    "  Drag from an empty place to select everything inside of the area\n"
                                    "  Ctrl+click  add to the selection or remove from it          Ctrl+A  select all\n"
@@ -578,9 +774,10 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                                    "  Arrows  move it a little (Shift: more)\n"
                                    "  Drag the white squares to move its points, and the circles to bend its curves\n"
                                    "  Lenses are shapes where the waves have other speed: + Lens, or turn any other into one\n"
+                                   "  + Grating: a wall with slits. The panel changes how many (one, two...), their width and their spacing\n"
                                    "  Drag the green circle to rotate it (Shift: to multiples of 15 degrees). It turns with the shape,\n"
                                    "  and the green square to change its size\n"
-                                   "  Double click on a curve to add a point there (rectangles, mirrors and circles must be turned into free lines\n"
+                                   "  Double click on a curve to add a point there (rectangles, mirrors, lenses and circles must be turned into free lines\n"
                                    "  or ellipses before)\n"
                                    "  Ctrl+click on a slider to type a value\n"
                                    "  Right click, Turn into a repeater: equidistant copies along a line. Drag the orange circle\n"
@@ -606,6 +803,14 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         snprintf(title, sizeof(title), "%s%s", name[0] ? name : "Untitled", has_unsaved_changes ? " (not saved)" : "");
         ImGui::SetCursorPosX(panel_width + 12.0f);
         ImGui::TextUnformatted(title);
+        if (interface->is_recording) {
+            ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.45f, 1.0f), "  Recording: %d images", interface->recorded_frame_count);
+            if (ImGui::SmallButton("Stop")) changes_recording = true;
+        } else if (interface->saved_message[0]) {
+            const char* file_name = strstr(interface->saved_message, "captures/"); // the rest is long
+            ImGui::TextDisabled("  %.*s%s", (int)strcspn(interface->saved_message, "/"), interface->saved_message, file_name ? file_name : "");
+            ImGui::SetItemTooltip("%s", interface->saved_message);
+        }
         char frame_rate[32];
         snprintf(frame_rate, sizeof(frame_rate), "%.0f fps", io->Framerate);
         ImGui::SetCursorPosX(ImGui::GetWindowWidth() - ImGui::CalcTextSize(frame_rate).x - 14.0f);
@@ -686,9 +891,12 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             ImGui::TextDisabled("Time step %.3g", status->time_step);
         }
 
-        ImGui::SliderInt("Threads", &interface->thread_count, 1, interface->max_thread_count, "%d", ImGuiSliderFlags_AlwaysClamp);
-        ImGui::Checkbox("Keep each thread in one core", &interface->pins_threads);
-        ImGui::SetItemTooltip("Faster, unless other programs are using the processor");
+        if (ImGui::TreeNode("Processor")) {
+            ImGui::SliderInt("Threads", &interface->thread_count, 1, interface->max_thread_count, "%d", ImGuiSliderFlags_AlwaysClamp);
+            ImGui::Checkbox("Keep each thread in one core", &interface->pins_threads);
+            ImGui::SetItemTooltip("Faster, unless other programs are using the processor");
+            ImGui::TreePop();
+        }
 
         ImGui::SeparatorText("View");
         int view_mode = settings->view_mode;
@@ -696,7 +904,14 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         ImGui::SameLine();
         ImGui::RadioButton("3D", &view_mode, VIEW_MODE_3D);
         settings->view_mode = (ViewMode)view_mode;
-        ImGui::SliderFloat("Color range", &settings->amplitude_range, 0.02f, 5.0f, "%.2f", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
+        ImGui::Combo("Show", &wanted_quantity, QUANTITY_NAMES, ARRAY_COUNT(QUANTITY_NAMES));
+        ImGui::SetItemTooltip("The averages show beams, foci and interference without the oscillation.\nThey start when they are chosen");
+        if (interface->quantity == QUANTITY_AVERAGE_AMPLITUDE || interface->quantity == QUANTITY_INTENSITY) {
+            double min_time = 0.05, max_time = 20.0;
+            ImGui::SliderScalar("Averaged time", ImGuiDataType_Double, &interface->averaging_time, &min_time, &max_time, "%.2f", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
+            ImGui::SetItemTooltip("Simulated time that they remember");
+            if (ImGui::Button("Average from now")) interface->should_restart_average = true;
+        }
         if (settings->view_mode == VIEW_MODE_2D) {
             ImGui::SliderFloat("Zoom", &settings->top_down_view.zoom, 0.2f, 50.0f, "%.2f", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
             if (ImGui::Button("Reset view")) settings->top_down_view = {0.0f, 0.0f, 1.0f};
@@ -704,8 +919,49 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             ImGui::SliderFloat("Wave height", &interface->height_scale, 0.005f, 1.0f, "%.3f", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
             float degrees = settings->camera.vertical_field_of_view * 180.0f / (float)M_PI;
             if (ImGui::SliderFloat("Field of view", &degrees, 15.0f, 100.0f, "%.0f deg")) settings->camera.vertical_field_of_view = degrees * (float)M_PI / 180.0f;
-            ImGui::Checkbox("Ambient occlusion", &interface->ambient_occlusion_enabled);
-            ImGui::Checkbox("Orbit around the grid", &interface->orbit_enabled);
+            ImGui::SliderFloat("Obstacle height", &interface->solid_height, 0.0f, 0.3f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+            ImGui::Checkbox("Light", &interface->light_enabled);
+            ImGui::SameLine();
+            ImGui::Checkbox("Occlusion", &interface->ambient_occlusion_enabled);
+            ImGui::SetItemTooltip("Less light where the surroundings are higher");
+            ImGui::SameLine();
+            ImGui::Checkbox("Orbit", &interface->orbit_enabled);
+        }
+
+        ImGui::SeparatorText("Colors");
+        ImGui::Combo("Palette", &settings->palette, PALETTE_NAMES, ARRAY_COUNT(PALETTE_NAMES));
+        if (ImGui::SliderFloat("Color range", &settings->amplitude_range, 0.001f, interface->quantity == QUANTITY_ENERGY ? 1e5f : 5.0f, "%.3g", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp)) interface->automatic_range = false;
+        ImGui::SetItemTooltip("Amplitude with the most intense color");
+        ImGui::SliderFloat("Weak waves", &interface->weak_wave_boost, 1.0f, 100.0f, "x %.3g", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
+        ImGui::SetItemTooltip("How much stronger they look, to see them next to strong ones.\nx 1 is a linear scale");
+        if (ImGui::Checkbox("Automatic range", &interface->automatic_range) && interface->automatic_range) settings->amplitude_range = fmaxf(settings->max_amplitude, 1e-4f);
+        ImGui::SetItemTooltip("Follows the strongest wave");
+        ImGui::SameLine();
+        ImGui::Checkbox("Color bar", &interface->color_bar_enabled);
+
+        if (settings->view_mode == VIEW_MODE_2D) {
+            ImGui::SeparatorText("Measure");
+            for (int i = MEASURE_PROBE; i <= MEASURE_PROFILE; i++) {
+                const bool is_active = interface->measure_tool == i;
+                if (i > MEASURE_PROBE) ImGui::SameLine();
+                if (is_active) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_HeaderActive));
+                ImGui::BeginDisabled(i == MEASURE_PROBE && interface->probe_count == MAX_PROBES);
+                if (ImGui::Button(i == MEASURE_PROBE ? "Probe" : "Profile")) interface->measure_tool = is_active ? MEASURE_NONE : (MeasureTool)i;
+                ImGui::EndDisabled();
+                ImGui::SetItemTooltip(i == MEASURE_PROBE ? "Click a point of the view to plot its waves" : "Drag a line in the view to plot what is shown along it");
+                if (is_active) ImGui::PopStyleColor();
+            }
+            ImGui::SameLine();
+            ImGui::BeginDisabled(interface->probe_count == 0 && !interface->has_profile);
+            if (ImGui::Button("Save data")) saves_data = true;
+            ImGui::SetItemTooltip("In text files, in the directory captures");
+            ImGui::SameLine();
+            if (ImGui::Button("Clear")) {
+                interface->probe_count = 0;
+                interface->probe_samples->count = 0;
+                interface->has_profile = false;
+            }
+            ImGui::EndDisabled();
         }
     } else {
         // Properties of the selection
@@ -955,7 +1211,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             ImGui::SameLine();
             if (ImGui::Button("Delete")) wants_delete = true;
 
-            const bool has_fixed_sides = shape->form == FORM_RECTANGLE || shape->form == FORM_MIRROR || shape->form == FORM_BICONVEX;
+            const bool is_grating = shape->form == FORM_GRATING, has_fixed_sides = shape->form == FORM_RECTANGLE || shape->form == FORM_MIRROR || shape->form == FORM_BICONVEX || is_grating;
             if (shape->form == FORM_RECTANGLE) {
                 Rectangle rectangle = sceneGetRectangle(scene, shape_index);
                 ImGui::SeparatorText("Rectangle");
@@ -989,8 +1245,48 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                     else ImGui::Text("Focus at %.4g from the center%s", fabs(focus), focus < 0.0 ? ", diverging" : "");
                     ImGui::SetItemTooltip("For waves much shorter than the lens, close to its axis");
                 }
+            } else if (is_grating) {
+                // Each size is limited by the others, so that there is always something between the slits
+                Grating grating = sceneGetGrating(scene, shape_index);
+                const double min_wall = 0.005;
+                if (grating.slit_count > 1) interface->slit_spacing = grating.spacing;
+                ImGui::SeparatorText("Grating");
+                bool has_changed = pointSlider("Center", &grating.center.x);
+                const double free_length = grating.length - 2.0 * min_wall;
+                if (grating.slit_count == 1) {
+                    if (interface->slit_spacing > 0.0) grating.spacing = interface->slit_spacing;
+                    grating.spacing = fmax(fmin(grating.spacing, free_length - grating.slit_width), grating.slit_width + min_wall);
+                }
+                const int space = (shape->curve_count + MAX_CURVES - scene->curve_count) / 4 - 1;
+                double count = grating.slit_count, max_count = fmin(1.0 + floor((free_length - grating.slit_width) / grating.spacing + 1e-9), fmin(space, MAX_SLITS));
+                max_count = fmax(max_count, count);
+                if (numberSlider("Slits", &count, 1.0, fmin(max_count, 20.0), 1.0, max_count, "%.0f")) {
+                    grating.slit_count = (int)round(count);
+                    has_changed = true;
+                }
+                ImGui::SetItemTooltip("The ones that fit in its length. With less spacing there is place for more");
+                double max_width = free_length - (grating.slit_count - 1) * grating.spacing;
+                if (grating.slit_count > 1) max_width = fmin(max_width, grating.spacing - min_wall);
+                has_changed |= numberSlider("Slit width", &grating.slit_width, 0.005, fmin(max_width, 0.5), 0.005, fmax(max_width, 0.005), "%.4g");
+                if (grating.slit_count > 1) {
+                    const double max_spacing = (free_length - grating.slit_width) / (grating.slit_count - 1), min_spacing = grating.slit_width + min_wall;
+                    has_changed |= numberSlider("Slit spacing", &grating.spacing, min_spacing, fmax(max_spacing, min_spacing), min_spacing, fmax(max_spacing, min_spacing), "%.4g");
+                    ImGui::SetItemTooltip("Between the centers of two slits");
+                }
+                const double min_length = gratingMinLength(&grating) + 2.0 * min_wall;
+                has_changed |= numberSlider("Length", &grating.length, min_length, fmax(min_length, 2.5), min_length, 10.0, "%.4g");
+                ImGui::SetItemTooltip("From end to end. The first and the last wall cover what the slits leave");
+                has_changed |= numberSlider("Thickness", &grating.thickness, 0.01, 0.5, 0.005, 5.0, "%.4g");
+                has_changed |= numberSlider("Rotation", &grating.rotation, -180.0, 180.0, -360.0, 360.0, "%.4g deg");
+                if (has_changed) sceneSetGrating(scene, shape_index, grating);
+                const double narrowest = fmin(fmin(grating.slit_width, grating.thickness), grating.slit_count > 1 ? grating.spacing - grating.slit_width : INFINITY);
+                const double cells = 0.5 * narrowest * interface->status.cells_per_side;
+                if (interface->status.cells_per_side > 0 && cells < 4.0) ImGui::TextDisabled("Only %.1f cells in the narrowest part", cells);
             }
-            if (has_fixed_sides) {
+            if (is_grating) {
+                if (ImGui::Button("Separate the walls")) wants_walls = true;
+                ImGui::SetItemTooltip("Each one will be a rectangle, to change it on its own");
+            } else if (has_fixed_sides) {
                 if (ImGui::Button("Turn into free lines")) sceneFreeForm(scene, shape_index);
                 ImGui::SetItemTooltip("To move each corner on its own, bend the sides or add points");
             } else if (shape->form == FORM_FREE && sceneIsMirror(scene, shape_index)) {
@@ -1073,7 +1369,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
 
                 // Arcs can't be stretched to reach their neighbors
                 Vector2 end = curveEvaluate(&scene->curves[shape->first_curve + interface->selected_curve], scene->curves[shape->first_curve + interface->selected_curve].t_end);
-                const Curve* next = &scene->curves[shape->first_curve + (interface->selected_curve + 1) % shape->curve_count];
+                const Curve* next = &scene->curves[shape->first_curve + shapeNextCurve(shape, interface->selected_curve)];
                 Vector2 next_start = curveEvaluate(next, next->t_start);
                 if (hypot(end.x - next_start.x, end.y - next_start.y) > 1e-6 && scene->curve_count < MAX_CURVES) {
                     if (ImGui::Button("Close the gap with a line")) {
@@ -1194,7 +1490,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             char label[64];
             const char* const type_names[] = {"Obstacle", "Inside out", "Lens"}; // by ShapeType
             const char* type_name = type_names[shape->type];
-            const char* const form_names[] = {"", "rectangle", "circle", "mirror", "biconvex"}; // by ShapeForm
+            const char* const form_names[] = {"", "rectangle", "circle", "mirror", "biconvex", "grating"}; // by ShapeForm
             if (shape->form != FORM_FREE) snprintf(label, sizeof(label), "%d  %s, %s", i + 1, type_name, form_names[shape->form]);
             else snprintf(label, sizeof(label), "%d  %s, %d curve%s", i + 1, type_name, shape->curve_count, shape->curve_count == 1 ? "" : "s");
             const size_t length = strlen(label);
@@ -1232,7 +1528,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
     }
     const bool can_add_shape = scene->shape_count < MAX_SHAPES && scene->curve_count + 4 <= MAX_CURVES && new_condition >= 0
         && scene->boundary_conditions[new_condition].type != BOUNDARY_PERIODIC;
-    const bool can_add_pulse = scene->pulse_count < MAX_PULSES;
+    const bool can_add_pulse = scene->pulse_count < MAX_PULSES, can_add_grating = can_add_shape && scene->curve_count + 4 * (NEW_SLITS + 1) <= MAX_CURVES;
 
     // Tools of the editor, in a strip over the view
     const float toolbar_height = interface->is_editing ? 46.0f : 0.0f;
@@ -1242,20 +1538,24 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f, 9.0f));
         ImGui::Begin("Toolbar", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus);
         ImGui::PopStyleVar();
-        const int button_count = 10;
-        const char* const labels[button_count] = {"Select", "Draw", "+ Circle", "+ Ellipse", "+ Rectangle", "+ Blob", "+ Mirror", "+ Lens", "+ Pulse", "+ Beam"};
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f, 5.0f)); // everything fits in the initial window
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f, 7.0f));
+        const int button_count = 11;
+        const char* const labels[button_count] = {"Select", "Draw", "+ Circle", "+ Ellipse", "+ Rectangle", "+ Blob", "+ Mirror", "+ Lens", "+ Grating", "+ Pulse", "+ Beam"};
         const char* const tooltips[button_count] = {
             "Select, move and reshape.\nDrag from an empty place to select an area", "Draw a contour point by point.\nClick the first point or press Enter to close it",
             "Circle.\nClick to place it, or drag from its center to choose its radius",
             "Ellipse.\nClick to place it, or drag from corner to corner", "Rectangle.\nClick to place it, or drag from corner to corner",
             "Smooth contour of Bezier curves.\nClick to place it, or drag from corner to corner",
             "Parabolic mirror.\nClick to place it, or drag towards where it opens",
-            "Lens, where the waves have other speed.\nClick to place it, or drag from corner to corner. Any other shape can be turned into a lens", "Pulse in the initial state.\nClick to place it, or drag to choose its radius",
+            "Lens, where the waves have other speed.\nClick to place it, or drag from corner to corner. Any other shape can be turned into a lens",
+            "Diffraction grating, a wall with slits. The panel changes how many: one, two...\nClick to place it, or drag from end to end",
+            "Pulse in the initial state.\nClick to place it, or drag to choose its radius",
             "Beam of waves, like a laser.\nClick to place it, or drag towards where it goes",
         };
         for (int i = 0; i < button_count; i++) {
             bool is_active = (int)interface->tool == i;
-            ImGui::BeginDisabled(i >= TOOL_PULSE ? !can_add_pulse : i != TOOL_SELECT && !can_add_shape);
+            ImGui::BeginDisabled(i >= TOOL_PULSE ? !can_add_pulse : i == TOOL_GRATING ? !can_add_grating : i != TOOL_SELECT && !can_add_shape);
             if (is_active) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_HeaderActive));
             if (ImGui::Button(labels[i])) {
                 interface->tool = (EditorTool)i;
@@ -1271,6 +1571,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         ImGui::SameLine();
         ImGui::Checkbox("Guides", &interface->guides_enabled);
         ImGui::SetItemTooltip("Align with the centers, axes and foci of the rest while moving something.\nOnly without Snap. Hold Alt to move it freely");
+        ImGui::PopStyleVar(2);
         ImGui::End();
     }
 
@@ -1299,7 +1600,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
 
     if (settings->view_mode == VIEW_MODE_3D) {
         // After waiting, the time since the last frame is not the one of any movement
-        const float movement_time = interface->has_waited ? 1.0f / 60.0f : fminf(io->DeltaTime, 0.1f);
+        const float movement_time = interface->has_waited || interface->is_recording ? 1.0f / 60.0f : fminf(io->DeltaTime, 0.1f);
         // Moving the camera by hand takes over from the orbit
         Camera* camera = &settings->camera;
         if (interface->orbit_enabled) {
@@ -1334,7 +1635,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             if (ImGui::IsKeyDown(ImGuiKey_DownArrow)) interface->height_scale = fmaxf(interface->height_scale * expf(-movement_time), 0.005f);
         }
         const Matrix4 view_projection = cameraViewProjection(camera, view_size.x / view_size.y);
-        drawLenses(draw_list, scratch, scene, &view_projection, view_position, view_size, true);
+        drawLensesOnSurface(draw_list, interface, &view_projection, view_position, view_size);
     } else {
         // Zoom around the mouse
         if (view_is_hovered && io->MouseWheel != 0.0f) {
@@ -1396,6 +1697,18 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                     handles[handle_count++] = {0, i + 1, {biconvex.center.x + c * points[i][0] - d * points[i][1], biconvex.center.y + d * points[i][0] + c * points[i][1]}, i >= 2};
                 }
                 handles[handle_count++] = {0, 0, biconvex.center, false};
+            }
+            if (shape->form == FORM_GRATING) {
+                // Its ends, its sides, the outer edge of the first slit and the center of the last one
+                const Grating grating = sceneGetGrating(scene, interface->selected_index);
+                const double c = cos(grating.rotation * M_PI / 180.0), d = sin(grating.rotation * M_PI / 180.0);
+                const double x = 0.5 * grating.thickness, last_slit = 0.5 * (grating.slit_count - 1) * grating.spacing, edge = last_slit + 0.5 * grating.slit_width;
+                const double wall = 0.5 * (edge + 0.5 * grating.length); // center of the last one
+                const double points[6][2] = {{0.0, 0.5 * grating.length}, {0.0, -0.5 * grating.length}, {x, wall}, {-x, wall}, {0.0, -edge}, {0.0, last_slit}};
+                for (int i = 0; i < (grating.slit_count > 1 ? 6 : 5); i++) {
+                    handles[handle_count++] = {0, i + 1, {grating.center.x + c * points[i][0] - d * points[i][1], grating.center.y + d * points[i][0] + c * points[i][1]}, i >= 2};
+                }
+                handles[handle_count++] = {0, 0, grating.center, false};
             }
             if (shape->form == FORM_CIRCLE) {
                 const double* p = scene->curves[shape->first_curve].parameters;
@@ -1630,12 +1943,37 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         }
 
         // Start dragging something
-        const bool can_place = interface->tool >= TOOL_CIRCLE && (interface->tool >= TOOL_PULSE ? can_add_pulse : can_add_shape);
+        const bool can_place = interface->tool >= TOOL_CIRCLE && (interface->tool >= TOOL_PULSE ? can_add_pulse : interface->tool == TOOL_GRATING ? can_add_grating : can_add_shape);
         if (view_was_clicked) {
             interface->drag_start = mouse;
             interface->drag = DRAG_VIEW;
             interface->drag_aligns = false;
             bool uses_editor = interface->is_editing && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+            if (!interface->is_editing && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                if (interface->measure_tool == MEASURE_PROBE && interface->probe_count < MAX_PROBES) {
+                    // The others keep their previous samples
+                    interface->drag = DRAG_PROBE;
+                    interface->drag_point = interface->probe_count;
+                    interface->probes[interface->probe_count++] = mouse;
+                } else if (interface->measure_tool == MEASURE_PROFILE) {
+                    interface->drag = DRAG_PROFILE;
+                    interface->drag_point = 1;
+                    interface->has_profile = true;
+                    interface->profile_ends[0] = interface->profile_ends[1] = mouse;
+                } else {
+                    for (int i = 0; i < 2 && interface->has_profile; i++) {
+                        if (hypot(interface->profile_ends[i].x - mouse.x, interface->profile_ends[i].y - mouse.y) > 1.5 * pick_distance) continue;
+                        interface->drag = DRAG_PROFILE;
+                        interface->drag_point = i;
+                    }
+                    for (int i = 0; i < interface->probe_count; i++) {
+                        if (hypot(interface->probes[i].x - mouse.x, interface->probes[i].y - mouse.y) > 1.5 * pick_distance) continue;
+                        interface->drag = DRAG_PROBE;
+                        interface->drag_point = i;
+                    }
+                }
+                interface->measure_tool = MEASURE_NONE;
+            }
             if (uses_editor && interface->tool == TOOL_DRAW) {
                 interface->drag = DRAG_NONE;
                 const Vector2* first = &interface->drawn_points[0];
@@ -1728,7 +2066,16 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 interface->selected_curve = interface->pressed_curve;
             }
         }
+        if (interface->drag == DRAG_PROFILE && !view_is_active && hypot(interface->profile_ends[1].x - interface->profile_ends[0].x, interface->profile_ends[1].y - interface->profile_ends[0].y) < 0.5 * pick_distance) {
+            interface->has_profile = false; // only a click
+        }
         if (!view_is_active) interface->drag = DRAG_NONE;
+        if (interface->drag == DRAG_PROBE && (io->MouseDelta.x != 0.0f || io->MouseDelta.y != 0.0f)) {
+            interface->probes[interface->drag_point] = mouse;
+            // What it measured was in another place
+            for (float& value : interface->probe_samples->values[interface->drag_point]) value = NAN;
+        }
+        if (interface->drag == DRAG_PROFILE) interface->profile_ends[interface->drag_point] = mouse;
         if (interface->drag == DRAG_VIEW) {
             top_down_view->center_x -= io->MouseDelta.x / pixels_per_unit;
             top_down_view->center_y += io->MouseDelta.y / pixels_per_unit;
@@ -1926,6 +2273,32 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 }
                 sceneSetBiconvex(scene, interface->selected_index, biconvex);
                 if (point != 0 && scene->shapes[interface->selected_index].type == SHAPE_LENS) snprintf(drag_label, sizeof(drag_label), "focus at %.3f", sceneFocalDistance(scene, interface->selected_index));
+            } else if (scene->shapes[interface->selected_index].form == FORM_GRATING) {
+                Grating grating = sceneGetGrating(scene, interface->selected_index);
+                if (point == 0) {
+                    grating.center = target;
+                } else {
+                    // The center stays and everything is symmetric
+                    const double c = cos(grating.rotation * M_PI / 180.0), d = sin(grating.rotation * M_PI / 180.0), min_wall = 0.005;
+                    const double dx = snapped_mouse.x - grating.center.x, dy = snapped_mouse.y - grating.center.y;
+                    const double x = c * dx + d * dy, y = c * dy - d * dx, free_length = grating.length - 2.0 * min_wall, slits = grating.slit_count - 1;
+                    if (point <= 2) {
+                        grating.length = fmax(point == 1 ? 2.0 * y : -2.0 * y, gratingMinLength(&grating) + 2.0 * min_wall);
+                        snprintf(drag_label, sizeof(drag_label), "length %.3f", grating.length);
+                    } else if (point <= 4) {
+                        grating.thickness = fmax(point == 3 ? 2.0 * x : -2.0 * x, 0.005);
+                        snprintf(drag_label, sizeof(drag_label), "thickness %.3f", grating.thickness);
+                    } else if (point == 5) {
+                        double max_width = free_length - slits * grating.spacing;
+                        if (slits > 0.0) max_width = fmin(max_width, grating.spacing - min_wall);
+                        grating.slit_width = fmax(fmin(-2.0 * y - slits * grating.spacing, max_width), 0.005);
+                        snprintf(drag_label, sizeof(drag_label), "slit width %.3f", grating.slit_width);
+                    } else {
+                        grating.spacing = fmax(fmin(2.0 * y / slits, (free_length - grating.slit_width) / slits), grating.slit_width + min_wall);
+                        snprintf(drag_label, sizeof(drag_label), "slit spacing %.3f", grating.spacing);
+                    }
+                }
+                sceneSetGrating(scene, interface->selected_index, grating);
             } else {
                 const Shape* shape = &scene->shapes[interface->selected_index];
                 const int count = shape->curve_count;
@@ -1995,7 +2368,8 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 // Handles in the center are the same as dragging it from any other place
                 const bool is_shape = interface->selection == SELECTION_SHAPE;
                 const int center_point = is_shape && scene->shapes[interface->selected_index].form == FORM_RECTANGLE ? 2 : 0;
-                moves_everything = interface->drag_point == center_point && (!is_shape || center_point == 2 || scene->shapes[interface->selected_index].form == FORM_MIRROR || scene->shapes[interface->selected_index].form == FORM_BICONVEX || sceneIsEllipse(scene, interface->selected_index));
+                moves_everything = interface->drag_point == center_point && (!is_shape || center_point == 2 || scene->shapes[interface->selected_index].form == FORM_MIRROR || scene->shapes[interface->selected_index].form == FORM_BICONVEX
+                    || scene->shapes[interface->selected_index].form == FORM_GRATING || sceneIsEllipse(scene, interface->selected_index));
             }
             const SceneItems items = selectedItems(interface);
             const bool chooses = interface->drag == DRAG_SELECTION && interface->drag_aligns;
@@ -2112,6 +2486,21 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                     sceneRotateAndScaleShape(scene, scene->shape_count - 1, start, rotation, hypot(offset.x, offset.y) / depth);
                     snprintf(drag_label, sizeof(drag_label), "%.1f deg", rotation);
                 }
+            } else if (tool == TOOL_GRATING) {
+                Grating grating = {start, NEW_SLITS, 0.05, 0.15, 1.0, 0.04, 0.0};
+                if (has_size) {
+                    // From end to end. The slits only get smaller if they don't fit
+                    double direction = atan2(offset.y, offset.x) * 180.0 / M_PI;
+                    if (io->KeyShift) direction = round(direction / 15.0) * 15.0;
+                    grating.length = fmax(hypot(offset.x, offset.y), 0.06);
+                    grating.center = {start.x + 0.5 * grating.length * cos(direction * M_PI / 180.0), start.y + 0.5 * grating.length * sin(direction * M_PI / 180.0)};
+                    grating.rotation = remainder(direction - 90.0, 360.0);
+                    const double scale = fmin(1.0, 0.7 * grating.length / gratingMinLength(&grating));
+                    grating.slit_width *= scale;
+                    grating.spacing *= scale;
+                    snprintf(drag_label, sizeof(drag_label), "length %.3f, %.1f deg", grating.length, direction);
+                }
+                sceneAddGrating(scene, SHAPE_OBSTACLE, new_condition, grating);
             } else {
                 Vector2 center = start;
                 Vector2 half_size = {0.25, tool == TOOL_BLOB ? 0.25 : 0.15};
@@ -2322,12 +2711,35 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         }
         if (scene_without_preview) memcpy(scene, scene_without_preview, sizeof(Scene));
         scratch->used = scratch_start;
-        if (view_is_hovered || view_is_active) {
-            char position[64];
-            snprintf(position, sizeof(position), "x %.3f   y %.3f", mouse.x, mouse.y);
+        if (!interface->is_editing) {
+            const ImU32 outline = IM_COL32(20, 22, 28, 255);
+            if (interface->has_profile) {
+                ImVec2 ends[2];
+                for (int i = 0; i < 2; i++) ends[i] = ImVec2(origin.x + (float)interface->profile_ends[i].x * pixels_per_unit, origin.y - (float)interface->profile_ends[i].y * pixels_per_unit);
+                draw_list->AddLine(ends[0], ends[1], outline, 4.0f);
+                draw_list->AddLine(ends[0], ends[1], IM_COL32(255, 255, 255, 255), 2.0f);
+                for (int i = 0; i < 2; i++) {
+                    draw_list->AddCircleFilled(ends[i], 6.0f, outline);
+                    draw_list->AddCircleFilled(ends[i], 4.5f, i == 0 ? IM_COL32(255, 255, 255, 255) : IM_COL32(170, 175, 186, 255));
+                }
+            }
+            for (int i = 0; i < interface->probe_count; i++) {
+                const ImVec2 center = ImVec2(origin.x + (float)interface->probes[i].x * pixels_per_unit, origin.y - (float)interface->probes[i].y * pixels_per_unit);
+                draw_list->AddCircleFilled(center, 7.5f, outline);
+                draw_list->AddCircleFilled(center, 5.5f, PROBE_COLORS[i]);
+            }
+            if (interface->measure_tool != MEASURE_NONE && view_is_hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        }
+        // Not over an image that is going to be saved
+        if ((view_is_hovered || view_is_active) && interface->image_countdown == 0 && !interface->is_recording) {
+            char position[96];
+            const float value = interface->is_editing ? NAN : shownValue(interface, interface->quantity, mouse.x, mouse.y);
+            if (isnan(value)) snprintf(position, sizeof(position), "x %.3f   y %.3f", mouse.x, mouse.y);
+            else snprintf(position, sizeof(position), "x %.3f   y %.3f   value %.3g", mouse.x, mouse.y, value);
             ImVec2 size = ImGui::CalcTextSize(position);
-            ImVec2 low = ImVec2(view_position.x + view_size.x - 190.0f, view_position.y + view_size.y - size.y - 16.0f);
-            draw_list->AddRectFilled(low, ImVec2(low.x + 180.0f, low.y + size.y + 8.0f), IM_COL32(20, 22, 28, 200), 4.0f);
+            const float width = isnan(value) ? 180.0f : 310.0f; // it doesn't move with each digit
+            ImVec2 low = ImVec2(view_position.x + view_size.x - width - 10.0f, view_position.y + view_size.y - size.y - 16.0f);
+            draw_list->AddRectFilled(low, ImVec2(low.x + width, low.y + size.y + 8.0f), IM_COL32(20, 22, 28, 200), 4.0f);
             draw_list->AddText(ImVec2(low.x + 10.0f, low.y + 4.0f), IM_COL32(230, 232, 238, 255), position);
         }
     }
@@ -2346,6 +2758,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         if (items.shapes) {
             ImGui::Separator();
             bool are_containers = true, are_lenses = true, has_fixed_sides = false, has_free_mirrors = false, has_circles = false, has_ellipses = false;
+            const bool is_grating = interface->selection == SELECTION_SHAPE && scene->shapes[interface->selected_index].form == FORM_GRATING;
             for (int i = 0; i < scene->shape_count; i++) {
                 if (!(items.shapes >> i & 1)) continue;
                 are_containers = are_containers && scene->shapes[i].type == SHAPE_CONTAINER;
@@ -2360,6 +2773,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             const bool turns_lens = ImGui::MenuItem("Lens", nullptr, are_lenses);
             ImGui::SetItemTooltip("The waves go through it with other speed");
             const bool frees = has_fixed_sides && ImGui::MenuItem("Turn into free lines");
+            if (is_grating && ImGui::MenuItem("Separate the walls")) wants_walls = true;
             const bool fixes = has_free_mirrors && ImGui::MenuItem(items.shapes & (items.shapes - 1) ? "Turn into mirrors" : "Turn into a mirror");
             const bool rounds = has_ellipses && ImGui::MenuItem(items.shapes & (items.shapes - 1) ? "Turn ellipses into circles" : "Turn into a circle");
             const bool stretches = has_circles && ImGui::MenuItem(items.shapes & (items.shapes - 1) ? "Turn circles into ellipses" : "Turn into an ellipse");
@@ -2409,6 +2823,59 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         ImGui::EndPopup();
     }
 
+    // Each quantity has its own range
+    if (wanted_quantity != interface->quantity) {
+        interface->other_ranges[interface->quantity] = settings->amplitude_range;
+        interface->other_automatic_ranges[interface->quantity] = interface->automatic_range;
+        interface->quantity = (Quantity)wanted_quantity;
+        interface->automatic_range = interface->other_automatic_ranges[wanted_quantity];
+        settings->amplitude_range = interface->automatic_range ? 0.0f : interface->other_ranges[wanted_quantity];
+    }
+
+    // The curvature whose slope at 0 is the boost
+    settings->color_curvature = 0.0f;
+    if (interface->weak_wave_boost > 1.001f) {
+        float curvature = 10.0f * interface->weak_wave_boost;
+        for (int i = 0; i < 20; i++) { // Newton
+            curvature -= (curvature - interface->weak_wave_boost * asinhf(curvature)) / (1.0f - interface->weak_wave_boost / sqrtf(1.0f + curvature * curvature));
+        }
+        settings->color_curvature = curvature;
+    }
+
+    if (interface->color_bar_enabled) {
+        const float curvature = settings->color_curvature, range = settings->amplitude_range;
+        // Only the waves have negative values
+        const bool has_negatives = interface->quantity == QUANTITY_WAVE;
+        const float half_height = has_negatives ? 90.0f : 180.0f, text_height = ImGui::GetTextLineHeight();
+        const ImVec2 high = ImVec2(view_position.x + view_size.x - 14.0f, view_position.y + view_size.y - 56.0f);
+        const ImVec2 low = ImVec2(high.x - 14.0f, high.y - 180.0f);
+        const float middle = has_negatives ? high.y - half_height : high.y;
+        draw_list->AddRectFilled(ImVec2(low.x - 66.0f, low.y - 12.0f), ImVec2(high.x + 8.0f, high.y + 12.0f), IM_COL32(20, 22, 28, 200), 4.0f);
+        const int slice_count = 60;
+        for (int i = 0; i < slice_count; i++) {
+            const float span = has_negatives ? 2.0f : 1.0f, top = 1.0f - span * (float)i / slice_count, bottom = 1.0f - span * (float)(i + 1) / slice_count;
+            const ImU32 top_color = paletteColor(settings->palette, top), bottom_color = paletteColor(settings->palette, bottom);
+            draw_list->AddRectFilledMultiColor(ImVec2(low.x, middle - top * half_height), ImVec2(high.x, middle - bottom * half_height), top_color, top_color, bottom_color, bottom_color);
+        }
+        // Halves in a linear scale. In others, powers of 10 while there is space between them
+        const float ratio = curvature > 0.0f ? 0.1f : 0.5f;
+        float amplitude = 1.0f, previous = INFINITY;
+        for (int i = 0; i < (curvature > 0.0f ? 5 : 2); i++, amplitude *= ratio) {
+            const float position = half_height * (curvature > 0.0f ? asinhf(curvature * amplitude) / asinhf(curvature) : amplitude);
+            if (previous - position < text_height || position < text_height) break;
+            previous = position;
+            for (int sign = has_negatives ? -1 : 1; sign <= 1; sign += 2) {
+                char label[32];
+                snprintf(label, sizeof(label), "%.3g", (float)sign * amplitude * range);
+                const float y = middle - (float)sign * position;
+                draw_list->AddLine(ImVec2(low.x - 5.0f, y), ImVec2(low.x, y), IM_COL32(230, 232, 238, 255));
+                draw_list->AddText(ImVec2(low.x - 9.0f - ImGui::CalcTextSize(label).x, y - 0.5f * text_height), IM_COL32(230, 232, 238, 255), label);
+            }
+        }
+        draw_list->AddLine(ImVec2(low.x - 5.0f, middle), ImVec2(low.x, middle), IM_COL32(230, 232, 238, 255));
+        draw_list->AddText(ImVec2(low.x - 9.0f - ImGui::CalcTextSize("0").x, middle - 0.5f * text_height), IM_COL32(230, 232, 238, 255), "0");
+    }
+
     if (interface->status.error[0]) {
         char message[600];
         snprintf(message, sizeof(message), "This scene can't be simulated: %s", interface->status.error);
@@ -2418,6 +2885,101 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         draw_list->AddText(ImVec2(low.x + 10.0f, low.y + 8.0f), IM_COL32(255, 255, 255, 255), message);
     }
     ImGui::End();
+
+    // Plots of the measures
+    if (!interface->is_editing && (interface->probe_count > 0 || interface->has_profile)) {
+        const size_t scratch_start = scratch->used;
+        const ProbeSamples* samples = interface->probe_samples;
+        const int sample_count = samples->count < MAX_PROBE_SAMPLES ? (int)samples->count : MAX_PROBE_SAMPLES;
+        float* times = memoryArenaPushArrayUncleared<float>(scratch, MAX_PROBE_SAMPLES);
+        float* values = memoryArenaPushArrayUncleared<float>(scratch, MAX_PROBES * MAX_PROBE_SAMPLES);
+        for (int i = 0; i < sample_count; i++) {
+            const int position = (int)((samples->count - sample_count + i) % MAX_PROBE_SAMPLES);
+            times[i] = samples->times[position];
+            for (int j = 0; j < MAX_PROBES; j++) values[j * MAX_PROBE_SAMPLES + i] = samples->values[j][position];
+        }
+        const int profile_count = 512;
+        float* distances = memoryArenaPushArrayUncleared<float>(scratch, profile_count);
+        float* profile = memoryArenaPushArrayUncleared<float>(scratch, profile_count);
+        const Vector2 *start = &interface->profile_ends[0], *end = &interface->profile_ends[1];
+        const double length = hypot(end->x - start->x, end->y - start->y);
+        for (int i = 0; i < profile_count && interface->has_profile; i++) {
+            const double t = (double)i / (profile_count - 1);
+            distances[i] = (float)(t * length);
+            profile[i] = shownValue(interface, interface->quantity, start->x + t * (end->x - start->x), start->y + t * (end->y - start->y));
+        }
+
+        ImGui::SetNextWindowPos(ImVec2(view_position.x + 12.0f, view_position.y + view_size.y - 12.0f), ImGuiCond_FirstUseEver, ImVec2(0.0f, 1.0f));
+        // It appears while the first measure is being dragged. With the focus it would interrupt it
+        if (ImGui::Begin("Measures", nullptr, ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoFocusOnAppearing)) {
+            ImGui::Dummy(ImVec2(330.0f, 0.0f));
+            if (interface->probe_count > 0) {
+                ImGui::TextDisabled("Waves at the probes, time");
+                const float last_time = sample_count > 0 ? times[sample_count - 1] : 0.0f, first_time = fmaxf(last_time - interface->shown_probe_time, 0.0f);
+                int first = 0;
+                while (first < sample_count && times[first] < first_time) first++;
+                PlotLine lines[MAX_PROBES];
+                for (int i = 0; i < interface->probe_count; i++) lines[i] = {times + first, values + i * MAX_PROBE_SAMPLES + first, sample_count - first, PROBE_COLORS[i]};
+                drawPlot("time", lines, interface->probe_count, first_time, first_time + interface->shown_probe_time, true);
+                ImGui::SetNextItemWidth(200.0f);
+                ImGui::SliderFloat("Time shown", &interface->shown_probe_time, 0.1f, 20.0f, "%.2f", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
+            }
+            if (interface->has_profile) {
+                ImGui::TextDisabled("%s along the line, from its white end", QUANTITY_NAMES[interface->quantity]);
+                const PlotLine line = {distances, profile, profile_count, IM_COL32(230, 232, 238, 255)};
+                drawPlot("distance", &line, 1, 0.0f, (float)length, interface->quantity == QUANTITY_WAVE);
+            }
+        }
+        ImGui::End();
+
+        if (saves_data) {
+            char path[MAX_PATH_LENGTH] = "";
+            bool is_saved = true;
+            for (int i = 0; i < 2; i++) {
+                if (i == 0 ? interface->probe_count == 0 : !interface->has_profile) continue;
+                interfaceCapturePath(interface, i == 0 ? "_probes.csv" : "_profile.csv", path, sizeof(path));
+                FILE* file = fopen(path, "w");
+                is_saved = is_saved && file;
+                if (!file) continue;
+                if (i == 0) {
+                    fprintf(file, "time");
+                    for (int j = 0; j < interface->probe_count; j++) fprintf(file, ",probe %d (%.6g %.6g)", j + 1, interface->probes[j].x, interface->probes[j].y);
+                    fprintf(file, "\n");
+                    for (int j = 0; j < sample_count; j++) {
+                        fprintf(file, "%.7g", times[j]);
+                        for (int k = 0; k < interface->probe_count; k++) {
+                            const float value = values[k * MAX_PROBE_SAMPLES + j];
+                            fprintf(file, isnan(value) ? "," : ",%.7g", value);
+                        }
+                        fprintf(file, "\n");
+                    }
+                } else {
+                    fprintf(file, "distance,x,y,%s\n", QUANTITY_NAMES[interface->quantity]);
+                    for (int j = 0; j < profile_count; j++) {
+                        const double t = (double)j / (profile_count - 1);
+                        fprintf(file, "%.7g,%.7g,%.7g", distances[j], start->x + t * (end->x - start->x), start->y + t * (end->y - start->y));
+                        fprintf(file, isnan(profile[j]) ? ",\n" : ",%.7g\n", profile[j]);
+                    }
+                }
+                is_saved = fclose(file) == 0 && is_saved;
+            }
+            snprintf(interface->saved_message, sizeof(interface->saved_message), is_saved ? "Saved %s" : "Could not save %s", path);
+        }
+        scratch->used = scratch_start;
+    }
+
+    // Images
+    if (wants_image && interface->image_countdown == 0) interface->image_countdown = 3;
+    if (changes_recording && interface->is_recording) {
+        interface->is_recording = false;
+        snprintf(interface->saved_message, sizeof(interface->saved_message), "Saved %d images in %s", interface->recorded_frame_count, interface->recording_path);
+    } else if (changes_recording) {
+        interfaceCapturePath(interface, "_frames", interface->recording_path, sizeof(interface->recording_path));
+        interface->is_recording = mkdir(interface->recording_path, 0777) == 0;
+        interface->recorded_frame_count = 0;
+        interface->saved_message[0] = '\0';
+        if (!interface->is_recording) snprintf(interface->saved_message, sizeof(interface->saved_message), "Could not create %s", interface->recording_path);
+    }
 
     // Changes to the selection
     if (split_position >= 0.0 && interface->selection == SELECTION_SHAPE && scene->curve_count < MAX_CURVES) {
@@ -2474,7 +3036,17 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             }
             scratch->used = scratch_start;
         }
-        if (wants_separate && has_items) {
+        if (wants_walls && interface->selection == SELECTION_SHAPE && scene->shapes[interface->selected_index].form == FORM_GRATING) {
+            SceneItems walls;
+            if (sceneSeparateGrating(scene, interface->selected_index, &walls)) {
+                interface->reference_count = 0; // their indices can be other ones now
+                selectItems(interface, walls);
+            } else {
+                snprintf(interface->file_error, sizeof(interface->file_error), "There is no space to separate them in the scene. It can have %d shapes, and %d copies of all the repeaters.",
+                         MAX_SHAPES, MAX_TOTAL_COPIES);
+                shows_error = true;
+            }
+        } else if (wants_separate && has_items) {
             // One stays, the others are pasted
             Repeater repeater = sceneGetRepeater(scene, items);
             const int place_count = repeaterPlaceCount(&repeater), copies = repeaterCopyCount(&repeater) - 1;
@@ -2673,10 +3245,13 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         ImGui::EndPopup();
     }
 
-    settings->height_scale = interface->height_scale;
+    // The height of the most intense color doesn't depend on the quantity
+    settings->height_scale = interface->height_scale * (interface->quantity == QUANTITY_WAVE ? 1.0f : 0.6f / fmaxf(settings->amplitude_range, 1e-4f));
+    settings->solid_height = interface->solid_height;
+    settings->light_strength = interface->light_enabled ? 1.0f : 0.0f;
     settings->ambient_occlusion_strength = interface->ambient_occlusion_enabled ? 3.0f : 0.0f;
     // What changes in the next frames without more input. Keys and buttons that are held move things
-    interface->is_moving = settings->view_mode == VIEW_MODE_3D && interface->orbit_enabled;
+    interface->is_moving = (settings->view_mode == VIEW_MODE_3D && interface->orbit_enabled) || interface->image_countdown > 0 || interface->is_recording;
     for (int key = ImGuiKey_NamedKey_BEGIN; key < ImGuiKey_NamedKey_END; key++) {
         if (ImGui::IsKeyDown((ImGuiKey)key)) interface->is_moving = true;
     }

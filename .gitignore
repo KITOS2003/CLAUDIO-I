@@ -1,4 +1,5 @@
 build/
+captures/
 # Downloaded and compiled by vendor.sh
 vendor/
 __pycache__/

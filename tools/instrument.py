@@ -32,9 +32,9 @@ capture_outdates = "outdated_frame_count = MAX_FRAMES_IN_FLIGHT; " if "outdated_
 
 if adds_checks:
     a = "void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* window) {\n"
-    u = once(u, a, "static void testInput(Interface*, GLFWwindow*);\nstatic void testInput2(Interface*);\nstatic void testInput3(Interface*);\nstatic void testInput4(Interface*);\nstatic void testInput5(Interface*);\nstatic void testInput6(Interface*);\nstatic void testInput7(Interface*);\nstatic void testInput8(Interface*);\nstatic void testInput9(Interface*);\nstatic void testInput10(Interface*);\nstatic void testInput11(Interface*);\nstatic void testInput12(Interface*);\n" + a)
+    u = once(u, a, "static void testInput(Interface*, GLFWwindow*);\nstatic void testInput2(Interface*);\nstatic void testInput3(Interface*);\nstatic void testInput4(Interface*);\nstatic void testInput5(Interface*);\nstatic void testInput6(Interface*);\nstatic void testInput7(Interface*);\nstatic void testInput8(Interface*);\nstatic void testInput9(Interface*);\nstatic void testInput10(Interface*);\nstatic void testInput11(Interface*);\nstatic void testInput12(Interface*);\nstatic void testInput13(Interface*);\nstatic void testInput14(Interface*);\nstatic void testInput15(Interface*);\n" + a)
     a = "    ImGui_ImplGlfw_NewFrame();\n"
-    u = once(u, a, a + '    if (getenv("T2")) testInput2(interface); else if (getenv("T3")) testInput3(interface); else if (getenv("T4")) testInput4(interface); else if (getenv("T5")) testInput5(interface); else if (getenv("T6")) testInput6(interface); else if (getenv("T7")) testInput7(interface); else if (getenv("T8")) testInput8(interface); else if (getenv("T9")) testInput9(interface); else if (getenv("T10")) testInput10(interface); else if (getenv("T11")) testInput11(interface); else if (getenv("T12")) testInput12(interface); else testInput(interface, window);\n')
+    u = once(u, a, a + '    if (getenv("T2")) testInput2(interface); else if (getenv("T3")) testInput3(interface); else if (getenv("T4")) testInput4(interface); else if (getenv("T5")) testInput5(interface); else if (getenv("T6")) testInput6(interface); else if (getenv("T7")) testInput7(interface); else if (getenv("T8")) testInput8(interface); else if (getenv("T9")) testInput9(interface); else if (getenv("T10")) testInput10(interface); else if (getenv("T11")) testInput11(interface); else if (getenv("T12")) testInput12(interface); else if (getenv("T13")) testInput13(interface); else if (getenv("T14")) testInput14(interface); else if (getenv("T15")) testInput15(interface); else testInput(interface, window);\n')
     u = "#include <stdlib.h>\n" + u + "\n" + read(tools + "/editor_checks.inc")
     write("renderer.cpp", r); write("interface.cpp", u); write("main.cpp", m)
     sys.exit()
@@ -76,6 +76,20 @@ r=r.replace('                levels[row + 1][column + 1] = (uint8_t)level;','   
 r=once(r,'    // Transition the attachments, discarding','    vkCmdWriteTimestamp2(commands, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, gpu_queries, renderer->frame_index * 4 + 3);\n    // Transition the attachments, discarding')
 r = "#include <stdlib.h>\n#include <unistd.h>\n" + r
 
+# The capture and what is shown. Older versions only had waves
+visualization = quantities = ""
+advance = "while (simulation->time < until) simulationAdvance(simulation, pool, interface->thread_count, simulation->time_step, 50, INFINITY);"
+if "simulationWriteQuantity" in m:
+    visualization = r'''            if (getenv("PALETTE")) interface->settings.palette = atoi(getenv("PALETTE"));
+            if (getenv("MEASURES") && frame == 0) { interface->probe_count = 2; interface->probes[0] = {-0.3, 0.2}; interface->probes[1] = {0.2, -0.6}; interface->has_profile = true; interface->profile_ends[0] = {-0.9, 0.6}; interface->profile_ends[1] = {0.9, -0.1}; }
+            if (getenv("PROFILE") && frame == 0) { Vector2* ends = interface->profile_ends; interface->has_profile = sscanf(getenv("PROFILE"), "%lf,%lf,%lf,%lf", &ends[0].x, &ends[0].y, &ends[1].x, &ends[1].y) == 4; }
+            if (getenv("BOOST")) interface->weak_wave_boost = atof(getenv("BOOST"));
+            if (getenv("AUTOMATIC")) interface->automatic_range = true;
+'''
+    quantities = r'''          { static bool is_set; if (getenv("QUANTITY") && !is_set) { is_set = true; interface->quantity = (Quantity)atoi(getenv("QUANTITY")); interface->automatic_range = true; interface->settings.amplitude_range = 0; } }
+'''
+    advance = r'''while (simulation->time < until) { simulationAdvance(simulation, pool, interface->thread_count, simulation->time_step, getenv("QUANTITY") || getenv("MEASURES") ? 6 : 50, INFINITY); interfaceSampleProbes(interface); static float weight_start = simulation->time, last = simulation->time; if (getenv("QUANTITY")) { simulationWriteQuantity(simulation, pool, interface->thread_count, interface->quantity, averages, fminf(1.0f, last > weight_start ? (simulation->time - last) / fminf(simulation->time - weight_start, 1.0f) : 1.0f), renderer->frames[0].amplitudes, interface->settings.grid_size, SOLID_AMPLITUDE); last = average_last_time = simulation->time; } }'''
+
 # Main loop: time of each part of the frame. See frame_times.sh for the variables
 i = m.index("\n", m.rindex("#include")) + 1
 m = m[:i] + '''#include <time.h>
@@ -92,24 +106,26 @@ m = once(m, "        glfwPollEvents();\n", '''        { static double start = no
           if (getenv("CAMERA")) { interface->orbit_enabled = false; sscanf(getenv("CAMERA"), "%f,%f,%f,%f,%f", &c->position.x, &c->position.y, &c->position.z, &c->yaw, &c->pitch); }
           if (getenv("ZOOM")) sscanf(getenv("ZOOM"), "%f,%f,%f", &view->zoom, &view->center_x, &view->center_y);
           if (getenv("PAUSE")) interface->is_paused = true;
-          if (pace) { double t = nowS(); if (t < next) { struct timespec z = {0, (long)((next - t) * 1e9)}; nanosleep(&z, nullptr); next += pace; } else next = t - fmod(t - next, pace) + pace; }
+QUANTITIES          if (pace) { double t = nowS(); if (t < next) { struct timespec z = {0, (long)((next - t) * 1e9)}; nanosleep(&z, nullptr); next += pace; } else next = t - fmod(t - next, pace) + pace; }
           PART(6) frames_total++; }
         glfwPollEvents();
         PART(0)
-''')
+'''.replace("QUANTITIES", quantities))
 m = once(m, "        pool->pins_threads = interface->pins_threads;\n", "        pool->pins_threads = interface->pins_threads;\n        PART(1)\n")
 m = once(m, "                pending_time -= wanted_steps", "                steps_total += step_count;\n                pending_time -= wanted_steps")
 m = once(m, "        float* amplitudes = rendererBeginFrame(renderer);\n", '''        { static const char* path = getenv("CAPTURE"); static int frame; if (path) {
             double until = atof(getenv("UNTIL")); interface->is_paused = true; interface->orbit_enabled = false;
-            if (getenv("SELECT")) { bool all = !strcmp(getenv("SELECT"), "all"); interface->selection = all ? SELECTION_GROUP : SELECTION_SHAPE; interface->selected_index = all ? 0 : atoi(getenv("SELECT")); interface->group = {~0ull >> (64 - interface->scene->shape_count), 0}; }
+VISUALIZATION            if (getenv("SELECT")) { bool all = !strcmp(getenv("SELECT"), "all"); interface->selection = all ? SELECTION_GROUP : SELECTION_SHAPE; interface->selected_index = all ? 0 : atoi(getenv("SELECT")); interface->group = {~0ull >> (64 - interface->scene->shape_count), 0}; }
             if (getenv("REFERENCES")) { int first, second; int count = sscanf(getenv("REFERENCES"), "%d,%d", &first, &second); interface->references[0] = {1ull << first, 0}; if (count == 2) interface->references[1] = {1ull << second, 0}; interface->reference_count = count;
                 interface->aligned_items = {1ull << interface->selected_index, 0}; interface->aligned_shape_count = interface->scene->shape_count; interface->aligned_pulse_count = interface->scene->pulse_count; }
             float menu_x, menu_y; bool has_menu = getenv("MENU") && sscanf(getenv("MENU"), "%f,%f", &menu_x, &menu_y) == 2; ImGuiIO* io = &ImGui::GetIO();
             if (has_menu && frame == 2) io->AddMousePosEvent(menu_x, menu_y); if (has_menu && frame == 4) io->AddMouseButtonEvent(1, true); if (has_menu && frame == 6) io->AddMouseButtonEvent(1, false);
-            if (++frame == (has_menu ? 14 : 3)) { while (simulation->time < until) simulationAdvance(simulation, pool, interface->thread_count, simulation->time_step, 50, INFINITY); capture_now = true; capture_path = path; OUTDATES} } }
+            ++frame; if (frame == 2) { ADVANCE OUTDATES} // the interface of the next frames shows the result
+            if (frame == (has_menu ? 14 : 5)) { capture_now = true; capture_path = path; OUTDATES} } }
         PART(2)
         float* amplitudes = rendererBeginFrame(renderer);
         PART(3)
-'''.replace("OUTDATES", capture_outdates))
-m = once(m, "        rendererEndFrame(renderer, &interface->settings);\n", "        PART(4)\n        rendererEndFrame(renderer, &interface->settings);\n        PART(5)\n")
+'''.replace("OUTDATES", capture_outdates).replace("VISUALIZATION", visualization).replace("ADVANCE", advance))
+end_frame = "        rendererEndFrame(renderer, &interface->settings, captures ? &image : nullptr);\n" if "CapturedImage" in m else "        rendererEndFrame(renderer, &interface->settings);\n"
+m = once(m, end_frame, "        PART(4)\n" + end_frame + "        PART(5)\n")
 write("renderer.cpp", r); write("interface.cpp", u); write("main.cpp", m)

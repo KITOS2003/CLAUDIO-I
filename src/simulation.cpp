@@ -61,7 +61,7 @@ size_t simulationArenaSize(int cells_per_side, int max_thread_count) {
     size_t cells = (size_t)(cells_per_side + 2) * (cells_per_side + 2);
     size_t row_buffers = (size_t)max_thread_count * 2 * (BUFFERED_STAGES * START_RING_ROWS + 1) * (cells_per_side + 32) * sizeof(Real);
     row_buffers += (size_t)(cells_per_side + 2 + 2 * MAX_STAGES * max_thread_count) * BLOCK_EDGE_STRIDE * sizeof(Real);
-    return row_buffers + cells * (4 * sizeof(Real) + sizeof(double) + 2 + sizeof(IrregularCell) + sizeof(RegularRun) + sizeof(CellRun) + sizeof(BoundarySource)
+    return row_buffers + cells * (4 * sizeof(Real) + sizeof(double) + 2 + sizeof(IrregularCell) + sizeof(RegularRun) + sizeof(CellRun) + sizeof(BoundarySource) + sizeof(BoundaryPoint)
         + BEAM_VALUES_PER_CELL * sizeof(Real)) + cells / CELLS_PER_BEAM_RUN * sizeof(BeamRun) + 1024 * 1024;
 }
 
@@ -783,6 +783,34 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
         simulation->beam_runs = memoryArenaPushArray<BeamRun>(arena, run_count);
         simulation->beam_values = memoryArenaPushArrayUncleared<Real>(arena, value_count);
     }
+
+    for (int pass = 0; pass < 2; pass++) {
+        simulation->boundary_point_count = 0;
+        for (int row = 1; row <= n; row++) {
+            for (int cell = row * stride + 1; cell <= row * stride + n; cell++) {
+                // The normals are as long as their fragments
+                Vector2 normal = {}, position = {};
+                double length_sum = 0.0;
+                for (int i = cells->first_fragment[cell]; i >= 0; i = cells->fragments[i].next) {
+                    const BoundaryFragment* fragment = &cells->fragments[i];
+                    const double length = hypot(fragment->normal.x, fragment->normal.y);
+                    if (length == 0.0 || fragment->weight_sum == 0.0) continue;
+                    normal = {normal.x + fragment->normal.x, normal.y + fragment->normal.y};
+                    position = {position.x + length * fragment->position_sum.x / fragment->weight_sum, position.y + length * fragment->position_sum.y / fragment->weight_sum};
+                    length_sum += length;
+                }
+                // The sides of something thin cancel each other
+                const double norm = hypot(normal.x, normal.y);
+                if (norm < 0.05 || norm < 0.5 * length_sum) continue;
+                if (pass == 1) {
+                    const double distance = fmin(fmax((normal.x * position.x + normal.y * position.y) / (norm * length_sum), -0.7), 0.7);
+                    simulation->boundary_points[simulation->boundary_point_count] = {cell, (float)(normal.x / norm * distance), (float)(normal.y / norm * distance)};
+                }
+                simulation->boundary_point_count++;
+            }
+        }
+        if (pass == 0) simulation->boundary_points = memoryArenaPushArrayUncleared<BoundaryPoint>(arena, simulation->boundary_point_count);
+    }
     scratch->used = scratch_start;
     return true;
 }
@@ -1252,4 +1280,146 @@ float simulationWriteVertices(const Simulation* simulation, ThreadPool* pool, in
     float max_amplitude = 0.0f;
     for (float amplitude : task.max_amplitudes) max_amplitude = fmaxf(max_amplitude, amplitude);
     return max_amplitude;
+}
+
+struct WriteQuantityTask {
+    const Simulation* simulation;
+    Quantity quantity;
+    float* averages;
+    float average_weight;
+    float* vertices;
+    int vertices_per_side;
+    float solid_value;
+    float max_values[MAX_THREADS];
+};
+
+static void writeQuantityTask(ThreadPool*, int thread_index, int thread_count, void* data) {
+    WriteQuantityTask* task = (WriteQuantityTask*)data;
+    const Simulation* simulation = task->simulation;
+    const int vertices_per_side = task->vertices_per_side, n = simulation->cells_per_side, stride = simulation->stride;
+    const int cells_per_vertex = n / vertices_per_side;
+    const int first_row = vertices_per_side * thread_index / thread_count, last_row = vertices_per_side * (thread_index + 1) / thread_count;
+    float max_value = 0.0f;
+    float sums[MAX_CELLS_PER_SIDE], values[MAX_CELLS_PER_SIDE + 2];
+    int counts[MAX_CELLS_PER_SIDE]; // the stack of the threads is small, see threadPoolInitialize
+    for (int row = first_row; row < last_row; row++) {
+        memset(sums, 0, vertices_per_side * sizeof(float));
+        memset(counts, 0, vertices_per_side * sizeof(int));
+        for (int grid_row = row * cells_per_vertex + 1; grid_row <= (row + 1) * cells_per_vertex; grid_row++) {
+            const int first_cell = grid_row * stride;
+            const Real* u = simulation->fields.displacement + first_cell;
+            if (task->quantity == QUANTITY_ENERGY) {
+                // Half of the energy of each flux belongs to each of its two cells. What is
+                // stored in the boundaries is not included
+                const Real* v = simulation->fields.velocity + first_cell;
+                const double* mass = simulation->mass + first_cell;
+                const int lower_row = simulation->is_periodic[1] && grid_row == 1 ? n : grid_row - 1;
+                const int upper_row = simulation->is_periodic[1] && grid_row == n ? 1 : grid_row + 1;
+                const Real* below = simulation->fields.displacement + lower_row * stride;
+                const Real* above = simulation->fields.displacement + upper_row * stride;
+                const int before_first = simulation->is_periodic[0] ? n : 0, after_last = simulation->is_periodic[0] ? 1 : n + 1;
+                for (int j = simulation->row_first_run[grid_row]; j < simulation->row_first_run[grid_row + 1]; j++) {
+                    const RegularRun* run = &simulation->regular_runs[j];
+                    const int first = run->first_cell - first_cell;
+                    const float density = (float)mass[first], coefficient = 0.5f * (float)run->coefficient;
+                    const int last = first + run->cell_count - 1;
+                    for (int i = first; i <= last; i++) {
+                        const float left = (float)(u[i - 1] - u[i]), right = (float)(u[i + 1] - u[i]);
+                        const float bottom = (float)(below[i] - u[i]), top = (float)(above[i] - u[i]), velocity = (float)v[i];
+                        values[i] = 0.5f * density * (velocity * velocity + coefficient * (left * left + right * right + bottom * bottom + top * top));
+                    }
+                    // The ones with a neighbor at the other side of the domain
+                    const int edge_cells[2] = {1, n}, neighbors_across[2] = {n, 1};
+                    for (int k = 0; k < 2 && simulation->is_periodic[0]; k++) {
+                        const int i = edge_cells[k];
+                        if (i < first || i > last) continue;
+                        const int inner = k == 0 ? i + 1 : i - 1;
+                        const float side = (float)(u[neighbors_across[k]] - u[i]), other_side = (float)(u[inner] - u[i]);
+                        const float bottom = (float)(below[i] - u[i]), top = (float)(above[i] - u[i]), velocity = (float)v[i];
+                        values[i] = 0.5f * density * (velocity * velocity + coefficient * (side * side + other_side * other_side + bottom * bottom + top * top));
+                    }
+                }
+                for (int j = simulation->row_first_irregular[grid_row]; j < simulation->row_first_irregular[grid_row + 1]; j++) {
+                    const IrregularCell* irregular = &simulation->irregular_cells[j];
+                    const int i = irregular->cell - first_cell;
+                    const int left = i > 1 ? i - 1 : before_first, right = i < n ? i + 1 : after_last;
+                    const Real neighbors[4] = {u[left], u[right], below[i], above[i]};
+                    const Real corners[4] = {below[left], below[right], above[left], above[right]};
+                    double sum = 0.0;
+                    for (int k = 0; k < 4; k++) {
+                        const double difference = neighbors[k] - u[i], corner_difference = corners[k] - u[i];
+                        sum += irregular->neighbor_coefficients[k] * difference * difference + irregular->corner_coefficients[k] * corner_difference * corner_difference;
+                    }
+                    // The mass of a cut cell is not its density, the one of a neighbor is closer.
+                    // Dividing also the fluxes by the mass would give huge values in tiny cells
+                    double density = mass[i];
+                    const int neighbor_cells[4] = {i - 1, i + 1, i - stride, i + stride};
+                    for (int neighbor : neighbor_cells) density = fmax(density, simulation->mass[first_cell + neighbor]);
+                    values[i] = (float)fmax(0.5 * density * v[i] * v[i] + 0.25 * mass[i] * sum, 0.0);
+                }
+            }
+            const uint8_t* has_fluid = simulation->has_fluid + first_cell;
+            const uint8_t* center_is_solid = simulation->center_is_solid + first_cell;
+            for (int column = 0, i = 1; column < vertices_per_side; column++) {
+                for (int j = 0; j < cells_per_vertex; j++, i++) {
+                    if (!has_fluid[i] || center_is_solid[i]) continue;
+                    sums[column] += task->quantity == QUANTITY_ENERGY ? values[i] : (float)(u[i] * u[i]);
+                    counts[column]++;
+                }
+            }
+        }
+        float* averages = task->averages + (size_t)row * vertices_per_side;
+        float* vertices = task->vertices + (size_t)row * vertices_per_side;
+        for (int column = 0; column < vertices_per_side; column++) {
+            float value = task->solid_value;
+            if (2 * counts[column] >= cells_per_vertex * cells_per_vertex) {
+                value = sums[column] / (float)counts[column];
+                if (task->quantity == QUANTITY_ENERGY) {
+                    averages[column] = value;
+                } else {
+                    if (task->average_weight < 1.0f) value = averages[column] + task->average_weight * (value - averages[column]);
+                    averages[column] = value;
+                    value = task->quantity == QUANTITY_INTENSITY ? 2.0f * value : sqrtf(2.0f * value);
+                }
+                max_value = value > max_value ? value : max_value;
+            }
+            vertices[column] = value;
+        }
+    }
+    task->max_values[thread_index] = max_value;
+}
+
+float simulationWriteQuantity(const Simulation* simulation, ThreadPool* pool, int thread_count, Quantity quantity, float* averages, float average_weight,
+                              float* vertices, int vertices_per_side, float solid_value) {
+    WriteQuantityTask task = {simulation, quantity, averages, average_weight, vertices, vertices_per_side, solid_value, {}};
+    threadPoolRun(pool, thread_count, writeQuantityTask, &task);
+    float max_value = 0.0f;
+    for (float value : task.max_values) max_value = fmaxf(max_value, value);
+    return max_value;
+}
+
+int simulationBoundaryVertices(const Simulation* simulation, MemoryArena* scratch, int vertices_per_side, int* vertices, Vector2* offsets) {
+    const size_t scratch_start = scratch->used;
+    const int cells_per_vertex = simulation->cells_per_side / vertices_per_side;
+    int* positions = memoryArenaPushArray<int>(scratch, (size_t)vertices_per_side * vertices_per_side); // in the result, plus 1
+    int* counts = memoryArenaPushArrayUncleared<int>(scratch, simulation->boundary_point_count);
+    int vertex_count = 0;
+    for (int i = 0; i < simulation->boundary_point_count; i++) {
+        const BoundaryPoint* point = &simulation->boundary_points[i];
+        const int column = point->cell % simulation->stride - 1, row = point->cell / simulation->stride - 1;
+        const int vertex = row / cells_per_vertex * vertices_per_side + column / cells_per_vertex;
+        if (positions[vertex] == 0) {
+            vertices[vertex_count] = vertex;
+            offsets[vertex_count] = {};
+            counts[vertex_count] = 0;
+            positions[vertex] = ++vertex_count;
+        }
+        const int position = positions[vertex] - 1;
+        offsets[position].x += (column % cells_per_vertex + 0.5 + point->x) / cells_per_vertex - 0.5;
+        offsets[position].y += (row % cells_per_vertex + 0.5 + point->y) / cells_per_vertex - 0.5;
+        counts[position]++;
+    }
+    for (int i = 0; i < vertex_count; i++) offsets[i] = {offsets[i].x / counts[i], offsets[i].y / counts[i]};
+    scratch->used = scratch_start;
+    return vertex_count;
 }

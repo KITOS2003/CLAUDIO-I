@@ -57,12 +57,12 @@ static void testInput(Interface* i, GLFWwindow*) {
     if (f == 144) s->damping = 0.5; CHORD(147, ImGuiKey_Q, false)
     if (f == 151) { expect(!i->should_quit && ImGui::IsPopupOpen("Unsaved changes", ImGuiPopupFlags_AnyPopup), "quitting with changes asks first"); }
     TAP(152, ImGuiKey_Escape) if (f == 156) expect(!i->should_quit && i->pending_action == FILE_ACTION_NONE && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup), "Esc cancels");
-    CHORD(157, ImGuiKey_O, false) if (f == 161) { expect(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup) && i->files->count == 9, "open dialog lists the scenes"); } TAP(162, ImGuiKey_Escape)
+    CHORD(157, ImGuiKey_O, false) if (f == 161) { expect(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup) && i->files->count == 11, "open dialog lists the scenes"); } TAP(162, ImGuiKey_Escape)
     if (f == 166) { memcpy(i->saved_scene, s, sizeof(Scene)); } TAP(167, ImGuiKey_N) if (f == 171) expect(strstr(i->path, "/scenes/") != nullptr, "N opens the next scene");
     if (f == 172) { i->settings.grid_size = 256; i->cells_per_vertex = 2; i->should_restart = true; } if (f == 176) expect(i->status.cells_per_side == 512, "the resolution can change while running");
     CHORD(178, ImGuiKey_N, false) if (f == 182) expect(s->shape_count == 0 && !i->path[0] && i->status.is_valid && i->is_editing, "new scene");
     // buttons of the toolbar, by position, and a click in the view for each
-    if (f >= 184 && f < 184 + 96) { int k = (f - 184) / 16, r = (f - 184) % 16; static const float xs[6] = {160, 242, 331, 417, 484, 629}; if (r == 0) io->AddMousePosEvent(i->settings.viewport_x / io->DisplayFramebufferScale.x + xs[k], i->settings.viewport_y / io->DisplayFramebufferScale.y - 23); if (r == 2 || r == 10) DOWN; if (r == 4 || r == 12) UP;
+    if (f >= 184 && f < 184 + 96) { int k = (f - 184) / 16, r = (f - 184) % 16; static const float xs[6] = {147, 215, 296, 370, 432, 630}; if (r == 0) io->AddMousePosEvent(i->settings.viewport_x / io->DisplayFramebufferScale.x + xs[k], i->settings.viewport_y / io->DisplayFramebufferScale.y - 23); if (r == 2 || r == 10) DOWN; if (r == 4 || r == 12) UP;
         if (r == 7) { expect(i->tool == (k == 5 ? TOOL_PULSE : TOOL_CIRCLE + k), "toolbar button chooses the tool"); expect(s->shape_count + s->pulse_count == k, "and adds nothing yet"); }
         if (r == 8) MOVE(-0.6 + 0.25 * k, 0.4 - 0.2 * k); if (r == 15) expect(s->shape_count + s->pulse_count == k + 1 && i->tool == TOOL_SELECT, "a click in the view places it"); }
     if (f == 282) { printf("       %d shapes, %d pulses\n", s->shape_count, s->pulse_count); expect(s->shape_count == 5 && s->pulse_count == 1, "toolbar tools add shapes"); expect(!i->status.error[0], "the new shapes are valid");
@@ -409,7 +409,7 @@ static void testInput11(Interface* i) {
     ImGuiIO* io = &ImGui::GetIO(); Scene* s = i->scene; static int frame, n; int f = ++frame; char error[256]; i->guides_enabled = false;
     static ImVec2 menu; Biconvex b = {}; const bool is_lens = s->shape_count && s->shapes[0].form == FORM_BICONVEX && sceneIsBiconvex(s, 0) && s->shapes[0].type == SHAPE_LENS; if (is_lens) b = sceneGetBiconvex(s, 0);
     if (f == 5) { i->is_editing = true; s->shape_count = s->curve_count = s->pulse_count = 0; }
-    if (f == 6) io->AddMousePosEvent(i->settings.viewport_x / io->DisplayFramebufferScale.x + 555, i->settings.viewport_y / io->DisplayFramebufferScale.y - 23); if (f == 8) DOWN; if (f == 10) UP; if (f == 13) expect(i->tool == TOOL_LENS, "its button");
+    if (f == 6) io->AddMousePosEvent(i->settings.viewport_x / io->DisplayFramebufferScale.x + 495, i->settings.viewport_y / io->DisplayFramebufferScale.y - 23); if (f == 8) DOWN; if (f == 10) UP; if (f == 13) expect(i->tool == TOOL_LENS, "its button");
     DRAGFROM(14, -0.5, 0.6, -0.2, -0.4) if (f == 27) { expect(is_lens && NEAR(b.height, 1.0) && NEAR(b.thickness, 0.3) && NEAR(b.center.x, -0.35) && b.rotation == 0, "a lens from corner to corner"); expect(i->status.is_valid && !i->status.error[0] && fabs(s->wave_speed / s->shapes[0].wave_speed - 1.5) < 1e-12, "it is simulated, with index 1.5"); n = i->history_count; }
     DRAGFROM(28, -0.35, 0.6, -0.3, 0.5) if (f == 40) expect(is_lens && NEAR(b.height, 0.8) && NEAR(b.thickness, 0.3) && NEAR(b.center.y, 0.1) && NEAR(b.center.x, -0.35), "its ends change the height");
     DRAGFROM(41, -0.2, 0.1, -0.15, 0.3) if (f == 53) expect(is_lens && NEAR(b.thickness, 0.4) && NEAR(b.height, 0.8), "its sides change the thickness");
@@ -476,4 +476,73 @@ static void testInput12(Interface* i) {
     if (f == 180) { n = repeaterCopyCount(&r); i->settings.top_down_view = {0, -0.6f, 1}; } RIGHTCLICK(181, c[0], c[1]) CLICKMENU(189, 9) if (f == 198) expect(s->shape_count == n && r.count == 1 && i->selection == SELECTION_GROUP && IS_SIMULATED, "separated, without the empty places"); CHORD(199, ImGuiKey_Z, false)
     if (f == 204) { expect(s->shape_count == 1 && r.pattern == PATTERN_HONEYCOMB, "undo joins them"); i->selection = SELECTION_SHAPE; i->selected_index = 0; }
     COMBO(206, 0) if (f == 221) { expect(r.row_count <= 1 && r.pattern == PATTERN_GRID && r.count == 4 && IS_SIMULATED, "and a line again"); printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
+}
+
+// Measures and images of the view
+static bool saved(Interface* i, const char* suffix) { const char* m = i->saved_message; size_t a = strlen(m), b = strlen(suffix); return !strncmp(m, "Saved /", 7) && a > b && !strcmp(m + a - b, suffix) && access(m + 6, F_OK) == 0; }
+static void testInput13(Interface* i) {
+    ImGuiIO* io = &ImGui::GetIO(); static int frame; int f = ++frame; ProbeSamples* p = i->probe_samples; const Simulation* s = i->simulation;
+    #define PRESS(start, k) if (f == start) KEY(k, true); if (f == start + 2) KEY(k, false);
+    if (f == 1) { i->is_editing = false; }
+    PRESS(4, ImGuiKey_C) if (f == 8) expect(i->settings.palette == 1, "C changes the palette");
+    // probes
+    if (f == 10) { i->measure_tool = MEASURE_PROBE; MOVE(-0.5, 0.1); } if (f == 12) DOWN; if (f == 14) UP;
+    if (f == 40) { expect(i->probe_count == 1 && fabs(i->probes[0].x + 0.5) < 0.005 && i->measure_tool == MEASURE_NONE, "a click places a probe"); expect(p->count > 5, "it is sampled");
+        int last = (p->count - 1) % MAX_PROBE_SAMPLES; expect(p->times[last] == (float)s->time && p->values[0][last] == shownValue(i, QUANTITY_WAVE, i->probes[0].x, i->probes[0].y) && isnan(p->values[1][last]), "with the waves in its place");
+        MOVE(-0.5, 0.1); } if (f == 42) DOWN; if (f == 44) MOVE(-0.4, 0.2); if (f == 46) MOVE(-0.3, 0.2); if (f == 48) UP;
+    if (f == 50) { expect(fabs(i->probes[0].x + 0.3) < 0.005 && i->settings.top_down_view.center_x == 0, "it can be dragged, and the view doesn't move"); expect(isnan(p->values[0][0]), "what it measured before is forgotten"); }
+    if (f == 51) { i->measure_tool = MEASURE_PROBE; } PRESS(52, ImGuiKey_Escape) if (f == 56) expect(i->measure_tool == MEASURE_NONE && !i->should_quit, "Esc cancels the tool");
+    // profile
+    if (f == 58) { i->measure_tool = MEASURE_PROFILE; MOVE(-0.6, 0.7); } if (f == 60) DOWN; if (f == 62) MOVE(0.1, 0.7); if (f == 64) MOVE(0.4, 0.7); if (f == 66) UP;
+    if (f == 68) expect(i->has_profile && fabs(i->profile_ends[0].x + 0.6) < 0.005 && fabs(i->profile_ends[1].x - 0.4) < 0.005, "a drag places a profile");
+    // quantities
+    PRESS(70, ImGuiKey_V) if (f == 90) { expect(i->quantity == QUANTITY_AVERAGE_AMPLITUDE && i->automatic_range, "V changes what is shown"); float highest = 0; for (int k = 0; k < 128 * 128; k++) highest = fmaxf(highest, isnan(shownValue(i, i->quantity, (k % 128 + 0.5) / 64 - 1, (k / 128 + 0.5) / 64 - 1)) ? 0 : shownValue(i, i->quantity, (k % 128 + 0.5) / 64 - 1, (k / 128 + 0.5) / 64 - 1));
+        expect(highest == i->settings.max_amplitude && highest > 0 && i->settings.amplitude_range >= highest, "the automatic range follows the maximum"); }
+    PRESS(91, ImGuiKey_V) PRESS(95, ImGuiKey_V) PRESS(99, ImGuiKey_V) if (f == 104) expect(i->quantity == QUANTITY_WAVE && i->settings.amplitude_range == 0.6f && !i->automatic_range, "each quantity keeps its range");
+    // images
+    PRESS(106, ImGuiKey_P) if (f == 116) { expect(saved(i, ".png"), "P saves an image"); rename(i->saved_message + 6, "build/tools/checks.png"); }
+    if (f == 118) { ImVec2 b = ImVec2(20, 10); io->AddMousePosEvent(b.x, b.y); } if (f == 120) DOWN; if (f == 122) UP;
+    if (f == 126) { ImGuiWindow* menu = nullptr; for (ImGuiPopupData& d : ImGui::GetCurrentContext()->OpenPopupStack) menu = d.Window; expect(menu, "the File menu opens"); if (menu) io->AddMousePosEvent(menu->Pos.x + 40, menu->Pos.y + menu->Size.y - 48); } if (f == 128) DOWN; if (f == 130) UP;
+    static double recording_start; static int recorded_start; if (f == 134) { expect(i->is_recording, "recording starts"); recording_start = s->time; recorded_start = i->recorded_frame_count; }
+    if (f == 164) { double frames = i->recorded_frame_count - recorded_start; expect(frames == 30 && fabs(s->time - recording_start - frames / 60 * i->simulation_speed) < 2 * s->time_step, "with the same time between images");
+        i->is_recording = false; char path[MAX_PATH_LENGTH + 32]; bool all = true; for (int k = 0; k < i->recorded_frame_count; k++) { snprintf(path, sizeof(path), "%s/%05d.png", i->recording_path, k); all = remove(path) == 0 && all; } expect(all && rmdir(i->recording_path) == 0, "all of them are saved"); }
+    if (f == 166) { printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
+}
+
+// T14: gratings
+static void testInput14(Interface* i) {
+    ImGuiIO* io = &ImGui::GetIO(); Scene* s = i->scene; static int frame, n; int f = ++frame; char error[256]; i->guides_enabled = false;
+    static ImVec2 menu; Grating g = {}; const bool is_grating = s->shape_count && s->shapes[0].form == FORM_GRATING && sceneValidate(s, error, sizeof(error)); if (is_grating) g = sceneGetGrating(s, 0);
+    #define IS_GRATING(slits, width, distance, total, depth) (is_grating && g.slit_count == (slits) && NEAR(g.slit_width, width) && NEAR(g.spacing, distance) && NEAR(g.length, total) && fabs(g.thickness - (depth)) < 0.01 && fabs(g.rotation) < 1e-9 && NEAR(g.center.y, 0.0))
+    if (f == 5) { i->is_editing = true; s->shape_count = s->curve_count = s->pulse_count = 0; }
+    if (f == 6) io->AddMousePosEvent(i->settings.viewport_x / io->DisplayFramebufferScale.x + 562, i->settings.viewport_y / io->DisplayFramebufferScale.y - 23); if (f == 8) DOWN; if (f == 10) UP; if (f == 13) expect(i->tool == TOOL_GRATING, "its button");
+    DRAGFROM(14, -0.5, -0.6, -0.5, 0.6) if (f == 26) { expect(IS_GRATING(3, 0.05, 0.15, 1.2, 0.04) && NEAR(g.center.x, -0.5) && i->selection == SELECTION_SHAPE, "a new grating, from end to end"); n = i->history_count; }
+    DRAGFROM(27, -0.5, 0.6, -0.5, 0.8) if (f == 39) { expect(IS_GRATING(3, 0.05, 0.15, 1.6, 0.04), "its ends change the length"); expect(i->history_count == n + 1, "in one change"); }
+    DRAGFROM(40, -0.5, -0.175, -0.5, -0.19) if (f == 52) expect(IS_GRATING(3, 0.08, 0.15, 1.6, 0.04), "the first slit changes the width of all");
+    DRAGFROM(53, -0.5, 0.15, -0.5, 0.2) if (f == 65) expect(IS_GRATING(3, 0.08, 0.2, 1.6, 0.04), "the last one changes the spacing");
+    DRAGFROM(66, -0.48, 0.52, -0.45, 0.52) if (f == 78) expect(IS_GRATING(3, 0.08, 0.2, 1.6, 0.1), "its sides change the thickness");
+    DRAGFROM(79, -0.5, 0.0, 0.0, 0.0) if (f == 91) expect(IS_GRATING(3, 0.08, 0.2, 1.6, 0.1) && NEAR(g.center.x, 0.0), "the center moves it");
+    // the number of slits in the panel
+    TYPE8(92, 329, "1") if (f == 106) expect(is_grating && g.slit_count == 1 && NEAR(g.slit_width, 0.08) && NEAR(g.length, 1.6) && s->curve_count == 8 && i->status.is_valid && !i->status.error[0], "a single slit");
+    TYPE8(107, 329, "2") if (f == 121) expect(IS_GRATING(2, 0.08, 0.2, 1.6, 0.1), "two have the spacing of before");
+    TYPE8(122, 329, "999") if (f == 136) { printf("       %d slits\n", g.slit_count); expect(IS_GRATING(8, 0.08, 0.2, 1.6, 0.1) && !i->status.error[0], "only the ones that fit"); }
+    if (f == 137) MOVE(0.05, 0.4); if (f == 139) DOWN; if (f == 140) UP; if (f == 142) DOWN; if (f == 143) UP; if (f == 147) expect(IS_GRATING(8, 0.08, 0.2, 1.6, 0.1), "a double click doesn't break it");
+    // copy, and turn into a lens and back
+    CHORD(148, ImGuiKey_D, false) if (f == 152) { expect(s->shape_count == 2 && sceneIsGrating(s, 1) && s->shapes[1].form == FORM_GRATING && s->shapes[1].first_curve == 36, "its copy is another grating"); } CHORD(153, ImGuiKey_Z, false) if (f == 157) { expect(s->shape_count == 1, "undone"); }
+    RIGHTCLICK(158, 0.05, 0.4) CLICKMENU(166, 6) if (f == 176) expect(IS_GRATING(8, 0.08, 0.2, 1.6, 0.1) && s->shapes[0].type == SHAPE_LENS && !i->status.error[0], "a grating of lenses");
+    RIGHTCLICK(177, 0.05, 0.4) CLICKMENU(185, 6) if (f == 195) expect(is_grating && s->shapes[0].type == SHAPE_OBSTACLE, "and of walls again");
+    RIGHTCLICK(196, 0.05, 0.4) CLICKMENU(204, 7) if (f == 214) { bool all = s->shape_count == 9; for (int k = 0; k < s->shape_count; k++) all = all && s->shapes[k].form == FORM_RECTANGLE; expect(all && i->selection == SELECTION_GROUP && __builtin_popcountll(i->group.shapes) == 9 && sceneValidate(s, error, sizeof(error)) && !i->status.error[0], "separate walls"); }
+    CHORD(215, ImGuiKey_Z, false) if (f == 219) { expect(IS_GRATING(8, 0.08, 0.2, 1.6, 0.1) && s->shape_count == 1, "that can be undone"); printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
+}
+
+// T15: the first measure, that opens the window of the plots
+static void testInput15(Interface* i) {
+    ImGuiIO* io = &ImGui::GetIO(); static int frame; int f = ++frame;
+    if (f == 1) i->is_editing = false;
+    for (int start = 10; start <= 40; start += 30) { // again after closing it
+        if (f == start) i->measure_tool = MEASURE_PROFILE; DRAGFROM(start, -0.6, 0.7, 0.4, 0.5)
+        if (f == start + 14) { expect(i->has_profile && NEAR(i->profile_ends[0].x, -0.6) && NEAR(i->profile_ends[1].x, 0.4) && NEAR(i->profile_ends[1].y, 0.5), "a profile without probes"); i->has_profile = false; }
+    }
+    if (f == 70) i->measure_tool = MEASURE_PROBE; DRAGFROM(70, -0.6, 0.7, 0.4, 0.5)
+    if (f == 84) { expect(i->probe_count == 1 && NEAR(i->probes[0].x, 0.4) && NEAR(i->probes[0].y, 0.5) && i->settings.top_down_view.center_x == 0, "the first probe can be dragged while it is placed"); printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
 }

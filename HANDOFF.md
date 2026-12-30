@@ -196,6 +196,37 @@ Fourteenth round, in the branch `repeaters-2d` (it starts from `laser-beam`): re
 - `scenes/crystal.scene` is an example: a photonic crystal that reflects a beam
 - `screenshot.sh` shows the fps of the first frames, it is not a measure. Use `frame_times.sh`
 
+Visualization update, 2026-12-30
+
+- Palettes in `src/palettes.h`, included by the shader and by the color bar. "Weak waves" is an asinh
+  scale whose slope at 0 is the number of the slider. The automatic range grows at once and
+  decreases slowly
+- `Quantity` in `src/simulation.h`: waves, average amplitude, average intensity and energy. The averages are
+  taken once per frame and only while they are shown, the steps don't change. Each quantity keeps
+  its own color range. The energy is the discrete one of the tests, half of each flux for each cell. The
+  energy flow was proposed and is not done
+- Obstacles have exact edges: the vertices of the cells that the boundary crosses are moved to it
+  (`BoundaryPoint`), and the distance goes in the mantissa of `SOLID_AMPLITUDE`. In 3D they are
+  raised ("Obstacle height"), and the next vertices go to the base of the wall. With 256
+  vertices the base is still a bit rough
+- Light in 3D (`grid.frag`). Flat surfaces keep the color of the palette. The obstacles don't count for the
+  ambient occlusion: with its few directions and distances they had rings around them
+- Lenses in 3D follow the waves, and are weaker where something hides them (only with up to 24)
+- Probes, profile, value under the mouse, and `captures/` with images, frames and data. The PNG writer is
+  ours (`src/image_file.cpp`). While recording, the time between frames is fixed and all steps are done
+- The stacks of the threads have 256 KB and nothing warns when they overflow: no big arrays there
+- Cost at 1024 in 3D: 0.8 ms of the graphics card. At 2048: 2 ms, 1 fps less. Averages: 0.2 ms at 1024 and
+  1.1 to 1.4 at 2048, 3 fps less
+- `scenes/beats.scene`: two sources of similar frequencies, for the probes
+- "+ Grating" is a wall with slits (`FORM_GRATING`, `Grating`, `shape obstacle grating` in the files), with their
+  number, width and spacing in the panel. It is the only shape with several contours, 4 lines each one:
+  use `shapeNextCurve` and not the next index. The solver counts them as a single contour because they don't
+  overlap. It can't be free lines, "Separate the walls" turns it into rectangles
+- With a single slit the lines don't have the spacing, the interface remembers it (`slit_spacing`)
+- `scenes/grating.scene`: the average intensity at x = 0.8 agrees with the sum of the waves of all the slits
+  within 3% of the maximum (rms), also with 1 and 2 slits. With other sizes there are ripples near the edges: the
+  absorbing ones reflect up to a third of the waves that arrive at a grazing angle
+
 ## Speed
 
 Ryzen 7 5700U, 8 threads, obstacles scene, 60 fps target, window of 1280 x 800:
@@ -263,11 +294,12 @@ Results must be identical with any number of threads; the tests check it.
 
 ## Check scripts, in `tools`
 
-- `editor_checks.sh`: the editor with scripted mouse and keyboard, 266 checks
+- `editor_checks.sh`: the editor with scripted mouse and keyboard, 303 checks
 - `screenshot.sh NAME [options]`: image of the window with the interface
 - `frame_times.sh [COMMIT]`: time of each part of a frame at 1024 and 2048, 2D and 3D
 - `compare_images.sh COMMIT`: same moments drawn by a commit and by the current source
 - `bench_simulation.sh [COMMIT]`: preparation and steps, and hashes of the results
+- `image_checks.sh`: the PNG writer against zlib
 
 They work on a copy of the current source, edited by `instrument.py`. If a change in
 the program makes it fail to find a piece of code, that is where to update it.

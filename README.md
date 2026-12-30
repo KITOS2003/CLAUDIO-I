@@ -1,7 +1,7 @@
 # ondas
 
 A simulator of waves in two dimensions, in real time, with an editor to draw what they
-run into: obstacles, mirrors, lenses, cavities, crystals.
+run into: obstacles, mirrors, lenses, gratings, cavities, crystals.
 
 ![Waves around obstacles, in 3D](images/simulation.png)
 ![A lens in the scene editor](images/editor.png)
@@ -11,6 +11,8 @@ run into: obstacles, mirrors, lenses, cavities, crystals.
 - Shapes are made of lines, circles, ellipses, parabolas and Bezier curves
 - Boundaries can be Dirichlet (also oscillating), Neumann, absorbing or periodic
 - Lenses with another wave speed, pulses, laser-like beams, and shapes repeated in patterns
+- It can show the waves, their average amplitude or intensity, and their energy, with several palettes
+- Probes and profiles plot the waves, and the data, images and frames for videos can be saved
 - It uses all the cores, and AVX2 if the processor has it. With a Ryzen 7 5700U a grid of
   1024 x 1024 runs at 60 fps
 
@@ -69,8 +71,8 @@ useful for very big grids. To check that everything works:
 | `--no-pinning` | Let the system move the threads between cores |
 | `--help` | List the options and the scenes |
 
-The included scenes are `brewster`, `crystal`, `ellipse`, `heart`, `laser`, `lens`, `obstacles`,
-`parabola` and `periodic`.
+The included scenes are `beats`, `brewster`, `crystal`, `ellipse`, `grating`, `heart`, `laser`, `lens`,
+`obstacles`, `parabola` and `periodic`.
 
 ### Keys
 
@@ -80,10 +82,24 @@ The included scenes are `brewster`, `crystal`, `ellipse`, `heart`, `laser`, `len
 | R | Restart |
 | N | Next scene |
 | Tab | Change between 2D and 3D |
+| V | Show the waves, their average amplitude, their average intensity or their energy |
+| C | Next palette |
+| P | Save an image of the view |
 | Wheel, drag | Zoom and move the view in 2D |
 | Drag, W A S D Q E | Look around and move in 3D (Shift: faster) |
 | O | Orbit around the grid in 3D |
 | Esc | Cancel, deselect, or quit if not in the editor |
+
+### Measuring and saving
+
+In 2D, "Probe" plots the waves at a point, and "Profile" what is shown along a line. Both can be
+dragged later. "Save data" writes them as text files. "Weak waves" makes the scale of the colors
+logarithmic for the strong ones, to see both at the same time.
+
+"Record images for a video", in the File menu, saves each frame until it is stopped, always with the
+same simulated time between them. Everything is saved in `captures`. To make a video with ffmpeg:
+
+    ffmpeg -framerate 60 -i captures/obstacles_1_frames/%05d.png -vf "crop=trunc(iw/2)*2:trunc(ih/2)*2" -pix_fmt yuv420p video.mp4
 
 ### Editor
 

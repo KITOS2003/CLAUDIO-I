@@ -38,6 +38,12 @@ AlignmentFrame alignmentFrame(const Scene* scene, SceneItems items, int copy) {
         frame.axes[1] = rectangle.rotation + 90.0;
         frame.axis_count = 2;
         frame.facing_axis = rectangle.width > rectangle.height;
+    } else if (shape && shape->form == FORM_GRATING) {
+        const Grating grating = sceneGetGrating(scene, shape_index);
+        frame.points[0] = grating.center;
+        frame.axes[0] = grating.rotation;
+        frame.axes[1] = grating.rotation + 90.0;
+        frame.axis_count = 2;
     } else if (shape && sceneIsEllipse(scene, shape_index)) {
         const double* p = scene->curves[shape->first_curve].parameters;
         frame.points[0] = {p[0], p[1]};

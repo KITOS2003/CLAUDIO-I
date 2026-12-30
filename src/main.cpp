@@ -1,4 +1,5 @@
 #include "base.h"
+#include "image_file.h"
 #include "interface.h"
 #include "memory_arena.h"
 #include "renderer.h"
@@ -21,6 +22,7 @@
 #include "block_allocator.cpp"
 #include "camera.cpp"
 #include "cut_cells.cpp"
+#include "image_file.cpp"
 #include "interface.cpp"
 #include "linear_algebra.cpp"
 #include "memory_arena.cpp"
@@ -82,7 +84,7 @@ int main(int argument_count, char** arguments) {
             return strcmp(arguments[i], "--help") == 0 ? 0 : 1;
         }
     }
-    if (grid_size * cells_per_vertex > 8192) fatalError("the simulation can't have more than 8192 cells per side");
+    if (grid_size * cells_per_vertex > MAX_CELLS_PER_SIDE) fatalError("the simulation can't have more than %d cells per side", MAX_CELLS_PER_SIDE);
 
     // All the memory the program will ever use, enough for the biggest resolution
     // that can be chosen in the interface. The system only provides it when used.
@@ -99,7 +101,7 @@ int main(int argument_count, char** arguments) {
     int max_vertices_per_side = max_cells_per_side < 2048 ? max_cells_per_side : 2048;
     if (grid_size > max_vertices_per_side) max_vertices_per_side = grid_size;
     const size_t scratch_size = simulationScratchSize(max_cells_per_side);
-    MemoryArena arena = memoryArenaCreateFromSystem(simulationArenaSize(max_cells_per_side, max_thread_count) + scratch_size + 300 * 1024 * 1024);
+    MemoryArena arena = memoryArenaCreateFromSystem(simulationArenaSize(max_cells_per_side, max_thread_count) + scratch_size + (size_t)max_vertices_per_side * max_vertices_per_side * sizeof(float) + 300 * 1024 * 1024);
     MemoryArena scratch = memoryArenaSplit(&arena, scratch_size);
     ThreadPool* pool = memoryArenaPushArray<ThreadPool>(&arena, 1);
     threadPoolInitialize(pool, &arena, max_thread_count);
@@ -126,6 +128,13 @@ int main(int argument_count, char** arguments) {
     interface->height_scale = 0.12f;
     interface->ambient_occlusion_enabled = ambient_occlusion_enabled;
     interface->orbit_enabled = true;
+    interface->weak_wave_boost = 1.0f;
+    interface->shown_probe_time = 2.0f;
+    interface->solid_height = 0.05f;
+    interface->light_enabled = true;
+    interface->averaging_time = 1.0;
+    for (bool& is_automatic : interface->other_automatic_ranges) is_automatic = true;
+    interface->color_bar_enabled = true;
     interface->is_editing = starts_editing;
     interface->damping_override = damping;
     interfaceInitialize(interface, &arena, window);
@@ -146,7 +155,15 @@ int main(int argument_count, char** arguments) {
         if (!interfaceOpenScene(interface, path, &scratch)) fatalError("%s", interface->file_error);
     }
 
+    int boundary_vertex_count = 0;
+    int* boundary_vertices = nullptr;
+    float* boundary_amplitudes = nullptr;
+    float* averages = memoryArenaPushArrayUncleared<float>(&arena, (size_t)max_vertices_per_side * max_vertices_per_side);
+    double average_start_time = 0.0, average_last_time = 0.0;
+    Quantity last_quantity = interface->quantity;
     Simulation* simulation = memoryArenaPushArray<Simulation>(&arena, 1);
+    interface->simulation = simulation;
+    interface->averages = averages;
     const size_t simulation_arena_start = arena.used;
     SimulationStatus* status = &interface->status;
     double pending_time = 0.0; // time that the simulation still has to advance
@@ -167,6 +184,7 @@ int main(int argument_count, char** arguments) {
         double current_time = glfwGetTime();
         double elapsed = fmin(current_time - previous_time, 0.1); // avoid jumps after a stall
         previous_time = current_time;
+        if (interface->is_recording) elapsed = 1.0 / 60.0; // the images can take longer to be saved
         interfaceUpdate(interface, &scratch, window);
         pool->pins_threads = interface->pins_threads;
         if (interface->has_input) last_change_time = current_time;
@@ -176,6 +194,9 @@ int main(int argument_count, char** arguments) {
             const Scene* scene = &interface->history[interface->history_position];
             interface->should_restart = false;
             pending_time = 0.0;
+            interface->should_restart_average = true;
+            interface->probe_samples->count = 0;
+            if (interface->automatic_range) interface->settings.amplitude_range = 0.0f;
             status->error[0] = '\0';
             bool resolution_changed = status->cells_per_side != (int)interface->settings.grid_size * interface->cells_per_vertex;
             if (sceneValidate(scene, status->error, sizeof(status->error)) || resolution_changed) {
@@ -185,22 +206,34 @@ int main(int argument_count, char** arguments) {
                 status->irregular_cell_count = simulation->irregular_cell_count;
                 status->time_step = simulation->time_step;
                 status->speed_ratio = 1.0;
+                boundary_vertex_count = 0;
+                if (status->is_valid) {
+                    const size_t scratch_start = scratch.used;
+                    boundary_vertices = memoryArenaPushArrayUncleared<int>(&arena, simulation->boundary_point_count);
+                    boundary_amplitudes = memoryArenaPushArrayUncleared<float>(&arena, simulation->boundary_point_count);
+                    Vector2* offsets = memoryArenaPushArrayUncleared<Vector2>(&scratch, simulation->boundary_point_count);
+                    boundary_vertex_count = simulationBoundaryVertices(simulation, &scratch, (int)interface->settings.grid_size, boundary_vertices, offsets);
+                    for (int i = 0; i < boundary_vertex_count; i++) boundary_amplitudes[i] = solidAmplitude(offsets[i].x, offsets[i].y);
+                    scratch.used = scratch_start;
+                }
             }
             previous_time = glfwGetTime();
             last_change_time = previous_time;
             outdated_frame_count = MAX_FRAMES_IN_FLIGHT;
         } else if (status->is_valid && interface->should_step) {
             simulationAdvance(simulation, pool, interface->thread_count, simulation->time_step, 1, INFINITY);
+            interfaceSampleProbes(interface);
             last_change_time = glfwGetTime();
             outdated_frame_count = MAX_FRAMES_IN_FLIGHT;
         } else if (status->is_valid && !interface->is_paused) {
             // If the simulation can't keep up it runs in slow motion, the time
             // step never changes.
-            const double max_seconds_per_frame = 0.012;
+            const double max_seconds_per_frame = interface->is_recording ? INFINITY : 0.012;
             pending_time += elapsed * interface->simulation_speed;
             int wanted_steps = (int)(pending_time / simulation->time_step);
             if (wanted_steps > 0) {
                 int step_count = simulationAdvance(simulation, pool, interface->thread_count, simulation->time_step, wanted_steps, max_seconds_per_frame);
+                interfaceSampleProbes(interface);
                 outdated_frame_count = MAX_FRAMES_IN_FLIGHT;
                 // The time of the steps that didn't fit is lost
                 pending_time -= wanted_steps * simulation->time_step;
@@ -210,6 +243,14 @@ int main(int argument_count, char** arguments) {
         interface->should_step = false;
         status->time = status->is_valid ? simulation->time : 0.0;
 
+        if (interface->quantity != last_quantity) {
+            const bool had_averages = last_quantity == QUANTITY_AVERAGE_AMPLITUDE || last_quantity == QUANTITY_INTENSITY;
+            if (!had_averages) interface->should_restart_average = true; // they are only computed when they are shown
+            last_quantity = interface->quantity;
+            outdated_frame_count = MAX_FRAMES_IN_FLIGHT;
+        }
+        if (interface->should_restart_average) outdated_frame_count = MAX_FRAMES_IN_FLIGHT;
+
         float* amplitudes = rendererBeginFrame(renderer);
         if (!amplitudes) {
             glfwWaitEventsTimeout(0.1);
@@ -217,14 +258,58 @@ int main(int argument_count, char** arguments) {
         }
         if (outdated_frame_count == 0) {
             // This frame already has them
+        } else if (status->is_valid && interface->quantity != QUANTITY_WAVE) {
+            // All the time counts the same until the averages have as much as they remember
+            float weight = 1.0f;
+            if (interface->should_restart_average) average_start_time = simulation->time;
+            else if (simulation->time > average_last_time) weight = (float)((simulation->time - average_last_time) / fmin(simulation->time - average_start_time, interface->averaging_time));
+            else weight = 0.0f;
+            interface->should_restart_average = false;
+            average_last_time = simulation->time;
+            interface->settings.max_amplitude = simulationWriteQuantity(simulation, pool, interface->thread_count, interface->quantity, averages, fminf(weight, 1.0f),
+                amplitudes, (int)interface->settings.grid_size, SOLID_AMPLITUDE);
         } else if (status->is_valid) {
+            interface->should_restart_average = false;
             interface->settings.max_amplitude = simulationWriteVertices(simulation, pool, interface->thread_count, amplitudes, (int)interface->settings.grid_size, SOLID_AMPLITUDE);
         } else {
+            interface->should_restart_average = false;
             interface->settings.max_amplitude = 0.0f;
             memset(amplitudes, 0, (size_t)interface->settings.grid_size * interface->settings.grid_size * sizeof(float));
         }
-        if (outdated_frame_count > 0) outdated_frame_count--;
-        rendererEndFrame(renderer, &interface->settings);
+        if (outdated_frame_count > 0) {
+            for (int i = 0; i < boundary_vertex_count; i++) amplitudes[boundary_vertices[i]] = boundary_amplitudes[i];
+            outdated_frame_count--;
+            // It grows at once and decreases slowly, or the colors would blink with every oscillation
+            RenderSettings* settings = &interface->settings;
+            if (interface->automatic_range) settings->amplitude_range = fmaxf(fmaxf(settings->max_amplitude, settings->amplitude_range * expf(-0.5f * (float)elapsed)), 1e-4f);
+        }
+        CapturedImage image;
+        const bool saves_image = interface->image_countdown > 0 && --interface->image_countdown == 0, captures = saves_image || interface->is_recording;
+        rendererEndFrame(renderer, &interface->settings, captures ? &image : nullptr);
+        if (captures) {
+            // Only the view, without the panel
+            const RenderSettings* settings = &interface->settings;
+            const int x = (int)fminf(fmaxf(settings->viewport_x, 0.0f), (float)image.width), y = (int)fminf(fmaxf(settings->viewport_y, 0.0f), (float)image.height);
+            const int width = (int)fminf(settings->viewport_width, (float)(image.width - x)), height = (int)fminf(settings->viewport_height, (float)(image.height - y));
+            const bool has_pixels = image.pixels && width > 0 && height > 0;
+            const uint8_t* pixels = has_pixels ? image.pixels + 4 * ((size_t)y * image.width + x) : nullptr;
+            char path[MAX_PATH_LENGTH + 32];
+            if (saves_image) {
+                interfaceCapturePath(interface, ".png", path, sizeof(path));
+                const bool is_saved = has_pixels && imageFileSave(path, pixels, 4 * image.width, width, height, image.is_bgr, &scratch);
+                snprintf(interface->saved_message, sizeof(interface->saved_message), is_saved ? "Saved %s" : "Could not save %s", path);
+            }
+            if (interface->is_recording) {
+                snprintf(path, sizeof(path), "%s/%05d.png", interface->recording_path, interface->recorded_frame_count);
+                if (has_pixels && imageFileSave(path, pixels, 4 * image.width, width, height, image.is_bgr, &scratch)) {
+                    interface->recorded_frame_count++;
+                } else {
+                    interface->is_recording = false;
+                    snprintf(interface->saved_message, sizeof(interface->saved_message), "Could not save %s", path);
+                }
+            }
+            last_change_time = glfwGetTime();
+        }
     }
 
     rendererShutdown(renderer);

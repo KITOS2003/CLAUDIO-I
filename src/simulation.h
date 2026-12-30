@@ -51,6 +51,13 @@ struct IrregularCell {
     Real damping;
 };
 
+// Closest point of the boundary to the center of a cell that it crosses, relative to it and in
+// cells. Only used to draw the obstacles.
+struct BoundaryPoint {
+    int cell;
+    float x, y;
+};
+
 struct BoundarySource {
     int boundary_condition;
     double coefficient;
@@ -128,6 +135,8 @@ struct Simulation {
     int* row_first_beam_run; // null without beams
     BoundarySource* sources;
     int source_count;
+    BoundaryPoint* boundary_points; // sorted by cell
+    int boundary_point_count;
     CellRun* fluid_runs; // regular and irregular cells together
     int fluid_run_count;
     // Runs and irregular cells are sorted. The ones of row i, from 1 to
@@ -137,7 +146,17 @@ struct Simulation {
     int* row_first_irregular;
 };
 
+// What can be shown of the waves
+enum Quantity {
+    QUANTITY_WAVE,              // the displacement
+    QUANTITY_AVERAGE_AMPLITUDE, // of the oscillation: the square root of the intensity
+    QUANTITY_INTENSITY,         // twice the average of the square of the displacement
+    QUANTITY_ENERGY,            // density of energy, relative to the density outside of the lenses
+    QUANTITY_COUNT,
+};
+
 const int MIN_CELLS_PER_SIDE = 8;
+const int MAX_CELLS_PER_SIDE = 8192;
 
 // Upper bound of what simulationInitialize needs from each arena.
 size_t simulationArenaSize(int cells_per_side, int max_thread_count);
@@ -157,3 +176,14 @@ int simulationAdvance(Simulation* simulation, ThreadPool* pool, int thread_count
 // Averages the cells of every vertex. Vertices in the solid get solid_value.
 // Returns the maximum absolute value of the others.
 float simulationWriteVertices(const Simulation* simulation, ThreadPool* pool, int thread_count, float* vertices, int vertices_per_side, float solid_value);
+
+// Vertices with some boundary point, and their closest position in the boundary, relative to them
+// and in vertices. Returns how many there are, never more than boundary_point_count.
+int simulationBoundaryVertices(const Simulation* simulation, MemoryArena* scratch, int vertices_per_side, int* vertices, Vector2* offsets);
+
+// The same as simulationWriteVertices for any quantity but the wave. averages has the average of the square of the
+// displacement in each vertex, and before using it the current one is added with
+// average_weight, from 0 to 1 (then the previous ones are not read). For the energy it is
+// only a copy of the result.
+float simulationWriteQuantity(const Simulation* simulation, ThreadPool* pool, int thread_count, Quantity quantity, float* averages, float average_weight,
+                              float* vertices, int vertices_per_side, float solid_value);

@@ -2,7 +2,7 @@
 # Milliseconds of each part of a frame, in the real program at 60 fps.
 # Usage: tools/frame_times.sh [COMMIT]   (with a commit, also measures that version)
 # Variables: PACE (seconds per frame, 0 for no limit), PAUSE=1,
-#     CAMERA=x,y,z,yaw,pitch (3D), ZOOM=zoom,center_x,center_y (2D)
+#     QUANTITY=1 (average amplitude), 2 (intensity) or 3 (energy), CAMERA=x,y,z,yaw,pitch (3D), ZOOM=zoom,center_x,center_y (2D)
 # Close other programs first.
 set -euo pipefail
 . "$(dirname "$0")/common.sh"
