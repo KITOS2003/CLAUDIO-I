@@ -23,7 +23,7 @@ GitHub (`origin`) when they want.
 The stages agreed with the user: (1) the physics and the local rebuild, without interface; (2) motion in the
 editor: constant speed, oscillation along a line or rotation, saved in the scene, with the path drawn;
 (3) moving lenses; (4) dragging shapes while the simulation runs; (5) maybe, shapes pushed by the waves.
-Shapes go through each other. Stages 1 and 2 are written and tested.
+Shapes go through each other. Stages 1, 2 and 3 are written and tested.
 The physics and the local rebuild:
 
 - `Shape.motion`. Neumann boundaries that move are the conserving ones: c^2 u_n + V_n u_t = 0, without
@@ -38,6 +38,19 @@ The physics and the local rebuild:
   when a shape goes through them. Without that, closed faces push their cells forever and it explodes
 - Errors with 128 cells against exact solutions are from 0.0006 to 0.005 for waves of height 1. Order 2
   with Dirichlet. Neumann has a small part of first order, seen in a moving round cavity: 0.0011 at 256 cells
+
+Lenses (stage 3):
+
+- What is conserved in each place when a lens moves is density * u_t (`changeDensityTask`): u and
+  stiffness * du/dn + V_n * density * u_t are continuous in its boundary. The heights of what is reflected and
+  transmitted are the ones of a still lens, and the lengths change. Order 1.9 against that exact solution
+- **For the user to decide: light drag.** This is a medium whose properties move, like a pattern that travels, and
+  nothing drags the waves inside. In a piece of glass that moves they would be dragged (Fizeau), an effect of the same
+  order as the speed. The Lagrangian with it, exact for light, is s/2 (u_t^2 - |grad u|^2) + (density - s)/2 *
+  gamma^2 (u_t + V . grad u)^2 with c = 1. It needs new terms in all the cells inside of moving lenses, also in the
+  fast loop of the regular ones
+- The speed limits are relative to the slowest lens of the scene, even if it does not move
+- In the program at 1024 the scene `scan` runs at 92% of the requested speed, 2.2 to 2.5 ms per step
 
 The editor:
 

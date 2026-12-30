@@ -229,14 +229,17 @@ static int curveSegments(const Scene* scene, int max_count) {
 }
 
 // Shows where the lenses are over the simulation, that only has the waves.
-static void drawLenses(ImDrawList* draw_list, MemoryArena* scratch, const Scene* scene, const Matrix4* view_projection, ImVec2 view_position, ImVec2 view_size, bool has_outline) {
+// Where they are at some time
+static void drawLenses(ImDrawList* draw_list, MemoryArena* scratch, const Scene* scene, double time, const Matrix4* view_projection, ImVec2 view_position, ImVec2 view_size, bool has_outline) {
     draw_list->PushClipRect(view_position, ImVec2(view_position.x + view_size.x, view_position.y + view_size.y), true);
     const int max_segment_count = curveSegments(scene, 32);
     int drawn_count = 0;
     for (int i = 0; i < scene->shape_count; i++) {
         const Shape* shape = &scene->shapes[i];
+        if (shape->type != SHAPE_LENS) continue;
+        const Placement placement = motionPlacement(&shape->motion, sceneShapeCenter(scene, i), time);
         const bool is_convex = shape->form == FORM_RECTANGLE || shape->form == FORM_CIRCLE || shape->form == FORM_BICONVEX || shape->form == FORM_GRATING || sceneIsEllipse(scene, i);
-        for (int copy = 0; copy < repeaterPlaceCount(&shape->repeater) && shape->type == SHAPE_LENS && drawn_count < MAX_TOTAL_COPIES; copy++) {
+        for (int copy = 0; copy < repeaterPlaceCount(&shape->repeater) && drawn_count < MAX_TOTAL_COPIES; copy++) {
             Vector2 offset;
             if (!repeaterOffset(&shape->repeater, copy, &offset)) continue;
             drawn_count++;
@@ -246,8 +249,9 @@ static void drawLenses(ImDrawList* draw_list, MemoryArena* scratch, const Scene*
                     const Curve* curve = &scene->curves[shape->first_curve + j];
                     const int segment_count = curve->type == CURVE_LINE ? 1 : max_segment_count;
                     for (int k = 0; k < segment_count; k++) {
-                        const Vector2 point = curveEvaluate(curve, curve->t_start + (curve->t_end - curve->t_start) * k / segment_count);
-                        const float x = (float)(point.x + offset.x), y = (float)(point.y + offset.y);
+                        Vector2 point = curveEvaluate(curve, curve->t_start + (curve->t_end - curve->t_start) * k / segment_count);
+                        point = placementPoint(&placement, {point.x + offset.x, point.y + offset.y});
+                        const float x = (float)point.x, y = (float)point.y;
                         float clip[4]; // the height is 0
                         for (int l = 0; l < 4; l++) clip[l] = view_projection->elements[0][l] * x + view_projection->elements[1][l] * y + view_projection->elements[3][l];
                         is_visible = is_visible && clip[3] > 0.01f;
@@ -420,15 +424,18 @@ static void drawLensesOnSurface(ImDrawList* draw_list, const Interface* interfac
     draw_list->PushClipRect(view_position, ImVec2(view_position.x + view_size.x, view_position.y + view_size.y), true);
     for (int i = 0; i < scene->shape_count; i++) {
         const Shape* shape = &scene->shapes[i];
-        for (int copy = 0; copy < repeaterPlaceCount(&shape->repeater) && shape->type == SHAPE_LENS; copy++) {
+        if (shape->type != SHAPE_LENS) continue;
+        const Placement placement = motionPlacement(&shape->motion, sceneShapeCenter(scene, i), interface->status.time);
+        for (int copy = 0; copy < repeaterPlaceCount(&shape->repeater); copy++) {
             Vector2 offset;
             if (!repeaterOffset(&shape->repeater, copy, &offset)) continue;
             bool was_hidden = false;
             for (int j = 0; j < shape->curve_count; j++) {
                 const Curve* curve = &scene->curves[shape->first_curve + j];
                 for (int k = 0; k <= segment_count; k++) {
-                    const Vector2 point = curveEvaluate(curve, curve->t_start + (curve->t_end - curve->t_start) * k / segment_count);
-                    const float x = (float)(point.x + offset.x), y = (float)(point.y + offset.y);
+                    Vector2 point = curveEvaluate(curve, curve->t_start + (curve->t_end - curve->t_start) * k / segment_count);
+                    point = placementPoint(&placement, {point.x + offset.x, point.y + offset.y});
+                    const float x = (float)point.x, y = (float)point.y;
                     const float height = surfaceHeight(interface, x, y) + 0.002f;
                     float clip[4];
                     for (int l = 0; l < 4; l++) clip[l] = view_projection->elements[0][l] * x + view_projection->elements[1][l] * y + view_projection->elements[2][l] * height + view_projection->elements[3][l];
@@ -491,20 +498,18 @@ struct CommonMotion {
 static CommonMotion commonMotion(const Scene* scene, uint64_t shapes) {
     CommonMotion common = {};
     common.is_common = true;
-    uint64_t solids = 0;
-    for (int i = 0; i < scene->shape_count; i++) solids |= (shapes >> i & 1) && scene->shapes[i].type != SHAPE_LENS ? (uint64_t)1 << i : 0;
-    if (solids == 0) return common;
-    const int first = __builtin_ctzll(solids);
+    if (shapes == 0) return common;
+    const int first = __builtin_ctzll(shapes);
     common.has_shapes = true;
     common.motion = scene->shapes[first].motion;
     common.center = sceneShapeCenter(scene, first);
     common.turning_point = {common.center.x + common.motion.center_offset.x, common.center.y + common.motion.center_offset.y};
     Vector2 low, high;
-    sceneItemsBounds(scene, {solids, 0}, &low, &high);
-    if (solids & (solids - 1)) common.center = {0.5 * (low.x + high.x), 0.5 * (low.y + high.y)};
+    sceneItemsBounds(scene, {shapes, 0}, &low, &high);
+    if (shapes & (shapes - 1)) common.center = {0.5 * (low.x + high.x), 0.5 * (low.y + high.y)};
     if (common.motion.angular_velocity == 0.0) common.turning_point = common.center;
     for (int i = first + 1; i < scene->shape_count; i++) {
-        if (!(solids >> i & 1)) continue;
+        if (!(shapes >> i & 1)) continue;
         const Motion *a = &common.motion, *b = &scene->shapes[i].motion;
         const Vector2 center = sceneShapeCenter(scene, i);
         common.is_common = common.is_common && a->velocity.x == b->velocity.x && a->velocity.y == b->velocity.y && a->angular_frequency == b->angular_frequency && a->angular_velocity == b->angular_velocity
@@ -512,6 +517,13 @@ static CommonMotion commonMotion(const Scene* scene, uint64_t shapes) {
     }
     common.radius = hypot(fmax(high.x - common.turning_point.x, common.turning_point.x - low.x), fmax(high.y - common.turning_point.y, common.turning_point.y - low.y));
     return common;
+}
+
+// Shapes can't be faster than a part of the slowest one, in any medium
+static double slowestWaveSpeed(const Scene* scene) {
+    double speed = scene->wave_speed;
+    for (int i = 0; i < scene->shape_count; i++) speed = scene->shapes[i].type == SHAPE_LENS ? fmin(speed, scene->shapes[i].wave_speed) : speed;
+    return speed;
 }
 
 static void motionSliders(Scene* scene, uint64_t shapes) {
@@ -522,7 +534,7 @@ static void motionSliders(Scene* scene, uint64_t shapes) {
     if (!common.is_common) ImGui::TextDisabled("They move in different ways. Any change here\nmakes them move together, like the first one");
     Motion motion = common.motion;
     Vector2 turning_point = common.turning_point;
-    const double wave_speed = scene->wave_speed, max_speed = MAX_SHAPE_SPEED * wave_speed;
+    const double wave_speed = slowestWaveSpeed(scene), max_speed = MAX_SHAPE_SPEED * wave_speed;
     double speed = hypot(motion.velocity.x, motion.velocity.y), direction = speed > 0.0 ? atan2(motion.velocity.y, motion.velocity.x) * 180.0 / M_PI : 0.0;
     bool has_changed = false;
     int type = speed == 0.0 ? 0 : motion.angular_frequency == 0.0 ? 1 : 2;
@@ -555,7 +567,7 @@ static void motionSliders(Scene* scene, uint64_t shapes) {
     const double max_turn = fmax(max_speed - speed, 0.0) / common.radius * 180.0 / M_PI;
     const bool turned = motion.angular_velocity != 0.0;
     has_changed |= numberSlider("Turning speed", &motion.angular_velocity, -fmin(max_turn, 180.0), fmin(max_turn, 180.0), -max_turn, max_turn, "%.4g deg/time");
-    ImGui::SetItemTooltip("Counterclockwise. Its farthest point can't go faster than half of the speed of the waves");
+    ImGui::SetItemTooltip("Counterclockwise. Its farthest point can't go faster than half of the speed of the waves, in the slowest lens");
     if (turned) {
         has_changed |= pointSlider("Turns around", &turning_point.x);
         if (hypot(turning_point.x - common.center.x, turning_point.y - common.center.y) > 1e-9 && ImGui::Button("Turn around its center")) {
@@ -565,7 +577,7 @@ static void motionSliders(Scene* scene, uint64_t shapes) {
     }
     if (type != 0 || turned) {
         const double fastest = speed + fabs(motion.angular_velocity) * M_PI / 180.0 * common.radius;
-        ImGui::TextDisabled("Up to %.0f%% of the speed of the waves", 100.0 * fastest / wave_speed);
+        ImGui::TextDisabled(wave_speed < scene->wave_speed ? "Up to %.0f%% of the speed in the slowest lens" : "Up to %.0f%% of the speed of the waves", 100.0 * fastest / wave_speed);
         if (fastest > max_speed * 1.001) ImGui::TextDisabled("The maximum is %.0f%%", 100.0 * MAX_SHAPE_SPEED);
     }
     if (has_changed) {
@@ -2381,7 +2393,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 snprintf(drag_label, sizeof(drag_label), "turns around %.3f, %.3f", turning_point.x, turning_point.y);
             } else {
                 const double scale = 1.0 / (motion.angular_frequency > 0.0 ? motion.angular_frequency : scene->wave_speed);
-                const double max_speed = fmax(MAX_SHAPE_SPEED * scene->wave_speed - fabs(motion.angular_velocity) * M_PI / 180.0 * common.radius, 0.001 * scene->wave_speed);
+                const double max_speed = fmax(MAX_SHAPE_SPEED * slowestWaveSpeed(scene) - fabs(motion.angular_velocity) * M_PI / 180.0 * common.radius, 0.001 * scene->wave_speed);
                 double distance = hypot(snapped_mouse.x - turning_point.x, snapped_mouse.y - turning_point.y);
                 double direction = distance > 0.0 ? atan2(snapped_mouse.y - turning_point.y, snapped_mouse.x - turning_point.x) : 0.0;
                 if (io->KeyShift) direction = round(direction * 12.0 / M_PI) * M_PI / 12.0;
@@ -2748,7 +2760,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
 
         // Draw the scene over the simulation
         const Matrix4 view_projection = topDownViewProjection(top_down_view, view_size.x, view_size.y);
-        drawLenses(draw_list, scratch, scene, &view_projection, view_position, view_size, !interface->is_editing);
+        drawLenses(draw_list, scratch, scene, interface->status.time, &view_projection, view_position, view_size, !interface->is_editing);
         if (interface->is_editing) {
             const ImU32 white = IM_COL32(255, 255, 255, 255), black = IM_COL32(20, 22, 28, 255), selected_color = IM_COL32(40, 120, 235, 255);
             draw_list->PushClipRect(view_position, ImVec2(view_position.x + view_size.x, view_position.y + view_size.y));

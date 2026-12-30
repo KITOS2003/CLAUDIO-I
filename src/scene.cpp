@@ -104,6 +104,11 @@ Placement motionPlacement(const Motion* motion, Vector2 shape_center, double tim
     return placement;
 }
 
+Vector2 placementPoint(const Placement* placement, Vector2 point) {
+    const double x = point.x - placement->center.x, y = point.y - placement->center.y;
+    return {placement->center.x + placement->offset.x + placement->cosine * x - placement->sine * y, placement->center.y + placement->offset.y + placement->sine * x + placement->cosine * y};
+}
+
 int repeaterPlaceCount(const Repeater* repeater) {
     return (int)(repeater->count * (repeater->row_count > 1 ? repeater->row_count : 1));
 }
@@ -260,10 +265,6 @@ bool sceneValidate(const Scene* scene, char* error, size_t error_size) {
             snprintf(error, error_size, "the motion of shape %d has invalid values", i + 1);
             return false;
         }
-        if (shape->type == SHAPE_LENS && !motionIsStill(motion)) {
-            snprintf(error, error_size, "shape %d is a lens, that can't move", i + 1);
-            return false;
-        }
         total_copies += repeaterPlaceCount(&shape->repeater);
         if (total_copies > MAX_TOTAL_COPIES) {
             snprintf(error, error_size, "all the repeaters together have more than %d places", MAX_TOTAL_COPIES);
@@ -370,7 +371,6 @@ void sceneSetShapeType(Scene* scene, int shape_index, ShapeType type) {
     shape->type = type;
     shape->wave_speed = type == SHAPE_LENS ? scene->wave_speed / 1.5 : 0.0;
     shape->slope_ratio = type == SHAPE_LENS ? 1.0 : 0.0;
-    if (type == SHAPE_LENS) shape->motion = {};
 }
 
 void sceneAddCurve(Scene* scene, int boundary_condition, Curve curve) {
@@ -844,7 +844,7 @@ Vector2 sceneShapeCenter(const Scene* scene, int shape_index) {
 void sceneSetMotion(Scene* scene, uint64_t shapes, Motion motion, Vector2 turning_point) {
     if (motion.velocity.x == 0.0 && motion.velocity.y == 0.0) motion.angular_frequency = 0.0;
     for (int i = 0; i < scene->shape_count; i++) {
-        if (!(shapes >> i & 1) || scene->shapes[i].type == SHAPE_LENS) continue;
+        if (!(shapes >> i & 1)) continue;
         const Vector2 center = sceneShapeCenter(scene, i);
         motion.center_offset = {turning_point.x - center.x, turning_point.y - center.y};
         // Without rounding errors, around its center it is zero

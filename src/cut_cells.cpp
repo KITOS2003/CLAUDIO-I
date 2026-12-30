@@ -169,11 +169,17 @@ static void addLineMaterials(const MaterialChange* changes, int change_count, in
     for (int i = 0; i < change_count; i++) {
         const double start = fmax(changes[i].position, first_cell), end = i + 1 < change_count ? fmin(changes[i + 1].position, last_cell) : last_cell;
         if (changes[i].material.density == 0.0 || start >= end) continue;
-        for (int j = (int)start; j < last_cell && j < end; j++) {
-            const double length = fmin(end, j + 1) - fmax(start, j);
-            masses[j] += weight * changes[i].material.density * length;
-            if (stiffnesses) stiffnesses[j] += weight * changes[i].material.stiffness * length;
-        }
+        // All the cells between the first and the last are complete, and most of them are there
+        const int first = (int)start, last = (int)end;
+        const double mass = weight * changes[i].material.density, stiffness = weight * changes[i].material.stiffness;
+        const double first_length = fmin(end, first + 1) - start;
+        masses[first] += mass * first_length;
+        for (int j = first + 1; j < last; j++) masses[j] += mass;
+        if (last > first && last < last_cell) masses[last] += mass * (end - last);
+        if (!stiffnesses) continue;
+        stiffnesses[first] += stiffness * first_length;
+        for (int j = first + 1; j < last; j++) stiffnesses[j] += stiffness;
+        if (last > first && last < last_cell) stiffnesses[last] += stiffness * (end - last);
     }
 }
 

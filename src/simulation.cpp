@@ -407,6 +407,7 @@ struct PrepareTask {
     int density_count;
     double min_density;
     double *mass, *spare_mass; // only in cells with fluid. The second one is before sharing it
+    double* density; // inside of each cell of the domain, the last time it was computed. Only when a lens moves
     double* taken_mass; // what cells without enough mass take from each neighbor, divided by the flux between both and by its spare mass
     int* row_first_source;
     // Only when something moves
@@ -442,7 +443,8 @@ static void prepareTask(ThreadPool* pool, int thread_index, int, void* data) {
     // Inside of a loop over columns, goes over the groups of cells that are already done
     #define SKIP_DONE_GROUPS if (column % TILE_CELLS == 0 && task->group_kinds[row * tiles_per_side + column / TILE_CELLS] != KIND_MIXED) { column += TILE_CELLS - 1; continue; }
     const uint8_t* kinds = task->cell_kinds;
-    #define IS_FAR_FROM_BOUNDARIES (kinds[cell] == KIND_FULL && kinds[cell - 1] == KIND_FULL && kinds[cell + 1] == KIND_FULL && kinds[cell - stride] == KIND_FULL && kinds[cell + stride] == KIND_FULL)
+    #define IS_FAR_FROM_BOUNDARIES (kinds[cell] == KIND_FULL && kinds[cell - 1] == KIND_FULL && kinds[cell + 1] == KIND_FULL && kinds[cell - stride] == KIND_FULL && kinds[cell + stride] == KIND_FULL \
+        && (!cells->stiffness || (kinds[cell - stride - 1] == KIND_FULL && kinds[cell - stride + 1] == KIND_FULL && kinds[cell + stride - 1] == KIND_FULL && kinds[cell + stride + 1] == KIND_FULL)))
     // Of the first row of tiles, null if everything has to be computed
     const uint8_t* touched_tiles = task->touched_tiles;
     const int tiles_per_side = (n + TILE_CELLS - 1) / TILE_CELLS;
@@ -518,7 +520,7 @@ static void prepareTask(ThreadPool* pool, int thread_index, int, void* data) {
             for (int column = first; column < last; column++) {
                 const int cell = (row + 1) * stride + column + 1;
                 const bool is_full = cells->volume[cell] == 1.0 && cells->aperture[0][cell] == 1.0 && cells->aperture[0][cell + 1] == 1.0 && cells->aperture[1][cell] == 1.0 && cells->aperture[1][cell + stride] == 1.0;
-                task->cell_kinds[cell] = cells->first_fragment[cell] >= 0 ? KIND_MIXED : is_full && cells->mass == cells->volume ? KIND_FULL : cells->volume[cell] == 0.0 ? KIND_SOLID : KIND_MIXED;
+                task->cell_kinds[cell] = cells->first_fragment[cell] >= 0 ? KIND_MIXED : is_full && cells->mass[cell] == 1.0 && (!cells->stiffness || cells->stiffness[cell] == 1.0) ? KIND_FULL : cells->volume[cell] == 0.0 ? KIND_SOLID : KIND_MIXED;
             }
         }
     }
@@ -537,6 +539,10 @@ static void prepareTask(ThreadPool* pool, int thread_index, int, void* data) {
                     for (int i = 0; i < 3; i++) memcpy(&around[i], task->cell_kinds + cell + (i - 1) * stride, sizeof(uint64_t));
                     if (around[0] == expected && around[1] == expected && around[2] == expected && task->cell_kinds[cell - 1] == task->cell_kinds[cell]
                         && task->cell_kinds[cell + TILE_CELLS] == task->cell_kinds[cell]) kind = task->cell_kinds[cell];
+                    // If the slope jumps in some lens the equations also have the corners
+                    for (int i = -1; i <= 1 && cells->stiffness; i += 2) {
+                        if (task->cell_kinds[cell + i * stride - 1] != kind || task->cell_kinds[cell + i * stride + TILE_CELLS] != kind) kind = KIND_MIXED;
+                    }
                 }
                 const bool is_same = touched_tiles && *group_kind == kind;
                 *group_kind = kind;
@@ -1157,6 +1163,9 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
                 if (cells->volume[cell] > 0.0) max_speed = fmax(max_speed, sqrt((cells->stiffness ? cells->stiffness[cell] : cells->volume[cell]) / cells->mass[cell]));
             }
             if (cells->moving) max_speed = fmax(max_speed, 1.0); // what covers it can go away
+            for (int i = 0; i < scene->shape_count; i++) {
+                if (scene->shapes[i].type == SHAPE_LENS && !motionIsStill(&scene->shapes[i].motion)) max_speed = fmax(max_speed, scene->shapes[i].wave_speed / scene->wave_speed);
+            }
             edge_absorptions[side] = MAX_LAYER_ABSORPTION * max_speed * scene->wave_speed / simulation->cell_size;
             max_absorption = fmax(max_absorption, edge_absorptions[side]);
         }
@@ -1208,6 +1217,9 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
         task->min_density = fmin(task->min_density, density);
     }
     task->taken_mass = memoryArenaPushArrayUncleared<double>(scratch, domain_cell_count);
+    bool has_moving_lens = false;
+    for (int i = 0; i < scene->shape_count; i++) has_moving_lens = has_moving_lens || (scene->shapes[i].type == SHAPE_LENS && !motionIsStill(&scene->shapes[i].motion));
+    if (has_moving_lens) task->density = memoryArenaPushArrayUncleared<double>(scratch, domain_cell_count);
     task->row_first_source = memoryArenaPushArray<int>(scratch, simulation->rows + 2);
     for (int i = 0; i < scene->pulse_count; i++) task->pulse_copy_count += repeaterPlaceCount(&scene->pulses[i].repeater);
     task->near_pulses = memoryArenaPushArray<PulseCopy>(scratch, (size_t)thread_count * task->pulse_copy_count);
@@ -1220,13 +1232,14 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
         for (int i = 0; i < task->density_count; i++) max_density = fmax(max_density, task->densities[i]);
         const double max_speed = cells->moving->max_speed * sqrt(max_density) / scene->wave_speed;
         if (max_speed > MAX_SHAPE_SPEED * (1.0 + 1e-9)) {
-            snprintf(error, error_size, "a shape moves at %.2f times the speed of the waves, the maximum is %.2f", max_speed, MAX_SHAPE_SPEED);
+            snprintf(error, error_size, "a shape moves at %.2f times the speed of the slowest waves, the maximum is %.2f", max_speed, MAX_SHAPE_SPEED);
             scratch->used = scratch_start;
             return false;
         }
         task->steps_per_movement = max_speed <= MAX_SLOW_SPEED ? 2 : 1;
     }
     threadPoolRun(pool, thread_count, prepareTask, task);
+    for (size_t i = 0; i < domain_cell_count && task->density; i++) task->density[i] = cells->volume[i] > 0.0 ? cells->mass[i] / cells->volume[i] : 0.0;
     double max_layer_stiffness = 0.0;
     if (simulation->has_layers) {
         computeLayers(task, nullptr);
@@ -1870,6 +1883,44 @@ static void advanceTask(ThreadPool* pool, int thread_index, int, void* data) {
     simulation->time = time;
 }
 
+struct ChangeDensityTask {
+    PrepareTask* preparation;
+    int next_row;
+};
+
+// When a lens moves, what does not change in each place is density * u_t: with it u and its flux across the boundary
+// of the lens, stiffness * du/dn + density * u_t * (its velocity), are continuous. This is a medium whose properties move, and nothing
+// drags the waves.
+static void changeDensityTask(ThreadPool*, int, int, void* data) {
+    ChangeDensityTask* task = (ChangeDensityTask*)data;
+    PrepareTask* preparation = task->preparation;
+    Simulation* simulation = preparation->simulation;
+    const CutCells* cells = preparation->cells;
+    const int n = simulation->cells_per_side, tiles_per_side = (n + TILE_CELLS - 1) / TILE_CELLS;
+    Real* v = simulation->fields.velocity;
+    int first_row, last_row;
+    while (threadPoolNextItems(&task->next_row, n, TILE_CELLS, &first_row, &last_row)) {
+        const uint8_t* row_tiles = preparation->touched_tiles + first_row / TILE_CELLS * tiles_per_side;
+        int first, last;
+        for (int tile = 0; nextTouchedCells(row_tiles, 1, n, &tile, &first, &last);) for (int row = first_row; row < last_row; row++) {
+            for (int column = first; column < last; column++) {
+                const int cell = (row + 1) * cells->stride + column + 1;
+                const double density = cells->volume[cell] > 0.0 ? cells->mass[cell] / cells->volume[cell] : 0.0, previous = preparation->density[cell];
+                preparation->density[cell] = density;
+                if (density == previous || density == 0.0 || previous == 0.0) continue;
+                const Real factor = (Real)(previous / density);
+                // The layers repeat the cells of the edges, and the corners the ones of the corners
+                const int grid_row = row + simulation->first_row + 1, grid_column = column + simulation->first_column + 1;
+                const int low_row = row == 0 ? 1 : grid_row, high_row = row == n - 1 ? simulation->rows : grid_row;
+                const int low_column = column == 0 ? 1 : grid_column, high_column = column == n - 1 ? simulation->columns : grid_column;
+                for (int i = low_row; i <= high_row; i++) {
+                    for (int j = low_column; j <= high_column; j++) v[(size_t)i * simulation->stride + j] *= factor;
+                }
+            }
+        }
+    }
+}
+
 struct PushWallsTask {
     PrepareTask* preparation;
     int next_row;
@@ -1924,6 +1975,10 @@ static void moveShapes(Simulation* simulation, ThreadPool* pool, int thread_coun
     task->touched_tiles = cells->moving->tiles[1];
     task->changed_cell_count = task->next_cleaned[0] = task->next_cleaned[1] = task->next_kind = task->next_group = task->next_classified = task->next_weighed = task->next_taking = task->next_giving = task->next_written = 0;
     threadPoolRun(pool, thread_count, prepareTask, task);
+    if (task->density) {
+        ChangeDensityTask change_task = {task, 0};
+        threadPoolRun(pool, thread_count, changeDensityTask, &change_task);
+    }
 
     // There are few of these cells
     Real *u = simulation->fields.displacement, *v = simulation->fields.velocity;

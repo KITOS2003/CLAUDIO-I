@@ -57,7 +57,7 @@ static void testInput(Interface* i, GLFWwindow*) {
     if (f == 144) s->damping = 0.5; CHORD(147, ImGuiKey_Q, false)
     if (f == 151) { expect(!i->should_quit && ImGui::IsPopupOpen("Unsaved changes", ImGuiPopupFlags_AnyPopup), "quitting with changes asks first"); }
     TAP(152, ImGuiKey_Escape) if (f == 156) expect(!i->should_quit && i->pending_action == FILE_ACTION_NONE && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup), "Esc cancels");
-    CHORD(157, ImGuiKey_O, false) if (f == 161) { expect(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup) && i->files->count == 13, "open dialog lists the scenes"); } TAP(162, ImGuiKey_Escape)
+    CHORD(157, ImGuiKey_O, false) if (f == 161) { expect(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup) && i->files->count == 14, "open dialog lists the scenes"); } TAP(162, ImGuiKey_Escape)
     if (f == 166) { memcpy(i->saved_scene, s, sizeof(Scene)); } TAP(167, ImGuiKey_N) if (f == 171) expect(strstr(i->path, "/scenes/") != nullptr, "N opens the next scene");
     if (f == 172) { i->settings.grid_size = 256; i->cells_per_vertex = 2; i->should_restart = true; } if (f == 176) expect(i->status.cells_per_side == 512, "the resolution can change while running");
     CHORD(178, ImGuiKey_N, false) if (f == 182) expect(s->shape_count == 0 && !i->path[0] && i->status.is_valid && i->is_editing, "new scene");
@@ -586,7 +586,7 @@ static void testInput16(Interface* i) {
     if (f == 127) { CommonMotion common = commonMotion(s, 3); expect(common.is_common, "a group with the same motion"); n = i->history_count; cx = common.center.x; cy = common.center.y; }
     DRAGFROM(128, cx + 0.2, cy, cx, cy + 0.1) if (f == 141) { expect(NEAR(m.velocity.y, 0.1) && NEAR(m.velocity.x, 0.0) && !memcmp(&s->shapes[0].motion, &s->shapes[1].motion, sizeof(Motion)) && ok && i->history_count == n + 1, "has a single arrow for all of it"); }
     // lenses
-    if (f == 142) { selectItems(i, {1, 0}); sceneSetShapeType(s, 0, SHAPE_LENS); } if (f == 146) expect(motionIsStill(&m) && ok, "a lens stops moving");
+    if (f == 142) { selectItems(i, {1, 0}); sceneSetShapeType(s, 0, SHAPE_LENS); } if (f == 146) expect(!motionIsStill(&m) && ok && i->status.irregular_cell_count > 0, "lenses move too");
     // too fast
     if (f == 147) { sceneSetShapeType(s, 0, SHAPE_OBSTACLE); sceneSetMotion(s, 1, {{0.8, 0.0}, 0.0, 0.0, {}}, {}); } if (f == 151) { expect(!i->status.is_valid && strstr(i->status.error, "0.80 times"), "too fast shows an error"); printf("       %s\n", i->status.error); }
     if (f == 152) { sceneSetMotion(s, 1, {{0.3, 0.0}, 0.0, 0.0, {}}, {}); sceneSetMotion(s, 2, {}, {}); i->is_paused = false; }

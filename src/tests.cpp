@@ -1536,6 +1536,58 @@ int main() {
             check(errors[1] < 0.01 && (order > 1.6 || errors[1] < 2e-3), "a moving boundary does not reflect waves as it should");
         }
 
+        // A pulse that enters a lens that moves. The heights are the same as if it was still, and the lengths are not
+        for (int test = 0; test < 6; test++) {
+            const double velocity = test % 2 == 0 ? 0.2 : -0.2, end_time = 1.0, lens_start = 0.2;
+            const double lens_speed = test == 4 || test == 5 ? 1.8 : 1.0 / 1.5, slope_ratio = test == 2 || test == 3 ? 2.25 : 1.0;
+            const double impedance = 1.0 / (slope_ratio * lens_speed);
+            auto evaluate = [&](double x, double time) {
+                auto pulse = [](double position) { return exp(-(position + 0.35) * (position + 0.35) / 0.04); };
+                if (x < lens_start + velocity * time) {
+                    const double contact_time = (x + time - lens_start) / (1.0 + velocity);
+                    return pulse(x - time) + (1.0 - impedance) / (1.0 + impedance) * pulse(lens_start - (1.0 - velocity) * contact_time);
+                }
+                const double contact_time = (x - lens_speed * time - lens_start) / (velocity - lens_speed);
+                return 2.0 / (1.0 + impedance) * pulse(lens_start - (1.0 - velocity) * contact_time);
+            };
+            double errors[2];
+            for (int i = 0; i < 2; i++) {
+                const int n = 64 << i;
+                arena.used = arena_start;
+                scratch.used = 0;
+                emptyScene(scene, {BOUNDARY_ABSORBING});
+                const int periodic = sceneAddBoundaryCondition(scene, {BOUNDARY_PERIODIC, 0.0, 0.0, 0.0, 0.0, "periodic"});
+                scene->edge_conditions[EDGE_BOTTOM] = scene->edge_conditions[EDGE_TOP] = periodic;
+                sceneAddRectangle(scene, SHAPE_LENS, 0, {{lens_start + 1.5, 0.0}, 3.0, 3.0, 0.0});
+                scene->shapes[0].wave_speed = lens_speed;
+                scene->shapes[0].slope_ratio = slope_ratio;
+                scene->shapes[0].motion.velocity.x = velocity;
+                if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+                const int step_count = (int)ceil(end_time / simulation->time_step);
+                double square_sum = 0.0;
+                for (int pass = 0; pass < 2; pass++) {
+                    for (int row = 0; row < n; row++) {
+                        for (int column = 0; column < n; column++) {
+                            const int cell = simulationCell(simulation, column, row);
+                            const double x = -1.0 + (column + 0.5) * simulation->cell_size, epsilon = 1e-4;
+                            if (pass == 0) {
+                                simulation->fields.displacement[cell] = evaluate(x, 0.0);
+                                simulation->fields.velocity[cell] = (evaluate(x, epsilon) - evaluate(x, -epsilon)) / (2.0 * epsilon);
+                            } else {
+                                const double difference = simulation->fields.displacement[cell] - evaluate(x, end_time);
+                                square_sum += difference * difference;
+                            }
+                        }
+                    }
+                    if (pass == 0) simulationAdvance(simulation, pool, core_count, end_time / step_count, step_count, INFINITY);
+                }
+                errors[i] = sqrt(square_sum) / n;
+            }
+            const double order = log2(errors[0] / errors[1]);
+            printf("lens of speed %.2f and slope ratio %.2f at %5.2f: rms error %.2e with 64 cells, %.2e with 128, order %.2f\n", lens_speed, slope_ratio, velocity, errors[0], errors[1], order);
+            check(errors[1] < 0.01 && (order > 1.6 || errors[1] < 2e-3), "waves don't enter a moving lens as they should");
+        }
+
         // Everything that can move, around a lens and through the edges
         auto createScene = [&](BoundaryType wall, BoundaryType edge, double speed) {
             emptyScene(scene, {edge});
@@ -1548,10 +1600,20 @@ int main() {
             sceneAddCircle(scene, SHAPE_OBSTACLE, condition, {0.7, 0.7}, 0.15);
             scene->shapes[3].motion.velocity = {0.8 * speed, 0.3 * speed};
         };
+        // Under and over the others
+        auto addMovingLenses = [&](double speed) {
+            sceneAddCircle(scene, SHAPE_LENS, 1, {0.3, -0.3}, 0.35);
+            scene->shapes[scene->shape_count - 1].motion = {{-0.8 * speed, 0.5 * speed}, 1.5 * speed, 0.0, {}};
+            sceneAddRectangle(scene, SHAPE_LENS, 1, {{-0.4, 0.1}, 0.3, 0.7, 20.0});
+            scene->shapes[scene->shape_count - 1].motion = {{0.2 * speed, 0.0}, 0.0, 70.0 * speed, {}};
+            for (int i = 1; i <= 2; i++) scene->shapes[scene->shape_count - i].wave_speed = i == 1 ? 0.8 : 1.3;
+            scene->shapes[scene->shape_count - 1].slope_ratio = 1.6;
+        };
 
         // Without waves they make no sound. A Neumann boundary doesn't notice a constant either
-        for (int test = 0; test < 2; test++) {
-            createScene(BOUNDARY_NEUMANN, test == 0 ? BOUNDARY_PERIODIC : BOUNDARY_NEUMANN, 0.45);
+        for (int test = 0; test < 3; test++) {
+            createScene(BOUNDARY_NEUMANN, test == 0 ? BOUNDARY_PERIODIC : BOUNDARY_NEUMANN, test == 2 ? 0.35 : 0.45);
+            if (test == 2) addMovingLenses(0.35);
             arena.used = arena_start;
             scratch.used = 0;
             if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, 96, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
@@ -1566,10 +1628,11 @@ int main() {
         }
 
         // What is computed only near them is the same as computing everything again where they are now
-        for (int test = 0; test < 3; test++) {
-            createScene(test == 0 ? BOUNDARY_DIRICHLET : BOUNDARY_NEUMANN, test == 2 ? BOUNDARY_PERIODIC : BOUNDARY_NEUMANN, 0.3);
+        for (int test = 0; test < 4; test++) {
+            createScene(test == 0 ? BOUNDARY_DIRICHLET : BOUNDARY_NEUMANN, test >= 2 ? BOUNDARY_PERIODIC : BOUNDARY_NEUMANN, 0.3);
             if (test == 2) sceneAddCircle(scene, SHAPE_LENS, 1, {0.1, 0.1}, 0.4);
             if (test == 2) scene->shapes[4].wave_speed = 0.8;
+            if (test == 3) addMovingLenses(0.3);
             arena.used = arena_start;
             scratch.used = 0;
             const int n = 92; // the last tiles are not complete
@@ -1606,9 +1669,10 @@ int main() {
         }
 
         // It doesn't depend on the threads, nor on how many steps are asked for each time. And it does not explode
-        for (int test = 0; test < 6; test++) {
+        for (int test = 0; test < 8; test++) {
             const BoundaryType wall = test % 3 == 0 ? BOUNDARY_NEUMANN : test % 3 == 1 ? BOUNDARY_DIRICHLET : BOUNDARY_ABSORBING;
-            createScene(wall, test < 3 ? BOUNDARY_PERIODIC : BOUNDARY_ABSORBING, test < 3 ? 0.45 : 0.12);
+            createScene(wall, test < 3 || test == 6 ? BOUNDARY_PERIODIC : BOUNDARY_ABSORBING, test < 3 ? 0.45 : test < 6 ? 0.12 : 0.35);
+            if (test >= 6) addMovingLenses(0.35);
             sceneAddPulse(scene, {-0.6, -0.7}, 0.1, 1.0);
             const int thread_counts[] = {1, 3, 8, 16}, call_steps[] = {1, 7, 2, 50}, n = 96;
             uint64_t expected = 0;
@@ -1638,14 +1702,14 @@ int main() {
                 if (i == 0) expected = hash;
                 check(hash == expected, "with moving shapes the result depends on the threads or the calls");
             }
-            printf("%s, maximum %.2f after 400 steps\n", test % 3 == 0 ? "Neumann" : test % 3 == 1 ? "Dirichlet" : "absorbing", max_height);
+            printf("%s%s, maximum %.2f after 400 steps\n", test >= 6 ? "with moving lenses, " : "", test % 3 == 0 ? "Neumann" : test % 3 == 1 ? "Dirichlet" : "absorbing", max_height);
             check(max_height < 1.0, "moving shapes make the waves grow");
         }
 
         // Through absorbing edges, that repeat the last cells in their layers, while a beam reaches them
-        for (int test = 0; test < 2; test++) {
+        for (int test = 0; test < 4; test++) {
             emptyScene(scene, {BOUNDARY_ABSORBING});
-            const int condition = sceneAddBoundaryCondition(scene, {test == 0 ? BOUNDARY_NEUMANN : BOUNDARY_ABSORBING, 0.0, 0.0, 0.0, 0.0, "moving"});
+            const int condition = sceneAddBoundaryCondition(scene, {test != 1 ? BOUNDARY_NEUMANN : BOUNDARY_ABSORBING, 0.0, 0.0, 0.0, 0.0, "moving"});
             const double speed = 0.3;
             sceneAddCircle(scene, SHAPE_OBSTACLE, condition, {0.8, 0.1}, 0.2);
             scene->shapes[0].motion = {{speed, 0.1 * speed}, speed / 0.35, 0.0, {}};
@@ -1653,6 +1717,11 @@ int main() {
             scene->shapes[1].motion = {{-0.6 * speed, -0.6 * speed}, speed / 0.2, 0.0, {}};
             sceneAddRectangle(scene, SHAPE_OBSTACLE, condition, {{0.0, -0.7}, 0.05, 0.9, 0.0});
             scene->shapes[2].motion = {{0.8 * speed, 0.0}, speed / 0.5, 0.0, {}};
+            for (int i = 0; i < 3 && test >= 2; i++) {
+                sceneSetShapeType(scene, i, SHAPE_LENS);
+                scene->shapes[i].wave_speed = i == 1 ? 1.5 : 0.65;
+                scene->shapes[i].slope_ratio = test == 3 ? 1.7 : 1.0;
+            }
             sceneAddPulse(scene, {-0.3, 0.3}, 0.25, 1.0);
             scene->pulses[0].angular_frequency = 15.0;
             scene->pulses[0].direction = 200.0;
@@ -1666,7 +1735,7 @@ int main() {
                     if (simulation->has_fluid[cell]) max_height = fmax(max_height, fabs(simulation->fields.displacement[cell]));
                 }
             }
-            printf("through absorbing edges, maximum %.2f after 4000 steps\n", max_height);
+            printf("%s through absorbing edges, maximum %.2f after 4000 steps\n", test < 2 ? "obstacles" : "lenses", max_height);
             check(max_height < 2.0, "shapes that move through absorbing edges make the waves grow");
         }
 
@@ -1674,10 +1743,6 @@ int main() {
         arena.used = arena_start;
         scratch.used = 0;
         check(!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, 32, MAX_THREADS, error, sizeof(error)), "a shape that moves too fast is accepted");
-        createScene(BOUNDARY_NEUMANN, BOUNDARY_NEUMANN, 0.1);
-        sceneAddCircle(scene, SHAPE_LENS, 0, {0.0, 0.0}, 0.2);
-        scene->shapes[4].motion.velocity.x = 0.1;
-        check(!sceneValidate(scene, error, sizeof(error)), "a lens that moves is accepted");
         scratch.used = 0;
     }
 

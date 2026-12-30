@@ -1,0 +1,15 @@
+# A lens that goes up and down. The focus goes with it, later, because the waves
+# that are there now crossed the lens some time ago.
+wave_speed 1
+damping 0
+
+boundary absorbing   absorbing
+boundary oscillating dirichlet 0 0.4 40 0
+
+edges oscillating absorbing absorbing absorbing
+
+shape lens biconvex
+    speed 0.625
+    moves 0 0.12 0.4
+    ellipse absorbing -1.475 0 1.325 1.325 0 -31.890791801845715 31.890791801845715
+    ellipse absorbing 0.775 0 1.325 1.325 0 148.10920819815428 211.89079180184572

@@ -106,7 +106,7 @@ struct Shape {
     // plane. The square of the refractive index is light with its magnetic field out of the plane.
     // With sound it is the density, relative to the one outside.
     double slope_ratio;
-    Motion motion; // lenses can't move
+    Motion motion;
 };
 
 struct Rectangle {
@@ -238,6 +238,7 @@ int repeaterPlaceCount(const Repeater* repeater);
 bool repeaterOffset(const Repeater* repeater, int copy, Vector2* offset, bool is_exact = false);
 bool motionIsStill(const Motion* motion);
 Placement motionPlacement(const Motion* motion, Vector2 shape_center, double time);
+Vector2 placementPoint(const Placement* placement, Vector2 point); // where a point of the shape is
 int repeaterCopyCount(const Repeater* repeater); // without the empty places
 Vector2 repeaterCenter(const Repeater* repeater); // of the whole set, from the first copy
 // Box of all the offsets, with its axes rotated
