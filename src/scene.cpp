@@ -87,6 +87,23 @@ Vector2 curveDerivative(const Curve* curve, double t) {
     return {};
 }
 
+bool motionIsStill(const Motion* motion) {
+    return motion->velocity.x == 0.0 && motion->velocity.y == 0.0 && motion->angular_velocity == 0.0;
+}
+
+Placement motionPlacement(const Motion* motion, double time) {
+    const double frequency = motion->angular_frequency, angle = motion->angular_velocity * time;
+    const double duration = frequency > 0.0 ? sin(frequency * time) / frequency : time, speed = frequency > 0.0 ? cos(frequency * time) : 1.0;
+    Placement placement;
+    placement.center = motion->center;
+    placement.offset = {motion->velocity.x * duration, motion->velocity.y * duration};
+    placement.cosine = cos(angle);
+    placement.sine = sin(angle);
+    placement.velocity = {motion->velocity.x * speed, motion->velocity.y * speed};
+    placement.angular_velocity = motion->angular_velocity;
+    return placement;
+}
+
 int repeaterPlaceCount(const Repeater* repeater) {
     return (int)(repeater->count * (repeater->row_count > 1 ? repeater->row_count : 1));
 }
@@ -238,6 +255,15 @@ bool sceneValidate(const Scene* scene, char* error, size_t error_size) {
             return false;
         }
         if (!repeaterValidate(&shape->repeater, "shape", i + 1, error, error_size)) return false;
+        const Motion* motion = &shape->motion;
+        if (!isfinite(motion->velocity.x) || !isfinite(motion->velocity.y) || !isfinite(motion->center.x) || !isfinite(motion->center.y) || !isfinite(motion->angular_velocity) || !(motion->angular_frequency >= 0.0 && isfinite(motion->angular_frequency))) {
+            snprintf(error, error_size, "the motion of shape %d has invalid values", i + 1);
+            return false;
+        }
+        if (shape->type == SHAPE_LENS && !motionIsStill(motion)) {
+            snprintf(error, error_size, "shape %d is a lens, that can't move", i + 1);
+            return false;
+        }
         total_copies += repeaterPlaceCount(&shape->repeater);
         if (total_copies > MAX_TOTAL_COPIES) {
             snprintf(error, error_size, "all the repeaters together have more than %d places", MAX_TOTAL_COPIES);

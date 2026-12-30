@@ -14,6 +14,15 @@ static const double MAX_STIFFNESS_RATIO = 8.0;
 static const double MAX_ABSORPTION_RATIO = 3.0;
 static const double MIN_CELL_VOLUME = 1e-6;
 
+// Moving shapes are placed for every two steps, that is twice as fast as doing it in each one and
+// as exact while they are slow. The fastest point of a shape, relative to the waves:
+static const double MAX_SLOW_SPEED = 0.2;
+static const double MAX_SHAPE_SPEED = 0.5; // more has not been tested. From 1 the waves could not get away
+// What a moving Neumann boundary adds to a cell is proportional to its velocity, and could make it grow too
+// much before the shape is placed again. This limits it with a minimum mass, only small cells reach it
+static const double MAX_GROWTH = 4.0; // c / cell_size, divided by the steps of each placement
+static const int MAX_UNCOVERED_FRACTION = 8; // of the cells, in a single step
+
 // Length of the source of a beam, in wavelengths. What it sends backwards is
 // exp(-(4 pi length)^2 / 2) = 3e-6 times the beam
 static const double BEAM_SOURCE_LENGTH = 0.4;
@@ -45,6 +54,12 @@ enum CellState {
     CELL_ELIMINATED, // mostly solid cell cut by a Dirichlet boundary
 };
 
+enum CellKind {
+    KIND_SOLID,
+    KIND_FULL,  // without any boundary, also in its faces
+    KIND_MIXED,
+};
+
 struct CellFluxes {
     double neighbors[4]; // indexed by DomainEdge
     double corners[4];   // see IrregularCell
@@ -53,6 +68,9 @@ struct CellFluxes {
     double absorption;
     double absorbed_mass;
     bool is_fixed; // has a Dirichlet boundary
+    // Of the ones that move
+    Vector2 wall_velocity; // of Dirichlet boundaries, multiplied by their part of the diagonal
+    double growth;         // of Neumann boundaries: area that they leave to the fluid per unit of time, divided by the cell size and multiplied by the density
     BoundarySource sources[16];
     int source_count;
 };
@@ -81,7 +99,7 @@ size_t simulationArenaSize(int cells_per_side, int max_thread_count) {
     size_t row_buffers = (size_t)max_thread_count * (2 + (2 + LAYER_FIELDS) * BUFFERED_STAGES * START_RING_ROWS) * (side + 30) * sizeof(Real);
     row_buffers += (side + 2 * MAX_STAGES * max_thread_count) * BLOCK_EDGE_STRIDE * sizeof(Real);
     row_buffers += 2 * LAYER_FIELDS * (2 * LAYER_CELLS + PACKED_LAYER_COLUMNS) * side * sizeof(Real) + 4 * side * (6 * sizeof(Real) + 16 * sizeof(LayerSource));
-    return row_buffers + cells * (4 * sizeof(Real) + sizeof(double) + 2 + sizeof(IrregularCell) + sizeof(RegularRun) + sizeof(CellRun) + sizeof(BoundarySource) + sizeof(BoundaryPoint)
+    return row_buffers + cells * (4 * sizeof(Real) + sizeof(double) + 2 + sizeof(IrregularCell) + sizeof(RegularRun) + sizeof(CellRun) + sizeof(BoundarySource) + sizeof(BoundaryPoint) + sizeof(Vector2)
         + BEAM_VALUES_PER_CELL * sizeof(Real)) + cells / CELLS_PER_BEAM_RUN * sizeof(BeamRun) + 1024 * 1024;
 }
 
@@ -170,7 +188,7 @@ static bool computeKinkedSquare(double stiffness[4][4], const SegmentStiffness* 
 // Fluxes through the faces and the boundary of a cell, in units where the
 // distance between cells is 1. All of them are exact for linear functions.
 static void computeCellFluxes(CellFluxes* fluxes, const Scene* scene, const CutCells* cells, const uint8_t* states,
-                              const int* main_conditions, int column, int row) {
+                              const int* main_surfaces, int column, int row) {
     const int n = cells->cells_per_side;
     const int stride = cells->stride;
     const int cell = (row + 1) * stride + column + 1;
@@ -182,8 +200,10 @@ static void computeCellFluxes(CellFluxes* fluxes, const Scene* scene, const CutC
 
     // Boundary conditions discretized at some distance of the center of the cell
     struct BoundaryPiece {
-        int boundary_condition;
+        int surface;
         double length, distance;
+        Vector2 normal;   // as long as the piece, only in the ones inside of the cell
+        Vector2 position; // from the center of the cell
     };
     BoundaryPiece pieces[8];
     int piece_count = 0;
@@ -235,7 +255,7 @@ static void computeCellFluxes(CellFluxes* fluxes, const Scene* scene, const CutC
             continue;
         }
         if (is_domain_edge[side] && !is_periodic) {
-            pieces[piece_count++] = {edge_condition, aperture, 0.5};
+            pieces[piece_count++] = {edge_condition, aperture, 0.5, {}, {}};
             continue;
         }
         int neighbor = cell + neighbor_offsets[side];
@@ -259,13 +279,13 @@ static void computeCellFluxes(CellFluxes* fluxes, const Scene* scene, const CutC
         const CenterCrossing* crossing = &cells->crossing[side / 2][side % 2 ? neighbor : cell];
         bool is_upper = side % 2 == 1;
         double distance = 0.5;
-        int condition = -1;
+        int surface = -1;
         if (crossing->first >= 0.0f) {
             distance = is_upper ? crossing->first : 1.0 - crossing->last;
-            condition = is_upper ? crossing->first_condition : crossing->last_condition;
+            surface = is_upper ? crossing->first_surface : crossing->last_surface;
         }
-        if (condition < 0 || scene->boundary_conditions[condition].type != BOUNDARY_DIRICHLET) condition = main_conditions[neighbor];
-        pieces[piece_count++] = {condition, aperture, distance};
+        if (surface < 0 || scene->boundary_conditions[surfaceCondition(surface)].type != BOUNDARY_DIRICHLET) surface = main_surfaces[neighbor];
+        pieces[piece_count++] = {surface, aperture, distance, {}, {(side == 1) * distance - (side == 0) * distance, (side == 3) * distance - (side == 2) * distance}};
     }
 
     for (int i = 0; i < 4; i++) {
@@ -297,7 +317,7 @@ static void computeCellFluxes(CellFluxes* fluxes, const Scene* scene, const CutC
             // The boundary matches the faces, or only cuts a corner so small
             // that no sample found it
             fragments[0] = {};
-            fragments[0].boundary_condition = main_conditions[cell];
+            fragments[0].surface = main_surfaces[cell];
             if (fabs(total_normal.x) > 1e-9) fragments[0].position_sum.x = copysign(0.5, total_normal.x);
             if (fabs(total_normal.y) > 1e-9) fragments[0].position_sum.y = copysign(0.5, total_normal.y);
             fragments[0].weight_sum = 1.0;
@@ -309,25 +329,36 @@ static void computeCellFluxes(CellFluxes* fluxes, const Scene* scene, const CutC
         for (int i = 0; i < fragment_count; i++) {
             const BoundaryFragment* fragment = &fragments[i];
             double length = hypot(fragment->normal.x, fragment->normal.y);
-            if (length < 1e-9 || fragment->boundary_condition < 0) continue;
+            if (length < 1e-9 || fragment->surface < 0) continue;
             double distance = (fragment->normal.x * fragment->position_sum.x + fragment->normal.y * fragment->position_sum.y)
                 / (length * fragment->weight_sum);
-            pieces[piece_count++] = {fragment->boundary_condition, length, distance};
+            pieces[piece_count++] = {fragment->surface, length, distance, fragment->normal, {fragment->position_sum.x / fragment->weight_sum, fragment->position_sum.y / fragment->weight_sum}};
         }
     }
 
     for (int i = 0; i < piece_count; i++) {
         const BoundaryPiece* piece = &pieces[i];
-        const BoundaryCondition* condition = &scene->boundary_conditions[piece->boundary_condition];
+        const int condition_index = surfaceCondition(piece->surface);
+        const BoundaryCondition* condition = &scene->boundary_conditions[condition_index];
         double coefficient = 0.0;
+        Vector2 velocity = {};
+        const int moving_shape = surfaceMovingShape(piece->surface);
+        if (moving_shape >= 0) {
+            const Placement* placement = &cells->moving->placements[moving_shape];
+            const double x = -1.0 + (column + 0.5 + piece->position.x) * 2.0 / n - placement->center.x - placement->offset.x;
+            const double y = -1.0 + (row + 0.5 + piece->position.y) * 2.0 / n - placement->center.y - placement->offset.y;
+            velocity = {placement->velocity.x - placement->angular_velocity * y, placement->velocity.y + placement->angular_velocity * x};
+        }
         if (condition->type == BOUNDARY_DIRICHLET) {
             // Very small distances only pin the cell to the value of the boundary
             double distance = piece->distance > 1e-3 ? piece->distance : 1e-3;
             coefficient = stiffness * piece->length / distance;
             fluxes->diagonal += coefficient;
             fluxes->is_fixed = true;
+            fluxes->wall_velocity = {fluxes->wall_velocity.x + coefficient * velocity.x, fluxes->wall_velocity.y + coefficient * velocity.y};
         } else if (condition->type == BOUNDARY_NEUMANN) {
             coefficient = stiffness * piece->length * 2.0 / n; // the value is a slope, measured in the units of the domain
+            fluxes->growth += density * (piece->normal.x * velocity.x + piece->normal.y * velocity.y);
         } else if (condition->type == BOUNDARY_ABSORBING) {
             // The flux is proportional to the velocity in the boundary, which is
             // v - distance / c * u_tt. The second term acts as a negative mass.
@@ -336,7 +367,7 @@ static void computeCellFluxes(CellFluxes* fluxes, const Scene* scene, const CutC
         }
         bool is_homogeneous = condition->offset == 0.0 && condition->amplitude == 0.0;
         if (coefficient != 0.0 && !is_homogeneous) {
-            fluxes->sources[fluxes->source_count++] = {piece->boundary_condition, coefficient};
+            fluxes->sources[fluxes->source_count++] = {condition_index, coefficient};
         }
     }
 }
@@ -346,46 +377,80 @@ struct PulseCopy {
     int pulse;
 };
 
+// Cell where a moving shape was, and now there is fluid. Its values come from its neighbors
+struct UncoveredCell {
+    int cell; // of the grid
+    int neighbors[4];
+    double fluxes[4], flux_sum;
+    double wall_values; // sum of the ones of Dirichlet boundaries by their fluxes
+    Vector2 wall_velocity;
+    double growth;
+    double displacement, velocity;
+};
+
+// When something moves this is kept, to compute again only what changes. touched_tiles is null the first time
 struct PrepareTask {
     Simulation* simulation;
+    const uint8_t *traced_tiles, *touched_tiles; // see MovingGeometry
+    bool is_moving;
+    int steps_per_movement, steps_left; // before moving the shapes again
     MemoryArena* arena; // of the simulation, only used by thread 0
     const Scene* scene;
-    const CutCells* cells;
+    CutCells* cells;
 
+    uint8_t* cell_kinds;   // CellKind
+    uint8_t* group_kinds;  // of the cells of each tile in each row. GROUP_MIXED if they need to be computed one by one
     uint8_t* states;
-    int* main_conditions;
+    int* main_surfaces;
     uint8_t* is_irregular;
     uint8_t* media; // index of the density of regular cells
     double densities[MAX_SHAPES + 1]; // different ones, divided by the stiffness, first the one outside of the lenses
     int density_count;
     double min_density;
-    double *mass, *spare_mass; // only in cells with fluid
-    uint8_t* row_lacks_mass;
+    double *mass, *spare_mass; // only in cells with fluid. The second one is before sharing it
+    double* taken_mass; // what cells without enough mass take from each neighbor, divided by the flux between both and by its spare mass
     int* row_first_source;
+    // Only when something moves
+    int* row_end_source;
+    Vector2* wall_velocities; // of each irregular cell: how much the slope of u accelerates it, for each unit of time since wall_time
+    Real* previous_layer; // three rows for each edge
+    int* changed_cells; // of the domain, the ones that the last movement has covered or uncovered. In any order
+    int changed_cell_count;
+    IrregularCell* thread_irregular_cells; // a row for each thread
+    BoundarySource* thread_sources;
+    UncoveredCell* uncovered_cells;
     PulseCopy* near_pulses; // pulse_copy_count for each thread
     int pulse_copy_count;
 
     // Rows still to do in each part, see threadPoolNextItems
-    int next_cleared, next_classified, next_weighed, next_counted, next_written;
+    int next_cleared, next_cleaned[2], next_kind, next_group, next_classified, next_weighed, next_taking, next_giving, next_counted, next_written;
     double max_stiffness[MAX_THREADS], max_damping[MAX_THREADS];
 };
 
-// Computes the equations of all the cells from their geometry. Every part needs
-// the previous one complete, and all of them go by rows.
+// Computes the equations of all the cells from their geometry, or only of the ones in touched
+// tiles. Every part needs the previous one complete, and all of them go by rows.
 static void prepareTask(ThreadPool* pool, int thread_index, int, void* data) {
     PrepareTask* task = (PrepareTask*)data;
     Simulation* simulation = task->simulation;
     const Scene* scene = task->scene;
-    const CutCells* cells = task->cells;
+    CutCells* cells = task->cells;
     uint8_t* states = task->states;
     uint8_t* is_irregular = task->is_irregular;
-    int* main_conditions = task->main_conditions;
+    int* main_surfaces = task->main_surfaces;
     const int n = simulation->cells_per_side;
     const int stride = cells->stride; // of the domain. The indices of the results have the layers too
-    const int rows_per_group = 8;
+    const int rows_per_group = TILE_CELLS;
+    // Inside of a loop over columns, goes over the groups of cells that are already done
+    #define SKIP_DONE_GROUPS if (column % TILE_CELLS == 0 && task->group_kinds[row * tiles_per_side + column / TILE_CELLS] != KIND_MIXED) { column += TILE_CELLS - 1; continue; }
+    const uint8_t* kinds = task->cell_kinds;
+    #define IS_FAR_FROM_BOUNDARIES (kinds[cell] == KIND_FULL && kinds[cell - 1] == KIND_FULL && kinds[cell + 1] == KIND_FULL && kinds[cell - stride] == KIND_FULL && kinds[cell + stride] == KIND_FULL)
+    // Of the first row of tiles, null if everything has to be computed
+    const uint8_t* touched_tiles = task->touched_tiles;
+    const int tiles_per_side = (n + TILE_CELLS - 1) / TILE_CELLS;
+    int first, last; // columns to compute
     int first_row, last_row;
 
-    while (threadPoolNextItems(&task->next_cleared, simulation->rows + 2, rows_per_group, &first_row, &last_row)) {
+    while (!touched_tiles && threadPoolNextItems(&task->next_cleared, simulation->rows + 2, rows_per_group, &first_row, &last_row)) {
         const size_t grid_first = (size_t)first_row * simulation->stride, grid_count = (size_t)(last_row - first_row) * simulation->stride;
         SimulationFields* all_fields[] = {&simulation->fields, &simulation->next_fields};
         for (SimulationFields* fields : all_fields) {
@@ -400,36 +465,139 @@ static void prepareTask(ThreadPool* pool, int thread_index, int, void* data) {
         const size_t first = (size_t)first_row * stride, count = (size_t)((last_row < stride ? last_row : stride) - first_row) * stride;
         memset(states + first, 0, count);
         memset(is_irregular + first, 0, count);
-        for (size_t i = first; i < first + count; i++) main_conditions[i] = -1;
+        memset(task->cell_kinds + first, KIND_MIXED, count);
+        for (size_t i = first; i < first + count; i++) main_surfaces[i] = -1;
+    }
+    threadPoolBarrier(pool);
+
+    // Clean the geometry. Cells with almost no fluid don't have any, and nothing crosses their faces
+    while (threadPoolNextItems(&task->next_cleaned[0], n, rows_per_group, &first_row, &last_row)) {
+        const uint8_t* row_tiles = task->traced_tiles ? task->traced_tiles + first_row / TILE_CELLS * tiles_per_side : nullptr;
+        for (int tile = 0; nextTouchedCells(row_tiles, 1, n, &tile, &first, &last);) {
+            for (int row = first_row; row < last_row; row++) {
+                double *volume = cells->volume + (row + 1) * stride + 1, *cell_mass = cells->mass + (row + 1) * stride + 1;
+                for (int column = first; column < last; column++) {
+                    if (volume[column] < MIN_CELL_VOLUME) volume[column] = cell_mass[column] = 0.0;
+                }
+            }
+        }
+    }
+    threadPoolBarrier(pool);
+    for (int axis = 0; axis < 2 && thread_index == 0; axis++) {
+        const int step = axis == 0 ? 1 : stride, line_step = axis == 0 ? stride : 1;
+        for (int line = 1; line <= n && simulation->is_periodic[axis]; line++) {
+            double *low = &cells->aperture[axis][line * line_step + step], *high = low + n * step;
+            *low = *high = fmin(*low, *high);
+        }
+    }
+    threadPoolBarrier(pool);
+    while (threadPoolNextItems(&task->next_cleaned[1], n, rows_per_group, &first_row, &last_row)) {
+        const uint8_t* row_tiles = task->traced_tiles ? task->traced_tiles + first_row / TILE_CELLS * tiles_per_side : nullptr;
+        for (int tile = 0; nextTouchedCells(row_tiles, 1, n, &tile, &first, &last);) {
+            for (int row = first_row; row < last_row; row++) {
+                for (int column = first; column < last; column++) {
+                    const int cell = (row + 1) * stride + column + 1, position[2] = {column, row}, steps[2] = {1, stride};
+                    for (int axis = 0; axis < 2; axis++) {
+                        // The faces of the edges are the same one if they are periodic
+                        const int step = steps[axis], opposite = position[axis] == 0 ? cell + (n - 1) * step : cell - (n - 1) * step;
+                        const bool is_first = position[axis] == 0, is_last = position[axis] == n - 1;
+                        const bool has_solid = cells->volume[cell] == 0.0 || (is_first ? simulation->is_periodic[axis] && cells->volume[opposite] == 0.0 : cells->volume[cell - step] == 0.0);
+                        if (has_solid) cells->aperture[axis][cell] = 0.0;
+                        if (is_last && (cells->volume[cell] == 0.0 || (simulation->is_periodic[axis] && cells->volume[opposite] == 0.0))) cells->aperture[axis][cell + step] = 0.0;
+                    }
+                }
+            }
+        }
+    }
+    threadPoolBarrier(pool);
+
+    // Most of the cells are far from everything. They are found in groups, and if they were already the
+    // same there is nothing to do
+    while (threadPoolNextItems(&task->next_kind, n, rows_per_group, &first_row, &last_row)) {
+        const uint8_t* row_tiles = task->traced_tiles ? task->traced_tiles + first_row / TILE_CELLS * tiles_per_side : nullptr;
+        for (int tile = 0; nextTouchedCells(row_tiles, 1, n, &tile, &first, &last);) for (int row = first_row; row < last_row; row++) {
+            for (int column = first; column < last; column++) {
+                const int cell = (row + 1) * stride + column + 1;
+                const bool is_full = cells->volume[cell] == 1.0 && cells->aperture[0][cell] == 1.0 && cells->aperture[0][cell + 1] == 1.0 && cells->aperture[1][cell] == 1.0 && cells->aperture[1][cell + stride] == 1.0;
+                task->cell_kinds[cell] = cells->first_fragment[cell] >= 0 ? KIND_MIXED : is_full && cells->mass == cells->volume ? KIND_FULL : cells->volume[cell] == 0.0 ? KIND_SOLID : KIND_MIXED;
+            }
+        }
+    }
+    threadPoolBarrier(pool);
+    while (threadPoolNextItems(&task->next_group, n, rows_per_group, &first_row, &last_row)) {
+        for (int row = first_row; row < last_row; row++) {
+            for (int tile = 0; tile < tiles_per_side; tile++) {
+                if (touched_tiles && !touched_tiles[first_row / TILE_CELLS * tiles_per_side + tile]) continue;
+                const int column = tile * TILE_CELLS, cell = (row + 1) * stride + column + 1, grid_cell = simulationCell(simulation, column, row);
+                uint8_t* group_kind = &task->group_kinds[row * tiles_per_side + tile];
+                uint8_t kind = KIND_MIXED;
+                if (column + TILE_CELLS <= n && task->cell_kinds[cell] != KIND_MIXED) {
+                    // With the cells around them
+                    uint64_t expected, around[3];
+                    memset(&expected, task->cell_kinds[cell], sizeof(expected));
+                    for (int i = 0; i < 3; i++) memcpy(&around[i], task->cell_kinds + cell + (i - 1) * stride, sizeof(uint64_t));
+                    if (around[0] == expected && around[1] == expected && around[2] == expected && task->cell_kinds[cell - 1] == task->cell_kinds[cell]
+                        && task->cell_kinds[cell + TILE_CELLS] == task->cell_kinds[cell]) kind = task->cell_kinds[cell];
+                }
+                const bool is_same = touched_tiles && *group_kind == kind;
+                *group_kind = kind;
+                if (kind == KIND_MIXED || is_same) continue;
+                const bool is_full = kind == KIND_FULL;
+                for (int i = 0; i < TILE_CELLS && touched_tiles; i++) {
+                    if (simulation->has_fluid[grid_cell + i] != is_full) task->changed_cells[__atomic_fetch_add(&task->changed_cell_count, 1, __ATOMIC_RELAXED)] = cell + i;
+                }
+                memset(simulation->center_is_solid + grid_cell, !is_full, TILE_CELLS);
+                memset(simulation->has_fluid + grid_cell, is_full, TILE_CELLS);
+                memset(states + cell, is_full ? CELL_FLUID : CELL_SOLID, TILE_CELLS);
+                memset(is_irregular + cell, 0, TILE_CELLS);
+                memset(task->media + cell, 0, TILE_CELLS);
+                for (int i = 0; i < TILE_CELLS; i++) {
+                    main_surfaces[cell + i] = -1;
+                    task->taken_mass[cell + i] = 0.0;
+                    task->mass[cell + i] = is_full;
+                    simulation->mass[grid_cell + i] = is_full;
+                    task->spare_mass[cell + i] = is_full ? 1.0 - 4.0 * task->min_density / MAX_STIFFNESS_RATIO : 0.0;
+                }
+            }
+        }
     }
     threadPoolBarrier(pool);
 
     // Classify the cells
     while (threadPoolNextItems(&task->next_classified, n, rows_per_group, &first_row, &last_row)) {
-        for (int row = first_row; row < last_row; row++) {
-            memcpy(simulation->center_is_solid + simulationCell(simulation, 0, row), cells->center_is_solid + (row + 1) * stride + 1, n);
-            for (int column = 0; column < n; column++) {
-                int cell = (row + 1) * stride + column + 1;
-                // The condition of the longest fragment in the cell or, if it has
-                // none, in its neighbors
-                const int candidates[5] = {cell, cell - 1, cell + 1, cell - stride, cell + stride};
-                double longest = -1.0;
-                for (int i = 0; i < 5; i++) {
-                    if (i == 1 && longest >= 0.0) break;
-                    for (int j = cells->first_fragment[candidates[i]]; j >= 0; j = cells->fragments[j].next) {
-                        const BoundaryFragment* fragment = &cells->fragments[j];
-                        double length = hypot(fragment->normal.x, fragment->normal.y);
-                        if (length <= longest) continue;
-                        longest = length;
-                        main_conditions[cell] = fragment->boundary_condition;
+        const uint8_t* row_tiles = touched_tiles ? touched_tiles + first_row / TILE_CELLS * tiles_per_side : nullptr;
+        for (int tile = 0; nextTouchedCells(row_tiles, 1, n, &tile, &first, &last);) for (int row = first_row; row < last_row; row++) {
+            for (int column = first; column < last; column++) {
+                SKIP_DONE_GROUPS
+                const int cell = (row + 1) * stride + column + 1, grid_cell = simulationCell(simulation, column, row);
+                simulation->center_is_solid[grid_cell] = cells->center_is_solid[cell];
+                states[cell] = CELL_SOLID;
+                main_surfaces[cell] = -1;
+                if (IS_FAR_FROM_BOUNDARIES) {
+                    states[cell] = CELL_FLUID;
+                } else {
+                    // The condition of the longest fragment in the cell or, if it has
+                    // none, in its neighbors
+                    const int candidates[5] = {cell, cell - 1, cell + 1, cell - stride, cell + stride};
+                    double longest = -1.0;
+                    for (int i = 0; i < 5; i++) {
+                        if (i == 1 && longest >= 0.0) break;
+                        for (int j = cells->first_fragment[candidates[i]]; j >= 0; j = cells->fragments[j].next) {
+                            const BoundaryFragment* fragment = &cells->fragments[j];
+                            double length = hypot(fragment->normal.x, fragment->normal.y);
+                            if (length <= longest) continue;
+                            longest = length;
+                            main_surfaces[cell] = fragment->surface;
+                        }
                     }
+                    const int condition = surfaceCondition(main_surfaces[cell]);
+                    bool is_eliminated = cells->center_is_solid[cell] && condition >= 0
+                        && scene->boundary_conditions[condition].type == BOUNDARY_DIRICHLET;
+                    if (cells->volume[cell] > 0.0) states[cell] = is_eliminated ? CELL_ELIMINATED : CELL_FLUID;
                 }
-                if (cells->volume[cell] == 0.0) continue;
-                int condition = main_conditions[cell];
-                bool is_eliminated = cells->center_is_solid[cell] && condition >= 0
-                    && scene->boundary_conditions[condition].type == BOUNDARY_DIRICHLET;
-                states[cell] = is_eliminated ? CELL_ELIMINATED : CELL_FLUID;
-                simulation->has_fluid[simulationCell(simulation, column, row)] = !is_eliminated;
+                const bool has_fluid = states[cell] == CELL_FLUID;
+                if (touched_tiles && simulation->has_fluid[grid_cell] != has_fluid) task->changed_cells[__atomic_fetch_add(&task->changed_cell_count, 1, __ATOMIC_RELAXED)] = cell;
+                simulation->has_fluid[grid_cell] = has_fluid;
             }
         }
     }
@@ -443,17 +611,27 @@ static void prepareTask(ThreadPool* pool, int thread_index, int, void* data) {
     double* spare_mass = task->spare_mass;
     while (threadPoolNextItems(&task->next_weighed, n, rows_per_group, &first_row, &last_row)) {
         CellFluxes fluxes;
-        for (int row = first_row; row < last_row; row++) {
-            for (int column = 0; column < n; column++) {
+        const uint8_t* row_tiles = touched_tiles ? touched_tiles + first_row / TILE_CELLS * tiles_per_side : nullptr;
+        for (int tile = 0; nextTouchedCells(row_tiles, 1, n, &tile, &first, &last);) for (int row = first_row; row < last_row; row++) {
+            for (int column = first; column < last; column++) {
+                SKIP_DONE_GROUPS
                 int cell = (row + 1) * stride + column + 1;
+                is_irregular[cell] = false;
+                task->taken_mass[cell] = mass[cell] = spare_mass[cell] = 0.0;
                 if (states[cell] != CELL_FLUID) continue;
-                computeCellFluxes(&fluxes, scene, cells, states, main_conditions, column, row);
+                if (IS_FAR_FROM_BOUNDARIES) {
+                    mass[cell] = 1.0;
+                    spare_mass[cell] = 1.0 - 4.0 * task->min_density / MAX_STIFFNESS_RATIO;
+                    task->media[cell] = 0;
+                    continue;
+                }
+                computeCellFluxes(&fluxes, scene, cells, states, main_surfaces, column, row);
                 // The time step is already limited by the fastest medium
                 double min_mass = fmax((fluxes.diagonal + fluxes.negative_sum) * task->min_density / MAX_STIFFNESS_RATIO, fluxes.absorption * sqrt(task->min_density) / MAX_ABSORPTION_RATIO);
+                min_mass = fmax(min_mass, fabs(fluxes.growth) * sqrt(task->min_density) / (MAX_GROWTH * scene->wave_speed) * task->steps_per_movement);
                 mass[cell] = cells->mass[cell] - fluxes.absorbed_mass;
                 if (fluxes.is_fixed) mass[cell] = fmax(mass[cell], min_mass);
                 spare_mass[cell] = mass[cell] - min_mass;
-                if (spare_mass[cell] < 0.0) task->row_lacks_mass[row] = true;
                 int medium = 0;
                 const double stiffness = cells->stiffness ? cells->stiffness[cell] / cells->volume[cell] : 1.0;
                 while (medium < task->density_count && fabs(mass[cell] / (stiffness * task->densities[medium]) - 1.0) >= 1e-9) medium++;
@@ -466,44 +644,51 @@ static void prepareTask(ThreadPool* pool, int thread_index, int, void* data) {
         }
     }
     threadPoolBarrier(pool);
-    // What a cell takes depends on what the previous ones took, so the order must
-    // be always the same. There are few of them.
-    if (thread_index == 0) {
-        CellFluxes fluxes;
-        for (int row = 0; row < n; row++) {
-            if (!task->row_lacks_mass[row]) continue;
-            for (int column = 0; column < n; column++) {
-                int cell = (row + 1) * stride + column + 1;
-                if (states[cell] != CELL_FLUID || spare_mass[cell] >= 0.0) continue;
-                computeCellFluxes(&fluxes, scene, cells, states, main_conditions, column, row);
-                int neighbors[4] = {column > 0 ? cell - 1 : cell - 1 + n, column < n - 1 ? cell + 1 : cell + 1 - n,
-                                    row > 0 ? cell - stride : cell + (n - 1) * stride, row < n - 1 ? cell + stride : cell - (n - 1) * stride};
-                const bool is_domain_edge[4] = {column == 0, column == n - 1, row == 0, row == n - 1};
-                double available = 0.0;
-                for (int i = 0; i < 4; i++) {
-                    // The cells of the layers have their own mass
-                    if (is_domain_edge[i] && scene->boundary_conditions[scene->edge_conditions[i]].type == BOUNDARY_ABSORBING) fluxes.neighbors[i] = 0.0;
-                    if (fluxes.neighbors[i] > 0.0 && spare_mass[neighbors[i]] > 0.0) available += fluxes.neighbors[i] * spare_mass[neighbors[i]];
+    // Each cell first decides what it needs from all of its neighbors, and then they give it. If
+    // several ones ask the same neighbor for more than it has, they share it
+    for (int turn = 0; turn < 2; turn++) {
+        while (threadPoolNextItems(turn == 0 ? &task->next_taking : &task->next_giving, n, rows_per_group, &first_row, &last_row)) {
+            CellFluxes fluxes;
+            const uint8_t* row_tiles = touched_tiles ? touched_tiles + first_row / TILE_CELLS * tiles_per_side : nullptr;
+            for (int tile = 0; nextTouchedCells(row_tiles, 1, n, &tile, &first, &last);) for (int row = first_row; row < last_row; row++) {
+                for (int column = first; column < last; column++) {
+                    SKIP_DONE_GROUPS
+                    int cell = (row + 1) * stride + column + 1;
+                    if (states[cell] != CELL_FLUID) continue;
+                    const bool lacks_mass = spare_mass[cell] < 0.0;
+                    if (turn == 0 && !lacks_mass) continue;
+                    if (turn == 1 && lacks_mass) {
+                        mass[cell] -= spare_mass[cell];
+                        continue;
+                    }
+                    const int neighbors[4] = {column > 0 ? cell - 1 : cell - 1 + n, column < n - 1 ? cell + 1 : cell + 1 - n,
+                                              row > 0 ? cell - stride : cell + (n - 1) * stride, row < n - 1 ? cell + stride : cell - (n - 1) * stride};
+                    if (turn == 1 && task->taken_mass[neighbors[0]] == 0.0 && task->taken_mass[neighbors[1]] == 0.0 && task->taken_mass[neighbors[2]] == 0.0 && task->taken_mass[neighbors[3]] == 0.0) continue;
+                    computeCellFluxes(&fluxes, scene, cells, states, main_surfaces, column, row);
+                    const bool is_domain_edge[4] = {column == 0, column == n - 1, row == 0, row == n - 1};
+                    double available = 0.0, given = 0.0;
+                    for (int i = 0; i < 4; i++) {
+                        // The cells of the layers have their own mass
+                        if (is_domain_edge[i] && scene->boundary_conditions[scene->edge_conditions[i]].type == BOUNDARY_ABSORBING) continue;
+                        if (fluxes.neighbors[i] <= 0.0) continue;
+                        available += fluxes.neighbors[i] * fmax(spare_mass[neighbors[i]], 0.0);
+                        given += fluxes.neighbors[i] * task->taken_mass[neighbors[i]] * spare_mass[cell];
+                    }
+                    if (turn == 0) {
+                        task->taken_mass[cell] = available > -spare_mass[cell] ? -spare_mass[cell] / available : 1.0;
+                    } else if (given > 0.0) {
+                        mass[cell] -= fmin(given, spare_mass[cell]);
+                        is_irregular[cell] = true;
+                    }
                 }
-                double missing = -spare_mass[cell];
-                double fraction = available > missing ? missing / available : 1.0;
-                for (int i = 0; i < 4; i++) {
-                    if (fluxes.neighbors[i] <= 0.0 || spare_mass[neighbors[i]] <= 0.0) continue;
-                    double given = fraction * fluxes.neighbors[i] * spare_mass[neighbors[i]];
-                    mass[neighbors[i]] -= given;
-                    spare_mass[neighbors[i]] -= given;
-                    is_irregular[neighbors[i]] = true;
-                }
-                mass[cell] += missing;
-                spare_mass[cell] = 0.0;
             }
         }
+        threadPoolBarrier(pool);
     }
-    threadPoolBarrier(pool);
 
     // Count what each row has, to know where to write it. Counts are stored in the
     // next row, so that adding them gives where each row starts.
-    while (threadPoolNextItems(&task->next_counted, n, rows_per_group, &first_row, &last_row)) {
+    while (!task->is_moving && threadPoolNextItems(&task->next_counted, n, rows_per_group, &first_row, &last_row)) {
         for (int row = first_row; row < last_row; row++) {
             int run_count = 0, irregular_count = 0, source_count = 0, fluid_run_count = (simulation->first_column > 0) + (simulation->columns > simulation->first_column + n);
             for (int column = 0; column < n; column++) {
@@ -515,7 +700,7 @@ static void prepareTask(ThreadPool* pool, int thread_index, int, void* data) {
                     continue;
                 }
                 CellFluxes fluxes;
-                computeCellFluxes(&fluxes, scene, cells, states, main_conditions, column, row);
+                computeCellFluxes(&fluxes, scene, cells, states, main_surfaces, column, row);
                 irregular_count++;
                 source_count += fluxes.source_count;
             }
@@ -528,14 +713,16 @@ static void prepareTask(ThreadPool* pool, int thread_index, int, void* data) {
         }
     }
     threadPoolBarrier(pool);
-    if (thread_index == 0) {
+    if (thread_index == 0 && !touched_tiles) {
         const int rows = simulation->rows, first_top_row = simulation->first_row + n + 1;
         for (int row = 1; row <= rows; row++) {
             if (row <= simulation->first_row || row >= first_top_row) simulation->row_first_fluid_run[row + 1] = 1;
         }
         int* all_first[] = {simulation->row_first_run, simulation->row_first_irregular, simulation->row_first_fluid_run, task->row_first_source};
         for (int* row_first : all_first) {
-            for (int row = 2; row <= rows + 1; row++) row_first[row] += row_first[row - 1];
+            // If something moves the number of them changes, and every row has space for one in each cell
+            for (int row = 1; row <= rows + 1 && task->is_moving; row++) row_first[row] = (row - 1) * n;
+            for (int row = 2; row <= rows + 1 && !task->is_moving; row++) row_first[row] += row_first[row - 1];
         }
         simulation->regular_run_count = simulation->row_first_run[rows + 1];
         simulation->irregular_cell_count = simulation->row_first_irregular[rows + 1];
@@ -543,10 +730,25 @@ static void prepareTask(ThreadPool* pool, int thread_index, int, void* data) {
         simulation->source_count = task->row_first_source[rows + 1];
         simulation->regular_runs = memoryArenaPushArray<RegularRun>(task->arena, simulation->regular_run_count);
         simulation->irregular_cells = memoryArenaPushArray<IrregularCell>(task->arena, simulation->irregular_cell_count);
+        if (task->is_moving) task->wall_velocities = memoryArenaPushArray<Vector2>(task->arena, simulation->irregular_cell_count);
         simulation->sources = memoryArenaPushArray<BoundarySource>(task->arena, simulation->source_count);
         simulation->fluid_runs = memoryArenaPushArray<CellRun>(task->arena, simulation->fluid_run_count);
         for (int row = 1; row <= rows; row++) {
             if (row <= simulation->first_row || row >= first_top_row) simulation->fluid_runs[simulation->row_first_fluid_run[row]] = {row * simulation->stride + 1, simulation->columns};
+        }
+        if (task->is_moving) {
+            int** const all_ends[] = {&simulation->row_end_run, &simulation->row_end_irregular, &simulation->row_end_fluid_run};
+            for (int** row_end : all_ends) *row_end = memoryArenaPushArray<int>(task->arena, rows + 2);
+            for (int row = 1; row <= rows; row++) {
+                const bool is_layer = row <= simulation->first_row || row >= first_top_row;
+                simulation->row_end_run[row] = simulation->row_first_run[row];
+                simulation->row_end_irregular[row] = simulation->row_first_irregular[row];
+                simulation->row_end_fluid_run[row] = simulation->row_first_fluid_run[row] + is_layer;
+            }
+        } else {
+            simulation->row_end_run = simulation->row_first_run + 1;
+            simulation->row_end_irregular = simulation->row_first_irregular + 1;
+            simulation->row_end_fluid_run = simulation->row_first_fluid_run + 1;
         }
         const double inverse_cell_size = 1.0 / simulation->cell_size;
         simulation->regular_coefficient = scene->wave_speed * scene->wave_speed * inverse_cell_size * inverse_cell_size;
@@ -559,6 +761,12 @@ static void prepareTask(ThreadPool* pool, int thread_index, int, void* data) {
     double max_stiffness = 0.0, max_damping = 0.0;
     PulseCopy* near_pulses = task->near_pulses + (size_t)thread_index * task->pulse_copy_count;
     while (threadPoolNextItems(&task->next_written, n, rows_per_group, &first_row, &last_row)) {
+        // All of a row with some touched cell is written again. The equations of the others are copied
+        const uint8_t* row_tiles = touched_tiles ? touched_tiles + first_row / TILE_CELLS * tiles_per_side : nullptr;
+        {
+            int tile = 0;
+            if (!nextTouchedCells(row_tiles, 1, n, &tile, &first, &last)) continue;
+        }
         for (int row = first_row; row < last_row; row++) {
             // Where to write the next one of each
             const int grid_row = row + simulation->first_row + 1, right_layer_columns = simulation->columns - simulation->first_column - n;
@@ -566,11 +774,20 @@ static void prepareTask(ThreadPool* pool, int thread_index, int, void* data) {
             CellRun* fluid_run = simulation->fluid_runs + simulation->row_first_fluid_run[grid_row] - 1;
             IrregularCell* irregular = simulation->irregular_cells + simulation->row_first_irregular[grid_row];
             int source_index = task->row_first_source[grid_row];
+            const IrregularCell* previous_irregular = nullptr;
+            const BoundarySource* previous_sources = nullptr;
+            if (touched_tiles) {
+                previous_irregular = task->thread_irregular_cells + (size_t)thread_index * n;
+                previous_sources = task->thread_sources + (size_t)thread_index * n;
+                const int count = simulation->row_end_irregular[grid_row] - simulation->row_first_irregular[grid_row];
+                memcpy(task->thread_irregular_cells + (size_t)thread_index * n, irregular, count * sizeof(IrregularCell));
+                memcpy(task->thread_sources + (size_t)thread_index * n, simulation->sources + source_index, (task->row_end_source[grid_row] - source_index) * sizeof(BoundarySource));
+            }
             if (simulation->first_column > 0) *++fluid_run = {grid_row * simulation->stride + 1, simulation->first_column};
             // The copies of the pulses that reach this row
             const double y = -1.0 + (row + 0.5) * simulation->cell_size, max_distance = 10.5; // in radii. The exponential is 0 there, with float
             int near_count = 0;
-            for (int i = 0; i < scene->pulse_count; i++) {
+            for (int i = 0; i < scene->pulse_count && !touched_tiles; i++) {
                 const Pulse* pulse = &scene->pulses[i];
                 for (int copy = 0; copy < repeaterPlaceCount(&pulse->repeater) && pulse->angular_frequency == 0.0; copy++) {
                     Vector2 offset;
@@ -580,6 +797,18 @@ static void prepareTask(ThreadPool* pool, int thread_index, int, void* data) {
             }
             for (int column = 0; column < n; column++) {
                 int cell = (row + 1) * stride + column + 1;
+                const uint8_t group_kind = touched_tiles && column % TILE_CELLS == 0 ? task->group_kinds[row * tiles_per_side + column / TILE_CELLS] : (uint8_t)KIND_MIXED;
+                if (group_kind != KIND_MIXED) {
+                    if (group_kind == KIND_FULL) {
+                        const int grid_cell = simulationCell(simulation, column, row);
+                        if (states[cell - 1] != CELL_FLUID) *++fluid_run = {grid_cell, 0};
+                        if (states[cell - 1] != CELL_FLUID || is_irregular[cell - 1] || task->media[cell - 1] != 0) *++regular_run = {grid_cell, 0, (Real)(simulation->regular_coefficient / task->densities[0])};
+                        fluid_run->cell_count += TILE_CELLS;
+                        regular_run->cell_count += TILE_CELLS;
+                    }
+                    column += TILE_CELLS - 1;
+                    continue;
+                }
                 if (states[cell] != CELL_FLUID) continue;
                 const int grid_cell = simulationCell(simulation, column, row);
                 simulation->mass[grid_cell] = task->mass[cell];
@@ -601,18 +830,31 @@ static void prepareTask(ThreadPool* pool, int thread_index, int, void* data) {
                     continue;
                 }
 
+                if (row_tiles && !row_tiles[column / TILE_CELLS]) {
+                    while (previous_irregular->cell != grid_cell) previous_irregular++;
+                    *irregular = *previous_irregular;
+                    task->wall_velocities[irregular - simulation->irregular_cells] = {};
+                    irregular->first_source = source_index;
+                    for (int i = 0; i < irregular->source_count; i++) simulation->sources[source_index++] = previous_sources[previous_irregular->first_source - task->row_first_source[grid_row] + i];
+                    irregular++;
+                    continue;
+                }
                 CellFluxes fluxes;
-                computeCellFluxes(&fluxes, scene, cells, states, main_conditions, column, row);
+                computeCellFluxes(&fluxes, scene, cells, states, main_surfaces, column, row);
+                // There is space for one in each cell of the row, and few cells have any
+                if (task->is_moving && source_index + fluxes.source_count > task->row_first_source[grid_row] + n) fluxes.source_count = 0;
                 double mass = task->mass[cell];
                 double factor = stiffness_factor / mass;
                 double diagonal = fluxes.diagonal * factor;
-                double damping = scene->damping + fluxes.absorption * scene->wave_speed * inverse_cell_size / mass;
+                double damping = scene->damping + (fluxes.absorption * scene->wave_speed + fluxes.growth) * inverse_cell_size / mass;
                 double row_sum = diagonal;
                 irregular->cell = grid_cell;
                 irregular->first_source = source_index;
                 irregular->source_count = fluxes.source_count;
                 irregular->diagonal = diagonal;
                 irregular->damping = damping;
+                if (task->is_moving) task->wall_velocities[irregular - simulation->irregular_cells] = {-fluxes.wall_velocity.x * factor, -fluxes.wall_velocity.y * factor};
+                irregular->wall_push = 0;
                 for (int i = 0; i < 4; i++) {
                     irregular->neighbor_coefficients[i] = fluxes.neighbors[i] * factor;
                     irregular->corner_coefficients[i] = fluxes.corners[i] * factor;
@@ -623,13 +865,20 @@ static void prepareTask(ThreadPool* pool, int thread_index, int, void* data) {
                 }
                 irregular++;
                 max_stiffness = fmax(max_stiffness, row_sum);
-                max_damping = fmax(max_damping, damping);
+                max_damping = fmax(max_damping, damping - fluxes.growth * inverse_cell_size / mass);
             }
             if (right_layer_columns > 0) *++fluid_run = {simulationCell(simulation, n, row), right_layer_columns};
+            if (!task->is_moving) continue;
+            task->row_end_source[grid_row] = source_index;
+            simulation->row_end_run[grid_row] = (int)(regular_run - simulation->regular_runs) + 1;
+            simulation->row_end_irregular[grid_row] = (int)(irregular - simulation->irregular_cells);
+            simulation->row_end_fluid_run[grid_row] = (int)(fluid_run - simulation->fluid_runs) + 1;
         }
     }
     task->max_stiffness[thread_index] = max_stiffness;
     task->max_damping[thread_index] = max_damping;
+    #undef SKIP_DONE_GROUPS
+    #undef IS_FAR_FROM_BOUNDARIES
 }
 
 // In the arrays of the fluxes of the layers, where a row of the grid starts. In the rows of the domain
@@ -642,6 +891,151 @@ static inline size_t layerRowOffset(const Simulation* simulation, int row) {
 
 static inline int rightLayerShift(const Simulation* simulation) {
     return LAYER_CELLS + 1 - (simulation->first_column + simulation->cells_per_side);
+}
+
+// The last cells of the domain, repeated in the layers. has_changed has the edges where some shape has moved,
+// indexed by DomainEdge, and it is null the first time
+static void computeLayers(PrepareTask* task, const bool* has_changed) {
+    Simulation* simulation = task->simulation;
+    const Scene* scene = task->scene;
+    const CutCells* cells = task->cells;
+    const int n = simulation->cells_per_side, stride = cells->stride;
+    const int layer_cells[4] = {simulation->first_column, simulation->columns - simulation->first_column - n, simulation->first_row, simulation->rows - simulation->first_row - n};
+    const double stiffness_factor = simulation->regular_coefficient;
+    double corner_masses[4] = {}; // lower left, lower right, upper left, upper right. Zero if they are solid
+    for (int side = 0; side < 4; side++) {
+        if (layer_cells[side] == 0 || (has_changed && !has_changed[side])) continue;
+        AbsorbingLayer* layer = &simulation->layers[side];
+        const int along_axis = side < 2 ? 1 : 0, count = along_axis == 0 ? simulation->columns : simulation->rows;
+        const int first_position = 1 + layer_cells[2 * along_axis], sides_along[2] = {2 * along_axis, 2 * along_axis + 1};
+        Real** const arrays[] = {&layer->along, &layer->across, &layer->walls, &layer->factors, &layer->dampings};
+        if (has_changed) {
+            const Real* const previous[3] = {layer->along, layer->across, layer->walls};
+            for (int i = 0; i < 3; i++) memcpy(task->previous_layer + (3 * side + i) * (simulation->stride + simulation->rows), previous[i], (count + 2) * sizeof(Real));
+        }
+        for (Real** array : arrays) {
+            if (!has_changed) *array = memoryArenaPushArrayUncleared<Real>(task->arena, count + 2);
+            memset(*array, 0, (count + 2) * sizeof(Real));
+        }
+        if (!has_changed) layer->sources = memoryArenaPushArray<LayerSource>(task->arena, 16 * (size_t)n);
+        layer->source_count = 0;
+        for (int i = 0; i < n; i++) {
+            const int column = side < 2 ? (side == EDGE_LEFT ? 0 : n - 1) : i, row = side < 2 ? i : (side == EDGE_BOTTOM ? 0 : n - 1);
+            const int cell = (row + 1) * stride + column + 1, position = first_position + i;
+            if (task->states[cell] != CELL_FLUID) continue;
+            CellFluxes fluxes;
+            computeCellFluxes(&fluxes, scene, cells, task->states, task->main_surfaces, column, row);
+            double walls = fluxes.diagonal;
+            for (int j = 0; j < 4; j++) {
+                walls -= fluxes.neighbors[j] + fluxes.corners[j];
+                fluxes.neighbors[j] = fmax(fluxes.neighbors[j], 0.0);
+            }
+            const double across = fluxes.neighbors[side], along = fluxes.neighbors[sides_along[0]] + fluxes.neighbors[sides_along[1]];
+            walls = fmax(walls, 0.0);
+            double min_mass = fmax(2.0 * (along + 2.0 * across + walls) * task->min_density / (2.0 * MAX_STIFFNESS_RATIO), fluxes.absorption * sqrt(task->min_density) / MAX_ABSORPTION_RATIO);
+            min_mass = fmax(min_mass, fabs(fluxes.growth) * sqrt(task->min_density) / (MAX_GROWTH * scene->wave_speed) * task->steps_per_movement);
+            const double mass = fmax(cells->mass[cell] - fluxes.absorbed_mass, min_mass);
+            if (mass <= 0.0) continue;
+            layer->along[position] = (Real)fluxes.neighbors[sides_along[0]];
+            layer->along[position + 1] = (Real)fluxes.neighbors[sides_along[1]];
+            layer->across[position] = (Real)across;
+            layer->walls[position] = (Real)walls;
+            layer->factors[position] = (Real)(stiffness_factor / mass);
+            layer->dampings[position] = (Real)(scene->damping + (fluxes.absorption * scene->wave_speed + fluxes.growth) / (simulation->cell_size * mass));
+            layer->max_stiffness = fmax(layer->max_stiffness, stiffness_factor / mass * (2.0 * (along + 2.0 * across) + walls));
+            for (int j = 0; j < fluxes.source_count; j++) layer->sources[layer->source_count++] = {position, fluxes.sources[j].boundary_condition, fluxes.sources[j].coefficient};
+            if (side >= 2 && (i == 0 || i == n - 1)) corner_masses[2 * (side - 2) + (i > 0)] = mass;
+        }
+        // The other end, if both are the same
+        if (simulation->is_periodic[along_axis]) layer->along[1] = layer->along[count + 1] = fmax(layer->along[1], layer->along[count + 1]);
+    }
+    for (int corner = 0; corner < 4; corner++) {
+        const int side_x = corner % 2, side_y = 2 + corner / 2; // EDGE_LEFT or EDGE_RIGHT, EDGE_BOTTOM or EDGE_TOP
+        if (layer_cells[side_x] == 0 || layer_cells[side_y] == 0 || (has_changed && !has_changed[side_y]) || corner_masses[corner] == 0.0) continue;
+        // Only the lower and upper layers have the corners. There the flux along them is the
+        // one across the other layer
+        AbsorbingLayer* layer = &simulation->layers[side_y];
+        const int nearest = side_x == EDGE_LEFT ? LAYER_CELLS + 1 : simulation->first_column + n;
+        const double along = layer->along[side_x == EDGE_LEFT ? nearest : nearest + 1], across = layer->across[nearest];
+        const double mass = fmax(corner_masses[corner], 2.0 * (along + across) * task->min_density / MAX_STIFFNESS_RATIO);
+        for (int i = 1; i <= LAYER_CELLS; i++) {
+            const int position = side_x == EDGE_LEFT ? i : simulation->columns + 1 - i;
+            layer->along[side_x == EDGE_LEFT ? position : position + 1] = i == 1 ? (Real)0 : (Real)along;
+            layer->across[position] = (Real)across;
+            layer->factors[position] = (Real)(stiffness_factor / mass);
+            layer->dampings[position] = (Real)scene->damping;
+        }
+        layer->max_stiffness = fmax(layer->max_stiffness, 4.0 * stiffness_factor / mass * (along + across));
+    }
+
+    // What the layers add to the fluxes is proportional to the open part of each face, or to the walls. Along the
+    // edge it never disappears without a flux, and in a face that has been closed it would push its cells forever
+    for (int side = 0; side < 4 && has_changed; side++) {
+        if (layer_cells[side] == 0 || !has_changed[side]) continue;
+        const AbsorbingLayer* layer = &simulation->layers[side];
+        const bool is_horizontal = side >= 2;
+        const int count = is_horizontal ? simulation->columns : simulation->rows;
+        // By field: in the horizontal layers the faces at the left are the ones along the edge
+        const Real* const present[LAYER_FIELDS] = {is_horizontal ? layer->along : layer->across, is_horizontal ? layer->across : layer->along, layer->walls};
+        const int previous_rows[LAYER_FIELDS] = {is_horizontal ? 0 : 1, is_horizontal ? 1 : 0, 2};
+        for (int field = 0; field < LAYER_FIELDS; field++) {
+            const Real* previous = task->previous_layer + (3 * side + previous_rows[field]) * (simulation->stride + simulation->rows);
+            Real* fluxes = simulation->fields.layer_fluxes[field];
+            for (int position = is_horizontal ? 1 : simulation->first_row + 1; position <= (is_horizontal ? count + 1 : simulation->first_row + n); position++) {
+                if (previous[position] == present[field][position]) continue;
+                const Real factor = previous[position] > 0 ? present[field][position] / previous[position] : (Real)0;
+                for (int i = 0; i <= LAYER_CELLS; i++) {
+                    if (is_horizontal && i == LAYER_CELLS) break;
+                    const int row = !is_horizontal ? position : side == EDGE_BOTTOM ? i + 1 : simulation->first_row + n + 1 + i;
+                    const int column = is_horizontal ? position : side == EDGE_LEFT ? i + 1 : simulation->first_column + n + 1 + i + rightLayerShift(simulation);
+                    fluxes[layerRowOffset(simulation, row) + column] *= factor;
+                }
+            }
+        }
+    }
+
+    // Which cells have fluid. After a movement, the ones that did not have it start with the values of their neighbors
+    // along the edge. They are never far from others that had it: shapes move less than a cell
+    Real *u = simulation->fields.displacement, *v = simulation->fields.velocity;
+    for (int row = 1; row <= simulation->rows; row++) {
+        for (int column = 1; column <= simulation->columns; column++) {
+            const bool is_below = row <= simulation->first_row, is_above = row > simulation->first_row + n;
+            const bool is_left = column <= simulation->first_column, is_right = column > simulation->first_column + n;
+            if (!is_below && !is_above && !is_left && !is_right) {
+                column = simulation->first_column + n;
+                continue;
+            }
+            const AbsorbingLayer* layer = &simulation->layers[is_below ? EDGE_BOTTOM : is_above ? EDGE_TOP : is_left ? EDGE_LEFT : EDGE_RIGHT];
+            const int cell = row * simulation->stride + column;
+            const int position = is_below || is_above ? column : row;
+            const bool has_fluid = layer->factors[position] > 0;
+            if (!has_changed || simulation->has_fluid[cell] == has_fluid) {
+                simulation->has_fluid[cell] = has_fluid;
+                continue;
+            }
+            const bool is_along_row = is_below || is_above;
+            const int step = is_along_row ? 1 : simulation->stride, last_position = is_along_row ? simulation->columns : simulation->rows;
+            double sums[2] = {};
+            int count = 0;
+            for (int j = -1; j <= 1 && has_fluid; j += 2) {
+                if (position + j < 1 || position + j > last_position || simulation->has_fluid[cell + j * step] != 1) continue;
+                sums[0] += u[cell + j * step];
+                sums[1] += v[cell + j * step];
+                count++;
+            }
+            u[cell] = count > 0 ? (Real)(sums[0] / count) : (Real)0;
+            v[cell] = count > 0 ? (Real)(sums[1] / count) : (Real)0;
+            simulation->next_fields.displacement[cell] = simulation->next_fields.velocity[cell] = 0;
+            simulation->has_fluid[cell] = has_fluid ? 2 : 0;
+        }
+    }
+    for (int row = 1; row <= simulation->rows && has_changed; row++) {
+        for (int column = 1; column <= simulation->columns; column++) {
+            const int cell = row * simulation->stride + column;
+            if (simulation->has_fluid[cell] == 2) simulation->has_fluid[cell] = 1;
+            if (row > simulation->first_row && row <= simulation->first_row + n && column == simulation->first_column) column += n;
+        }
+    }
 }
 
 bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryArena* scratch, ThreadPool* pool, int thread_count,
@@ -724,6 +1118,7 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
                 const int cell = (row + 1) * stride + column + 1;
                 if (cells->volume[cell] > 0.0) max_speed = fmax(max_speed, sqrt((cells->stiffness ? cells->stiffness[cell] : cells->volume[cell]) / cells->mass[cell]));
             }
+            if (cells->moving) max_speed = fmax(max_speed, 1.0); // what covers it can go away
             edge_absorptions[side] = MAX_LAYER_ABSORPTION * max_speed * scene->wave_speed / simulation->cell_size;
             max_absorption = fmax(max_absorption, edge_absorptions[side]);
         }
@@ -740,39 +1135,27 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
             }
         }
     }
-    // Clean the geometry
-    {
-        for (int axis = 0; axis < 2; axis++) {
-            if (!simulation->is_periodic[axis]) continue;
-            int step = axis == 0 ? 1 : stride, line_step = axis == 0 ? stride : 1;
-            for (int line = 1; line <= n; line++) {
-                double* low = &cells->aperture[axis][line * line_step + step];
-                double* high = &cells->aperture[axis][line * line_step + (n + 1) * step];
-                *low = *high = fmin(*low, *high);
-            }
-        }
-        for (int row = 0; row < n; row++) {
-            for (int column = 0; column < n; column++) {
-                int cell = (row + 1) * stride + column + 1;
-                if (cells->volume[cell] >= MIN_CELL_VOLUME) continue;
-                cells->volume[cell] = cells->mass[cell] = 0.0;
-                cells->aperture[0][cell] = cells->aperture[0][cell + 1] = 0.0;
-                cells->aperture[1][cell] = cells->aperture[1][cell + stride] = 0.0;
-                if (simulation->is_periodic[0] && column == 0) cells->aperture[0][cell + n] = 0.0;
-                if (simulation->is_periodic[0] && column == n - 1) cells->aperture[0][cell + 1 - n] = 0.0;
-                if (simulation->is_periodic[1] && row == 0) cells->aperture[1][cell + n * stride] = 0.0;
-                if (simulation->is_periodic[1] && row == n - 1) cells->aperture[1][cell + (1 - n) * stride] = 0.0;
-            }
-        }
-    }
-
     PrepareTask* task = memoryArenaPushArray<PrepareTask>(scratch, 1);
     task->simulation = simulation;
     task->arena = arena;
     task->scene = scene;
+    task->is_moving = cells->moving != nullptr;
+    if (task->is_moving) {
+        Scene* copy = memoryArenaPushArrayUncleared<Scene>(scratch, 1);
+        memcpy(copy, scene, sizeof(Scene));
+        task->scene = copy;
+        task->row_end_source = memoryArenaPushArray<int>(scratch, simulation->rows + 2);
+        task->changed_cells = memoryArenaPushArrayUncleared<int>(scratch, domain_cell_count);
+        task->previous_layer = memoryArenaPushArrayUncleared<Real>(scratch, 12 * (size_t)(simulation->stride + simulation->rows));
+        task->thread_irregular_cells = memoryArenaPushArrayUncleared<IrregularCell>(scratch, (size_t)max_thread_count * n);
+        task->thread_sources = memoryArenaPushArrayUncleared<BoundarySource>(scratch, (size_t)max_thread_count * n);
+        task->uncovered_cells = memoryArenaPushArrayUncleared<UncoveredCell>(scratch, domain_cell_count / MAX_UNCOVERED_FRACTION);
+    }
     task->cells = cells;
     task->states = memoryArenaPushArrayUncleared<uint8_t>(scratch, domain_cell_count);
-    task->main_conditions = memoryArenaPushArrayUncleared<int>(scratch, domain_cell_count);
+    task->cell_kinds = memoryArenaPushArrayUncleared<uint8_t>(scratch, domain_cell_count);
+    task->group_kinds = memoryArenaPushArrayUncleared<uint8_t>(scratch, (size_t)n * ((n + TILE_CELLS - 1) / TILE_CELLS));
+    task->main_surfaces = memoryArenaPushArrayUncleared<int>(scratch, domain_cell_count);
     task->is_irregular = memoryArenaPushArrayUncleared<uint8_t>(scratch, domain_cell_count);
     task->mass = memoryArenaPushArrayUncleared<double>(scratch, domain_cell_count);
     task->spare_mass = memoryArenaPushArrayUncleared<double>(scratch, domain_cell_count);
@@ -786,90 +1169,31 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
         if (is_new) task->densities[task->density_count++] = density;
         task->min_density = fmin(task->min_density, density);
     }
-    task->row_lacks_mass = memoryArenaPushArray<uint8_t>(scratch, n + 2);
+    task->taken_mass = memoryArenaPushArrayUncleared<double>(scratch, domain_cell_count);
     task->row_first_source = memoryArenaPushArray<int>(scratch, simulation->rows + 2);
     for (int i = 0; i < scene->pulse_count; i++) task->pulse_copy_count += repeaterPlaceCount(&scene->pulses[i].repeater);
     task->near_pulses = memoryArenaPushArray<PulseCopy>(scratch, (size_t)thread_count * task->pulse_copy_count);
     simulation->row_first_fluid_run = memoryArenaPushArray<int>(arena, simulation->rows + 2);
     simulation->row_first_run = memoryArenaPushArray<int>(arena, simulation->rows + 2);
     simulation->row_first_irregular = memoryArenaPushArray<int>(arena, simulation->rows + 2);
+    if (task->is_moving) {
+        // Relative to the slowest medium
+        double max_density = 1.0;
+        for (int i = 0; i < task->density_count; i++) max_density = fmax(max_density, task->densities[i]);
+        const double max_speed = cells->moving->max_speed * sqrt(max_density) / scene->wave_speed;
+        if (max_speed > MAX_SHAPE_SPEED) {
+            snprintf(error, error_size, "a shape moves at %.2f times the speed of the waves, the maximum is %.2f", max_speed, MAX_SHAPE_SPEED);
+            scratch->used = scratch_start;
+            return false;
+        }
+        task->steps_per_movement = max_speed <= MAX_SLOW_SPEED ? 2 : 1;
+    }
     threadPoolRun(pool, thread_count, prepareTask, task);
     double max_layer_stiffness = 0.0;
-    // The last cells of the domain, repeated in the layers
     if (simulation->has_layers) {
-        const double stiffness_factor = simulation->regular_coefficient;
-        double corner_masses[4] = {}; // lower left, lower right, upper left, upper right. Zero if they are solid
-        for (int side = 0; side < 4; side++) {
-            if (layer_cells[side] == 0) continue;
-            AbsorbingLayer* layer = &simulation->layers[side];
-            const int along_axis = side < 2 ? 1 : 0, count = along_axis == 0 ? simulation->columns : simulation->rows;
-            const int first_position = 1 + layer_cells[2 * along_axis], sides_along[2] = {2 * along_axis, 2 * along_axis + 1};
-            Real** const arrays[] = {&layer->along, &layer->across, &layer->walls, &layer->factors, &layer->dampings};
-            for (Real** array : arrays) *array = memoryArenaPushArray<Real>(arena, count + 2);
-            layer->sources = memoryArenaPushArray<LayerSource>(arena, 16 * (size_t)n);
-            for (int i = 0; i < n; i++) {
-                const int column = side < 2 ? (side == EDGE_LEFT ? 0 : n - 1) : i, row = side < 2 ? i : (side == EDGE_BOTTOM ? 0 : n - 1);
-                const int cell = (row + 1) * stride + column + 1, position = first_position + i;
-                if (task->states[cell] != CELL_FLUID) continue;
-                CellFluxes fluxes;
-                computeCellFluxes(&fluxes, scene, cells, task->states, task->main_conditions, column, row);
-                double walls = fluxes.diagonal;
-                for (int j = 0; j < 4; j++) {
-                    walls -= fluxes.neighbors[j] + fluxes.corners[j];
-                    fluxes.neighbors[j] = fmax(fluxes.neighbors[j], 0.0);
-                }
-                const double across = fluxes.neighbors[side], along = fluxes.neighbors[sides_along[0]] + fluxes.neighbors[sides_along[1]];
-                walls = fmax(walls, 0.0);
-                const double min_mass = fmax(2.0 * (along + 2.0 * across + walls) * task->min_density / (2.0 * MAX_STIFFNESS_RATIO), fluxes.absorption * sqrt(task->min_density) / MAX_ABSORPTION_RATIO);
-                const double mass = fmax(cells->mass[cell] - fluxes.absorbed_mass, min_mass);
-                if (mass <= 0.0) continue;
-                layer->along[position] = (Real)fluxes.neighbors[sides_along[0]];
-                layer->along[position + 1] = (Real)fluxes.neighbors[sides_along[1]];
-                layer->across[position] = (Real)across;
-                layer->walls[position] = (Real)walls;
-                layer->factors[position] = (Real)(stiffness_factor / mass);
-                layer->dampings[position] = (Real)(scene->damping + fluxes.absorption * scene->wave_speed / (simulation->cell_size * mass));
-                layer->max_stiffness = fmax(layer->max_stiffness, stiffness_factor / mass * (2.0 * (along + 2.0 * across) + walls));
-                for (int j = 0; j < fluxes.source_count; j++) layer->sources[layer->source_count++] = {position, fluxes.sources[j].boundary_condition, fluxes.sources[j].coefficient};
-                if (side >= 2 && (i == 0 || i == n - 1)) corner_masses[2 * (side - 2) + (i > 0)] = mass;
-            }
-            // The other end, if both are the same
-            if (simulation->is_periodic[along_axis]) layer->along[1] = layer->along[count + 1] = fmax(layer->along[1], layer->along[count + 1]);
-        }
-        for (int corner = 0; corner < 4; corner++) {
-            const int side_x = corner % 2, side_y = 2 + corner / 2; // EDGE_LEFT or EDGE_RIGHT, EDGE_BOTTOM or EDGE_TOP
-            if (layer_cells[side_x] == 0 || layer_cells[side_y] == 0 || corner_masses[corner] == 0.0) continue;
-            // Only the lower and upper layers have the corners. There the flux along them is the
-            // one across the other layer
-            AbsorbingLayer* layer = &simulation->layers[side_y];
-            const int nearest = side_x == EDGE_LEFT ? LAYER_CELLS + 1 : simulation->first_column + n;
-            const double along = layer->along[side_x == EDGE_LEFT ? nearest : nearest + 1], across = layer->across[nearest];
-            const double mass = fmax(corner_masses[corner], 2.0 * (along + across) * task->min_density / MAX_STIFFNESS_RATIO);
-            for (int i = 1; i <= LAYER_CELLS; i++) {
-                const int position = side_x == EDGE_LEFT ? i : simulation->columns + 1 - i;
-                layer->along[side_x == EDGE_LEFT ? position : position + 1] = i == 1 ? (Real)0 : (Real)along;
-                layer->across[position] = (Real)across;
-                layer->factors[position] = (Real)(stiffness_factor / mass);
-                layer->dampings[position] = (Real)scene->damping;
-            }
-            layer->max_stiffness = fmax(layer->max_stiffness, 4.0 * stiffness_factor / mass * (along + across));
-        }
+        computeLayers(task, nullptr);
         for (const AbsorbingLayer& layer : simulation->layers) max_layer_stiffness = fmax(max_layer_stiffness, layer.max_stiffness);
-
-        // Which cells have fluid, and the pulses that reach them
-        for (int row = 1; row <= simulation->rows; row++) {
-            for (int column = 1; column <= simulation->columns; column++) {
-                const bool is_below = row <= simulation->first_row, is_above = row > simulation->first_row + n;
-                const bool is_left = column <= simulation->first_column, is_right = column > simulation->first_column + n;
-                if (!is_below && !is_above && !is_left && !is_right) {
-                    column = simulation->first_column + n;
-                    continue;
-                }
-                const AbsorbingLayer* layer = &simulation->layers[is_below ? EDGE_BOTTOM : is_above ? EDGE_TOP : is_left ? EDGE_LEFT : EDGE_RIGHT];
-                const int cell = row * simulation->stride + column;
-                simulation->has_fluid[cell] = layer->factors[is_below || is_above ? column : row] > 0;
-            }
-        }
+        // The pulses that reach them
         for (int i = 0; i < scene->pulse_count; i++) {
             const Pulse* pulse = &scene->pulses[i];
             for (int copy = 0; copy < repeaterPlaceCount(&pulse->repeater) && pulse->angular_frequency == 0.0; copy++) {
@@ -904,11 +1228,19 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
             max_stiffness = fmax(max_stiffness, task->max_stiffness[i]);
             max_damping = fmax(max_damping, task->max_damping[i]);
         }
+        // What a moving shape will find is not known, but the masses have a minimum
+        if (task->is_moving) {
+            max_layer_stiffness = 2.0 * MAX_STIFFNESS_RATIO * simulation->regular_coefficient / task->min_density;
+            max_stiffness = fmax(max_stiffness, 2.0 * MAX_STIFFNESS_RATIO * simulation->regular_coefficient / task->min_density);
+            bool absorbs = false;
+            for (int i = 0; i < scene->curve_count; i++) absorbs = absorbs || scene->boundary_conditions[scene->curves[i].boundary_condition].type == BOUNDARY_ABSORBING;
+            if (absorbs) max_damping = fmax(max_damping, scene->damping + MAX_ABSORPTION_RATIO * scene->wave_speed / (simulation->cell_size * sqrt(task->min_density)));
+        }
         // The layers turn some eigenvalues away from the imaginary axis. This is a bound of
         // what all the combinations of wave vectors and absorptions need
         if (simulation->has_layers) max_stiffness = fmax(max_stiffness, max_layer_stiffness + max_absorption * max_absorption);
         double max_eigenvalue = 0.5 * max_damping + sqrt(0.25 * max_damping * max_damping + max_stiffness);
-        simulation->time_step = (max_damping > 0.0 || simulation->has_layers ? 2.5 : 2.7) / max_eigenvalue;
+        simulation->time_step = (max_damping > 0.0 || simulation->has_layers || task->is_moving ? 2.5 : 2.7) / max_eigenvalue;
     }
 
     // Beams: first count what they need, then write it
@@ -973,7 +1305,7 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
                                 const double across = c * dy - s * dx;
                                 const double delay = front_radius > 0.0 ? hypot(front_radius, across) - front_radius : 0.0;
                                 const double phase = wave_number * (c * dx + s * dy - delay);
-                                const double value = simulation->has_fluid[simulationCell(simulation, column, row - 1)] ? strength * exp(-(a * dx * dx + 2.0 * b * dx * dy + d * dy * dy)) : 0.0;
+                                const double value = task->is_moving || simulation->has_fluid[simulationCell(simulation, column, row - 1)] ? strength * exp(-(a * dx * dx + 2.0 * b * dx * dy + d * dy * dy)) : 0.0;
                                 Real* values = simulation->beam_values + value_count + 2 * (size_t)(column - first);
                                 values[0] = value * cos(phase);
                                 values[1] = value * sin(phase);
@@ -1023,7 +1355,8 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
         }
         if (pass == 0) simulation->boundary_points = memoryArenaPushArrayUncleared<BoundaryPoint>(arena, simulation->boundary_point_count);
     }
-    scratch->used = scratch_start;
+    if (task->is_moving) simulation->preparation = task;
+    else scratch->used = scratch_start;
     return true;
 }
 
@@ -1106,6 +1439,7 @@ struct StepContext {
     // Combined for the nested stages, see above
     double boundary_values[MAX_STAGES][MAX_BOUNDARY_CONDITIONS];
     Real beam_factors[MAX_STAGES][MAX_PULSES][2]; // of the two values of each cell
+    Real wall_times[MAX_STAGES]; // since the one of the moving walls
 
     // The same in every row, for each stage
     Real steps[MAX_STAGES], step_dampings[MAX_STAGES];
@@ -1283,7 +1617,7 @@ static inline __attribute__((always_inline)) void computeStageRow(const StepCont
         }
     }
 
-    for (int run = simulation->row_first_run[grid_row]; run < simulation->row_first_run[grid_row + 1]; run++) {
+    for (int run = simulation->row_first_run[grid_row]; run < simulation->row_end_run[grid_row]; run++) {
         const Real step_coefficient = step * simulation->regular_runs[run].coefficient;
         const int run_start = simulation->regular_runs[run].first_cell - first_cell;
         const int run_end = run_start + simulation->regular_runs[run].cell_count;
@@ -1317,7 +1651,7 @@ static inline __attribute__((always_inline)) void computeStageRow(const StepCont
         #undef REGULAR_RUN
         #undef REGULAR_CELLS
     }
-    for (int j = simulation->row_first_irregular[grid_row]; j < simulation->row_first_irregular[grid_row + 1]; j++) {
+    for (int j = simulation->row_first_irregular[grid_row]; j < simulation->row_end_irregular[grid_row]; j++) {
         const IrregularCell* irregular = &simulation->irregular_cells[j];
         const int i = irregular->cell - first_cell;
         if (i < first_column) continue;
@@ -1334,6 +1668,9 @@ static inline __attribute__((always_inline)) void computeStageRow(const StepCont
             const BoundarySource* source = &simulation->sources[irregular->first_source + k];
             acceleration += source->coefficient * context->boundary_values[stage][source->boundary_condition];
         }
+        // Moving walls are only in the right place at wall_time. Before it and after it their value is not there
+        // yet, or not any more
+        if (simulation->preparation) acceleration += irregular->wall_push * context->wall_times[stage];
         next_u[i] = start_u[i] + step * v[i];
         next_v[i] = start_v[i] + step * acceleration;
     }
@@ -1370,7 +1707,7 @@ static inline __attribute__((always_inline)) void computeStageRow(const StepCont
         result_u[0] = next_u[0];
         result_u[columns + 1] = next_u[columns + 1];
     }
-    for (int run = simulation->row_first_fluid_run[grid_row]; run < simulation->row_first_fluid_run[grid_row + 1]; run++) {
+    for (int run = simulation->row_first_fluid_run[grid_row]; run < simulation->row_end_fluid_run[grid_row]; run++) {
         const int run_start = simulation->fluid_runs[run].first_cell - first_cell;
         const int run_end = run_start + simulation->fluid_runs[run].cell_count;
         const int first = run_start > first_column ? run_start : first_column;
@@ -1477,6 +1814,10 @@ static void advanceTask(ThreadPool* pool, int thread_index, int, void* data) {
                     context.beam_factors[4 * pass_step + stage][i][1] = weights[0] * sines[0] + weights[1] * sines[1] + weights[2] * sines[2];
                 }
             }
+            for (int stage = 0; stage < 4; stage++) {
+                const double* weights = stage_weights[stage];
+                context.wall_times[4 * pass_step + stage] = (Real)(time - simulation->wall_time + time_step * (0.5 * weights[1] + weights[2]));
+            }
             time += time_step;
         }
 
@@ -1515,13 +1856,174 @@ static void advanceTask(ThreadPool* pool, int thread_index, int, void* data) {
     simulation->time = time;
 }
 
-int simulationAdvance(Simulation* simulation, ThreadPool* pool, int thread_count, double time_step, int max_step_count, double max_seconds) {
+struct PushWallsTask {
+    PrepareTask* preparation;
+    int next_row;
+};
+
+// Moving walls are where they will be at wall_time. Before it, at the same place u has not arrived yet to
+// the value of the wall, and it goes there as fast as the wall moves through the slope of u
+static void pushWallsTask(ThreadPool*, int, int, void* data) {
+    PushWallsTask* task = (PushWallsTask*)data;
+    const PrepareTask* preparation = task->preparation;
+    Simulation* simulation = preparation->simulation;
+    const int n = simulation->cells_per_side, tiles_per_side = (n + TILE_CELLS - 1) / TILE_CELLS;
+    const Real* u = simulation->fields.displacement;
+    int first_row, last_row;
+    while (threadPoolNextItems(&task->next_row, n, TILE_CELLS, &first_row, &last_row)) {
+        int tile = 0, first, last;
+        if (!nextTouchedCells(preparation->touched_tiles + first_row / TILE_CELLS * tiles_per_side, 1, n, &tile, &first, &last)) continue;
+        for (int row = first_row + simulation->first_row + 1; row < last_row + simulation->first_row + 1; row++) {
+            for (int i = simulation->row_first_irregular[row]; i < simulation->row_end_irregular[row]; i++) {
+                const Vector2 velocity = preparation->wall_velocities[i];
+                if (velocity.x == 0.0 && velocity.y == 0.0) continue;
+                IrregularCell* irregular = &simulation->irregular_cells[i];
+                const int cell = irregular->cell, column = cell % simulation->stride;
+                int neighbors[4] = {cell - 1, cell + 1, cell - simulation->stride, cell + simulation->stride};
+                if (simulation->is_periodic[0] && column == 1) neighbors[0] += n;
+                if (simulation->is_periodic[0] && column == n) neighbors[1] -= n;
+                if (simulation->is_periodic[1] && row == 1) neighbors[2] += n * simulation->stride;
+                if (simulation->is_periodic[1] && row == n) neighbors[3] -= n * simulation->stride;
+                double slopes[2] = {};
+                for (int j = 0; j < 4; j++) {
+                    if (irregular->neighbor_coefficients[j] <= 0) continue;
+                    const double weight = irregular->neighbor_coefficients[j ^ 1] > 0 ? 0.5 : 1.0;
+                    slopes[j / 2] += (j % 2 ? weight : -weight) * (u[neighbors[j]] - u[cell]) / simulation->cell_size;
+                }
+                irregular->wall_push = (Real)(velocity.x * slopes[0] + velocity.y * slopes[1]);
+            }
+        }
+    }
+}
+
+// Takes the moving shapes to where they will be at the middle of the next steps. What is around them is
+// computed again, and the cells that they cover or uncover are put right.
+static void moveShapes(Simulation* simulation, ThreadPool* pool, int thread_count, double duration) {
+    PrepareTask* task = simulation->preparation;
+    CutCells* cells = task->cells;
+    const Scene* scene = task->scene;
+    const int n = simulation->cells_per_side, stride = cells->stride;
+    simulation->wall_time = simulation->time + 0.5 * duration;
+
+    cutCellsMove(cells, pool, thread_count, scene, simulation->wall_time);
+    task->traced_tiles = cells->moving->tiles[0];
+    task->touched_tiles = cells->moving->tiles[1];
+    task->changed_cell_count = task->next_cleaned[0] = task->next_cleaned[1] = task->next_kind = task->next_group = task->next_classified = task->next_weighed = task->next_taking = task->next_giving = task->next_written = 0;
+    threadPoolRun(pool, thread_count, prepareTask, task);
+
+    // There are few of these cells
+    Real *u = simulation->fields.displacement, *v = simulation->fields.velocity;
+    const double cell_size = simulation->cell_size, inverse_square_speed = 1.0 / (scene->wave_speed * scene->wave_speed);
+    int uncovered_count = 0;
+    const int max_uncovered_count = (int)((size_t)stride * stride / MAX_UNCOVERED_FRACTION);
+    const uint8_t just_uncovered = 2; // in has_fluid, only here
+    for (int i = 0; i < task->changed_cell_count; i++) {
+        const int cell = simulationCell(simulation, task->changed_cells[i] % stride - 1, task->changed_cells[i] / stride - 1);
+        if (simulation->has_fluid[cell]) {
+            simulation->has_fluid[cell] = just_uncovered;
+            continue;
+        }
+        // What a covered cell had is not lost: the equations of the cells with a moving wall have already moved it, see growth
+        u[cell] = v[cell] = 0;
+        simulation->next_fields.displacement[cell] = simulation->next_fields.velocity[cell] = 0;
+    }
+    for (int changed = 0; changed < task->changed_cell_count; changed++) {
+        const int cell = task->changed_cells[changed], column = cell % stride - 1, row = cell / stride - 1;
+        const int grid_cell = simulationCell(simulation, column, row);
+        if (!simulation->has_fluid[grid_cell] || uncovered_count == max_uncovered_count) continue;
+        // The edges without layers are the ones of the grid
+        int neighbors[4] = {grid_cell - 1, grid_cell + 1, grid_cell - simulation->stride, grid_cell + simulation->stride};
+        if (simulation->is_periodic[0] && column == 0) neighbors[0] += n;
+        if (simulation->is_periodic[0] && column == n - 1) neighbors[1] -= n;
+        if (simulation->is_periodic[1] && row == 0) neighbors[2] += n * simulation->stride;
+        if (simulation->is_periodic[1] && row == n - 1) neighbors[3] -= n * simulation->stride;
+        UncoveredCell* uncovered = &task->uncovered_cells[uncovered_count++];
+        *uncovered = {};
+        CellFluxes fluxes;
+        computeCellFluxes(&fluxes, scene, cells, task->states, task->main_surfaces, column, row);
+        uncovered->cell = grid_cell;
+        uncovered->flux_sum = fluxes.diagonal;
+        uncovered->wall_velocity = fluxes.wall_velocity;
+        uncovered->growth = fluxes.growth;
+        for (int i = 0; i < fluxes.source_count; i++) {
+            const BoundaryCondition* condition = &scene->boundary_conditions[fluxes.sources[i].boundary_condition];
+            uncovered->wall_values += fluxes.sources[i].coefficient * (condition->offset + condition->amplitude * sin(condition->angular_frequency * simulation->time + condition->phase * M_PI / 180.0));
+        }
+        // First only with the neighbors that already had fluid
+        double sum = fluxes.diagonal;
+        for (int i = 0; i < 4; i++) {
+            uncovered->neighbors[i] = neighbors[i];
+            uncovered->fluxes[i] = fmax(fluxes.neighbors[i], 0.0);
+            sum -= fluxes.neighbors[i] + fluxes.corners[i];
+            if (uncovered->fluxes[i] == 0.0) continue;
+            if (simulation->has_fluid[neighbors[i]] == just_uncovered) continue;
+            sum += uncovered->fluxes[i];
+            uncovered->displacement += uncovered->fluxes[i] * u[neighbors[i]];
+            uncovered->velocity += uncovered->fluxes[i] * v[neighbors[i]];
+        }
+        uncovered->flux_sum = fmax(uncovered->flux_sum, 1e-9);
+        uncovered->displacement = sum > 1e-9 ? (uncovered->displacement + uncovered->wall_values) / sum : 0.0;
+        uncovered->velocity = sum > 1e-9 ? uncovered->velocity / sum : 0.0;
+    }
+    for (int i = 0; i < uncovered_count; i++) {
+        const UncoveredCell* uncovered = &task->uncovered_cells[i];
+        u[uncovered->cell] = (Real)uncovered->displacement;
+        v[uncovered->cell] = (Real)uncovered->velocity;
+    }
+    for (int i = 0; i < task->changed_cell_count; i++) {
+        uint8_t* has_fluid = &simulation->has_fluid[simulationCell(simulation, task->changed_cells[i] % stride - 1, task->changed_cells[i] / stride - 1)];
+        *has_fluid = *has_fluid != 0;
+    }
+    // The values that agree with the boundary. They can depend on other uncovered cells, but
+    // always less than on the rest, and this is enough
+    for (int sweep = 0; sweep < 8; sweep++) {
+        for (int i = 0; i < uncovered_count; i++) {
+            UncoveredCell* uncovered = &task->uncovered_cells[i];
+            double u_sum = uncovered->wall_values, v_sum = 0.0;
+            Vector2 slope = {};
+            const double center_u = u[uncovered->cell];
+            for (int j = 0; j < 4; j++) {
+                const double flux = uncovered->fluxes[j];
+                if (flux == 0.0) continue;
+                u_sum += flux * u[uncovered->neighbors[j]];
+                v_sum += flux * v[uncovered->neighbors[j]];
+                const double difference = (j % 2 ? 1.0 : -1.0) * (u[uncovered->neighbors[j]] - center_u) / cell_size;
+                const double weight = uncovered->fluxes[j ^ 1] > 0.0 ? 0.5 : 1.0;
+                if (j < 2) slope.x += weight * difference;
+                else slope.y += weight * difference;
+            }
+            // How fast u changes in a point where a wall passes, if it does not change in the wall
+            const double wall_rate = -uncovered->wall_velocity.x * slope.x - uncovered->wall_velocity.y * slope.y;
+            u_sum -= 0.5 * duration * wall_rate + cell_size * inverse_square_speed * uncovered->growth * v[uncovered->cell];
+            uncovered->displacement = u_sum / uncovered->flux_sum;
+            if (uncovered->wall_velocity.x != 0.0 || uncovered->wall_velocity.y != 0.0) uncovered->velocity = (v_sum + wall_rate) / uncovered->flux_sum;
+        }
+        for (int i = 0; i < uncovered_count; i++) {
+            const UncoveredCell* uncovered = &task->uncovered_cells[i];
+            u[uncovered->cell] = (Real)uncovered->displacement;
+            v[uncovered->cell] = (Real)uncovered->velocity;
+        }
+    }
+    if (simulation->has_layers) {
+        const uint8_t* tiles = task->touched_tiles;
+        const int tiles_per_side = cells->moving->tiles_per_side;
+        bool has_changed[4] = {};
+        for (int i = 0; i < tiles_per_side; i++) {
+            has_changed[EDGE_LEFT] |= tiles[i * tiles_per_side] != 0;
+            has_changed[EDGE_RIGHT] |= tiles[i * tiles_per_side + tiles_per_side - 1] != 0;
+            has_changed[EDGE_BOTTOM] |= tiles[i] != 0;
+            has_changed[EDGE_TOP] |= tiles[(tiles_per_side - 1) * tiles_per_side + i] != 0;
+        }
+        if (has_changed[0] || has_changed[1] || has_changed[2] || has_changed[3]) computeLayers(task, has_changed);
+    }
+    PushWallsTask push_task = {task, 0};
+    threadPoolRun(pool, thread_count, pushWallsTask, &push_task);
+}
+
+static int advanceSteps(Simulation* simulation, ThreadPool* pool, int thread_count, double time_step, int max_step_count, double max_seconds) {
     const int columns = simulation->columns, rows = simulation->rows;
-    if (thread_count > pool->thread_count) thread_count = pool->thread_count;
-    if (thread_count > simulation->max_thread_count) thread_count = simulation->max_thread_count;
     if (thread_count > rows / MIN_BAND_ROWS) thread_count = rows / MIN_BAND_ROWS;
     if (thread_count < 1) thread_count = 1;
-    if (max_step_count < 1) max_step_count = 1;
     AdvanceTask task = {};
     task.simulation = simulation;
     task.time_step = time_step;
@@ -1550,12 +2052,12 @@ int simulationAdvance(Simulation* simulation, ThreadPool* pool, int thread_count
                     }
                 }
                 // Solid cells between others take almost as long as them
-                const int first_run = simulation->row_first_fluid_run[row], last_run = simulation->row_first_fluid_run[row + 1] - 1;
+                const int first_run = simulation->row_first_fluid_run[row], last_run = simulation->row_end_fluid_run[row] - 1;
                 if (first_run > last_run) continue;
                 const int span = simulation->fluid_runs[last_run].first_cell + simulation->fluid_runs[last_run].cell_count - simulation->fluid_runs[first_run].first_cell;
                 const bool is_layer_row = row <= simulation->first_row || row > simulation->first_row + simulation->cells_per_side;
                 work += (layer_cost - 1.0) * (is_layer_row ? columns : columns - simulation->cells_per_side);
-                work += row_cost + span + irregular_cost * (simulation->row_first_irregular[row + 1] - simulation->row_first_irregular[row]);
+                work += row_cost + span + irregular_cost * (simulation->row_end_irregular[row] - simulation->row_first_irregular[row]);
             }
             if (round == 0) total_work = work + 2.0 * limit_cost * (thread_count - 1) + (simulation->is_periodic[1] ? limit_cost : 0.0);
         }
@@ -1572,6 +2074,30 @@ int simulationAdvance(Simulation* simulation, ThreadPool* pool, int thread_count
     }
     threadPoolRun(pool, thread_count, advanceTask, &task);
     return task.step_count;
+}
+
+int simulationAdvance(Simulation* simulation, ThreadPool* pool, int thread_count, double time_step, int max_step_count, double max_seconds) {
+    if (thread_count > pool->thread_count) thread_count = pool->thread_count;
+    if (thread_count > simulation->max_thread_count) thread_count = simulation->max_thread_count;
+    if (max_step_count < 1) max_step_count = 1;
+    if (!simulation->preparation) return advanceSteps(simulation, pool, thread_count, time_step, max_step_count, max_seconds);
+    // If the shapes move once for every two steps, it is the same two when they are not asked for together, so
+    // that the result does not depend on it
+    struct timespec start, now;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    for (int step_count = 0;;) {
+        int* steps_left = &simulation->preparation->steps_left;
+        if (*steps_left == 0) {
+            moveShapes(simulation, pool, thread_count, simulation->preparation->steps_per_movement * time_step);
+            *steps_left = simulation->preparation->steps_per_movement;
+        }
+        const int wanted_steps = max_step_count - step_count;
+        const int done_steps = advanceSteps(simulation, pool, thread_count, time_step, wanted_steps < *steps_left ? wanted_steps : *steps_left, INFINITY);
+        *steps_left -= done_steps;
+        step_count += done_steps;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (step_count == max_step_count || (double)(now.tv_sec - start.tv_sec) + (double)(now.tv_nsec - start.tv_nsec) * 1e-9 >= max_seconds) return step_count;
+    }
 }
 
 struct WriteVerticesTask {
@@ -1655,7 +2181,7 @@ static void writeQuantityTask(ThreadPool*, int thread_index, int thread_count, v
                 const Real* below = simulation->fields.displacement + lower_row * stride + first_column;
                 const Real* above = simulation->fields.displacement + upper_row * stride + first_column;
                 const int before_first = simulation->is_periodic[0] ? n : 0, after_last = simulation->is_periodic[0] ? 1 : n + 1;
-                for (int j = simulation->row_first_run[grid_row]; j < simulation->row_first_run[grid_row + 1]; j++) {
+                for (int j = simulation->row_first_run[grid_row]; j < simulation->row_end_run[grid_row]; j++) {
                     const RegularRun* run = &simulation->regular_runs[j];
                     const int first = run->first_cell - first_cell;
                     const float density = (float)mass[first], coefficient = 0.5f * (float)run->coefficient;
@@ -1676,7 +2202,7 @@ static void writeQuantityTask(ThreadPool*, int thread_index, int thread_count, v
                         values[i] = 0.5f * density * (velocity * velocity + coefficient * (side * side + other_side * other_side + bottom * bottom + top * top));
                     }
                 }
-                for (int j = simulation->row_first_irregular[grid_row]; j < simulation->row_first_irregular[grid_row + 1]; j++) {
+                for (int j = simulation->row_first_irregular[grid_row]; j < simulation->row_end_irregular[grid_row]; j++) {
                     const IrregularCell* irregular = &simulation->irregular_cells[j];
                     const int i = irregular->cell - first_cell;
                     const int left = i > 1 ? i - 1 : before_first, right = i < n ? i + 1 : after_last;
@@ -1771,7 +2297,7 @@ static void averageFlowTask(ThreadPool*, int thread_index, int thread_count, voi
             memset(flows_y, 0, (n + 2) * sizeof(float));
             // With the energy of simulationWriteQuantity, a cell gives k * (u - u') * (v + v') / 2 to each neighbor,
             // where k is the coefficient of the flux by the mass. Half of the way is in each cell
-            for (int j = simulation->row_first_run[grid_row]; j < simulation->row_first_run[grid_row + 1]; j++) {
+            for (int j = simulation->row_first_run[grid_row]; j < simulation->row_end_run[grid_row]; j++) {
                 const RegularRun* run = &simulation->regular_runs[j];
                 const int first = run->first_cell - first_cell, last = first + run->cell_count - 1;
                 const float factor = (float)(0.25 * simulation->cell_size * mass[first] * run->coefficient);
@@ -1786,7 +2312,7 @@ static void averageFlowTask(ThreadPool*, int thread_index, int thread_count, voi
                     flows_x[i] = factor * (float)((u[i] - u[right]) * (v[i] + v[right]) - (u[i] - u[left]) * (v[i] + v[left]));
                 }
             }
-            for (int j = simulation->row_first_irregular[grid_row]; j < simulation->row_first_irregular[grid_row + 1]; j++) {
+            for (int j = simulation->row_first_irregular[grid_row]; j < simulation->row_end_irregular[grid_row]; j++) {
                 const IrregularCell* irregular = &simulation->irregular_cells[j];
                 const int i = irregular->cell - first_cell;
                 const int left = i > 1 ? i - 1 : before_first, right = i < n ? i + 1 : after_last;

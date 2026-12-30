@@ -76,6 +76,24 @@ struct Repeater {
 
 // Closed contour: every curve starts where the previous one ends. Only gratings have several,
 // of 4 lines each one.
+// The whole shape turns around a center, that goes with it. At the start of the simulation it is
+// where it was drawn. Without a frequency it moves at a constant velocity, with it this is the
+// velocity at the start of an oscillation along a line. Zeros if it does not move.
+struct Motion {
+    Vector2 velocity;
+    double angular_frequency;
+    double angular_velocity; // radians per unit of time, counterclockwise
+    Vector2 center;
+};
+
+// Where a motion has taken something at some time, and how fast it goes there
+struct Placement {
+    Vector2 center, offset; // the center at the start, and how far it is from it now
+    double cosine, sine;    // of the angle
+    Vector2 velocity;
+    double angular_velocity;
+};
+
 struct Shape {
     ShapeType type;
     int first_curve, curve_count;
@@ -88,6 +106,7 @@ struct Shape {
     // plane. The square of the refractive index is light with its magnetic field out of the plane.
     // With sound it is the density, relative to the one outside.
     double slope_ratio;
+    Motion motion; // lenses can't move
 };
 
 struct Rectangle {
@@ -217,6 +236,8 @@ bool scenePasteItems(Scene* scene, const Scene* copy, Vector2 offset, SceneItems
 // false. offset is the distance to the first copy, without the random part if is_exact.
 int repeaterPlaceCount(const Repeater* repeater);
 bool repeaterOffset(const Repeater* repeater, int copy, Vector2* offset, bool is_exact = false);
+bool motionIsStill(const Motion* motion);
+Placement motionPlacement(const Motion* motion, double time);
 int repeaterCopyCount(const Repeater* repeater); // without the empty places
 Vector2 repeaterCenter(const Repeater* repeater); // of the whole set, from the first copy
 // Box of all the offsets, with its axes rotated

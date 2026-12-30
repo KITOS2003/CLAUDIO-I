@@ -1469,6 +1469,218 @@ int main() {
         check(!sceneValidate(scene, error, sizeof(error)), "more copies than possible are accepted");
     }
 
+    // Moving shapes. The exact solutions are a pulse reflected in a mirror that moves, and a mode of a round cavity
+    // that moves too: in its own frame it is still, and there it is narrower because of the Lorentz contraction
+    {
+        printf("\nmoving shapes\n");
+        const double mirror_start = 0.2, radius = 0.35, cavity_start = -0.25;
+        for (int test = 0; test < 8; test++) {
+            const bool is_mirror = test < 4, is_neumann = test % 2 == 0;
+            const double velocity = test % 4 < 2 ? 0.2 : is_mirror ? -0.2 : 0.45, end_time = is_mirror ? 1.0 : 1.4;
+            const double root = is_neumann ? 1.8411837813406593 : 2.404825557695773; // of the derivative of J1, and of J0
+            const double contraction = sqrt(1.0 - velocity * velocity);
+            // The reflected pulse has the same height, and the Doppler effect makes it longer or shorter
+            auto evaluate = [&](double x, double y, double time) {
+                if (is_mirror) {
+                    const double contact_time = (x + time - mirror_start) / (1.0 + velocity), start = mirror_start - (1.0 - velocity) * contact_time;
+                    const double incident = (x - time + 0.35) / 0.2, reflected = (start + 0.35) / 0.2;
+                    return exp(-incident * incident) + (is_neumann ? 1.0 : -1.0) * exp(-reflected * reflected);
+                }
+                const double own_x = (x - cavity_start - velocity * time) / contraction, own_time = (time - velocity * (x - cavity_start)) / contraction;
+                const double distance = hypot(own_x, y), wave_number = root / radius;
+                const double shape = !is_neumann ? j0(wave_number * distance) : distance > 0.0 ? jn(1, wave_number * distance) * own_x / distance : 0.0;
+                return shape * cos(wave_number * own_time + 0.4);
+            };
+            double errors[2];
+            for (int i = 0; i < 2; i++) {
+                const int n = 64 << i;
+                arena.used = arena_start;
+                scratch.used = 0;
+                emptyScene(scene, {is_neumann ? BOUNDARY_NEUMANN : BOUNDARY_DIRICHLET});
+                if (is_mirror) {
+                    const int periodic = sceneAddBoundaryCondition(scene, {BOUNDARY_PERIODIC, 0.0, 0.0, 0.0, 0.0, "periodic"}), absorbing = sceneAddBoundaryCondition(scene, {BOUNDARY_ABSORBING, 0.0, 0.0, 0.0, 0.0, "absorbing"});
+                    scene->edge_conditions[EDGE_LEFT] = scene->edge_conditions[EDGE_RIGHT] = absorbing;
+                    scene->edge_conditions[EDGE_BOTTOM] = scene->edge_conditions[EDGE_TOP] = periodic;
+                    sceneAddRectangle(scene, SHAPE_OBSTACLE, 0, {{mirror_start + 1.5, 0.0}, 3.0, 3.0, 0.0});
+                } else {
+                    sceneAddEllipse(scene, SHAPE_CONTAINER, 0, {cavity_start, 0.0}, radius * contraction, radius, 0.0);
+                }
+                scene->shapes[0].motion.velocity.x = velocity;
+                if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+                const int step_count = (int)ceil(end_time / simulation->time_step);
+                double square_sum = 0.0;
+                int count = 0;
+                for (int pass = 0; pass < 2; pass++) {
+                    for (int row = 0; row < n; row++) {
+                        for (int column = 0; column < n; column++) {
+                            const int cell = simulationCell(simulation, column, row);
+                            if (!simulation->has_fluid[cell]) continue;
+                            const double x = -1.0 + (column + 0.5) * simulation->cell_size, y = -1.0 + (row + 0.5) * simulation->cell_size, epsilon = 1e-4;
+                            if (pass == 0) {
+                                simulation->fields.displacement[cell] = evaluate(x, y, 0.0);
+                                simulation->fields.velocity[cell] = (evaluate(x, y, epsilon) - evaluate(x, y, -epsilon)) / (2.0 * epsilon);
+                            } else if (!simulation->center_is_solid[cell]) {
+                                const double difference = simulation->fields.displacement[cell] - evaluate(x, y, end_time);
+                                square_sum += difference * difference;
+                                count++;
+                            }
+                        }
+                    }
+                    if (pass == 0) simulationAdvance(simulation, pool, core_count, end_time / step_count, step_count, INFINITY);
+                }
+                errors[i] = sqrt(square_sum / count);
+            }
+            const double order = log2(errors[0] / errors[1]);
+            printf("%s %-9s at %5.2f: rms error %.2e with 64 cells, %.2e with 128, order %.2f\n", is_mirror ? "mirror" : "cavity", is_neumann ? "Neumann" : "Dirichlet", velocity, errors[0], errors[1], order);
+            // Moving Neumann boundaries have a small error of first order too
+            check(errors[1] < 0.01 && (order > 1.6 || errors[1] < 2e-3), "a moving boundary does not reflect waves as it should");
+        }
+
+        // Everything that can move, around a lens and through the edges
+        auto createScene = [&](BoundaryType wall, BoundaryType edge, double speed) {
+            emptyScene(scene, {edge});
+            const int condition = sceneAddBoundaryCondition(scene, {wall, 0.0, 0.0, 0.0, 0.0, "moving"});
+            sceneAddRectangle(scene, SHAPE_OBSTACLE, condition, {{0.1, 0.0}, 0.08, 1.1, 10.0});
+            scene->shapes[0].motion = {{0.1 * speed, 0.0}, 0.0, 1.5 * speed, {0.1, 0.0}};
+            sceneAddCircle(scene, SHAPE_OBSTACLE, condition, {-0.5, 0.4}, 0.2);
+            scene->shapes[1].motion = {{0.9 * speed, 0.4 * speed}, 2.0 * speed, 0.0, {}};
+            sceneAddCircle(scene, SHAPE_OBSTACLE, condition, {-0.2, -0.5}, 0.15);
+            sceneAddCircle(scene, SHAPE_OBSTACLE, condition, {0.7, 0.7}, 0.15);
+            scene->shapes[3].motion.velocity = {0.8 * speed, 0.3 * speed};
+        };
+
+        // Without waves they make no sound. A Neumann boundary doesn't notice a constant either
+        for (int test = 0; test < 2; test++) {
+            createScene(BOUNDARY_NEUMANN, test == 0 ? BOUNDARY_PERIODIC : BOUNDARY_NEUMANN, 0.45);
+            arena.used = arena_start;
+            scratch.used = 0;
+            if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, 96, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+            for (int cell = 0; cell < simulation->stride * (simulation->rows + 2); cell++) simulation->fields.displacement[cell] = simulation->has_fluid[cell];
+            simulationAdvance(simulation, pool, core_count, simulation->time_step, 400, INFINITY);
+            double max_error = 0.0;
+            for (int cell = 0; cell < simulation->stride * (simulation->rows + 2); cell++) {
+                if (simulation->has_fluid[cell]) max_error = fmax(max_error, fabs(simulation->fields.displacement[cell] - 1.0));
+            }
+            printf("in a still medium, waves of %.1e\n", max_error);
+            check(max_error < (USES_DOUBLE ? 1e-11 : 2e-4), "moving shapes make waves where there were not any");
+        }
+
+        // What is computed only near them is the same as computing everything again where they are now
+        for (int test = 0; test < 3; test++) {
+            createScene(test == 0 ? BOUNDARY_DIRICHLET : BOUNDARY_NEUMANN, test == 2 ? BOUNDARY_PERIODIC : BOUNDARY_NEUMANN, 0.3);
+            if (test == 2) sceneAddCircle(scene, SHAPE_LENS, 1, {0.1, 0.1}, 0.4);
+            if (test == 2) scene->shapes[4].wave_speed = 0.8;
+            arena.used = arena_start;
+            scratch.used = 0;
+            const int n = 92; // the last tiles are not complete
+            if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+            const size_t simulation_end = arena.used, scratch_end = scratch.used;
+            Simulation* rebuilt = memoryArenaPushArray<Simulation>(&arena, 1);
+            double max_difference = 0.0;
+            for (int moment = 0; moment < 6; moment++) {
+                simulationAdvance(simulation, pool, core_count, simulation->time_step, 40, INFINITY);
+                arena.used = simulation_end + sizeof(Simulation) + 64;
+                scratch.used = scratch_end;
+                if (!simulationInitialize(rebuilt, &arena, &scratch, pool, core_count, scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+                // Its next movement goes to the same place, and as if everything was near the shapes
+                const MovingGeometry* moving = rebuilt->preparation->cells->moving;
+                for (uint8_t* tiles : moving->near_tiles) memset(tiles, 1, (size_t)moving->tiles_per_side * moving->tiles_per_side);
+                rebuilt->time = simulation->wall_time - 0.5 * rebuilt->preparation->steps_per_movement * simulation->time_step;
+                simulationAdvance(rebuilt, pool, core_count, simulation->time_step, 1, INFINITY);
+                bool has_same_cells = memcmp(rebuilt->has_fluid, simulation->has_fluid, (size_t)simulation->stride * (simulation->rows + 2)) == 0;
+                for (int row = 1; row <= simulation->rows; row++) {
+                    const int count = simulation->row_end_irregular[row] - simulation->row_first_irregular[row];
+                    has_same_cells = has_same_cells && count == rebuilt->row_end_irregular[row] - rebuilt->row_first_irregular[row] && simulation->row_end_run[row] - simulation->row_first_run[row] == rebuilt->row_end_run[row] - rebuilt->row_first_run[row];
+                    for (int i = 0; i < count && has_same_cells; i++) {
+                        const IrregularCell *a = &simulation->irregular_cells[simulation->row_first_irregular[row] + i], *b = &rebuilt->irregular_cells[rebuilt->row_first_irregular[row] + i];
+                        has_same_cells = a->cell == b->cell;
+                        for (int j = 0; j < 4; j++) max_difference = fmax(max_difference, fabs(a->neighbor_coefficients[j] - b->neighbor_coefficients[j]) / simulation->regular_coefficient);
+                        max_difference = fmax(max_difference, fabs(a->diagonal - b->diagonal) / simulation->regular_coefficient);
+                        max_difference = fmax(max_difference, fabs(a->damping - b->damping) * simulation->cell_size);
+                    }
+                }
+                check(has_same_cells, "what has not been computed again after moving a shape has changed");
+            }
+            printf("after moving, equations with a difference of %.1e\n", max_difference);
+            check(max_difference < 1e-5, "the equations after moving a shape are not the ones of its place");
+        }
+
+        // It doesn't depend on the threads, nor on how many steps are asked for each time. And it does not explode
+        for (int test = 0; test < 6; test++) {
+            const BoundaryType wall = test % 3 == 0 ? BOUNDARY_NEUMANN : test % 3 == 1 ? BOUNDARY_DIRICHLET : BOUNDARY_ABSORBING;
+            createScene(wall, test < 3 ? BOUNDARY_PERIODIC : BOUNDARY_ABSORBING, test < 3 ? 0.45 : 0.12);
+            sceneAddPulse(scene, {-0.6, -0.7}, 0.1, 1.0);
+            const int thread_counts[] = {1, 3, 8, 16}, call_steps[] = {1, 7, 2, 50}, n = 96;
+            uint64_t expected = 0;
+            double max_height = 0.0;
+            for (int i = 0; i < 4; i++) {
+                arena.used = arena_start;
+                scratch.used = 0;
+                if (!simulationInitialize(simulation, &arena, &scratch, pool, thread_counts[i], scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+                simulation->uses_avx2 = simulation->uses_avx2 && i > 0;
+                simulation->steps_per_pass = 1 + i % 2;
+                simulation->min_streaming_cells = i == 2 ? 0 : n + 1;
+                const int total_steps = 400;
+                for (int step = 0; step < total_steps;) step += simulationAdvance(simulation, pool, thread_counts[i], simulation->time_step, call_steps[i] < total_steps - step ? call_steps[i] : total_steps - step, INFINITY);
+                uint64_t hash = 14695981039346656037u;
+                for (int row = 0; row < n; row++) {
+                    for (int column = 0; column < n; column++) {
+                        const int cell = simulationCell(simulation, column, row);
+                        const Real values[2] = {simulation->fields.displacement[cell], simulation->fields.velocity[cell]};
+                        for (Real value : values) {
+                            uint64_t bits = 0;
+                            memcpy(&bits, &value, sizeof(value));
+                            hash = (hash ^ bits) * 1099511628211u;
+                        }
+                        if (simulation->has_fluid[cell]) max_height = fmax(max_height, fabs(simulation->fields.displacement[cell]));
+                    }
+                }
+                if (i == 0) expected = hash;
+                check(hash == expected, "with moving shapes the result depends on the threads or the calls");
+            }
+            printf("%s, maximum %.2f after 400 steps\n", test % 3 == 0 ? "Neumann" : test % 3 == 1 ? "Dirichlet" : "absorbing", max_height);
+            check(max_height < 1.0, "moving shapes make the waves grow");
+        }
+
+        // Through absorbing edges, that repeat the last cells in their layers, while a beam reaches them
+        for (int test = 0; test < 2; test++) {
+            emptyScene(scene, {BOUNDARY_ABSORBING});
+            const int condition = sceneAddBoundaryCondition(scene, {test == 0 ? BOUNDARY_NEUMANN : BOUNDARY_ABSORBING, 0.0, 0.0, 0.0, 0.0, "moving"});
+            const double speed = 0.3;
+            sceneAddCircle(scene, SHAPE_OBSTACLE, condition, {0.8, 0.1}, 0.2);
+            scene->shapes[0].motion = {{speed, 0.1 * speed}, speed / 0.35, 0.0, {}};
+            sceneAddRectangle(scene, SHAPE_OBSTACLE, condition, {{-0.85, -0.85}, 0.3, 0.2, 30.0});
+            scene->shapes[1].motion = {{-0.6 * speed, -0.6 * speed}, speed / 0.2, 0.0, {}};
+            sceneAddRectangle(scene, SHAPE_OBSTACLE, condition, {{0.0, -0.7}, 0.05, 0.9, 0.0});
+            scene->shapes[2].motion = {{0.8 * speed, 0.0}, speed / 0.5, 0.0, {}};
+            sceneAddPulse(scene, {-0.3, 0.3}, 0.25, 1.0);
+            scene->pulses[0].angular_frequency = 15.0;
+            scene->pulses[0].direction = 200.0;
+            arena.used = arena_start;
+            scratch.used = 0;
+            if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, 96, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+            double max_height = 0.0;
+            for (int i = 0; i < 40; i++) {
+                simulationAdvance(simulation, pool, core_count, simulation->time_step, 100, INFINITY);
+                for (int cell = 0; cell < simulation->stride * (simulation->rows + 2); cell++) {
+                    if (simulation->has_fluid[cell]) max_height = fmax(max_height, fabs(simulation->fields.displacement[cell]));
+                }
+            }
+            printf("through absorbing edges, maximum %.2f after 4000 steps\n", max_height);
+            check(max_height < 2.0, "shapes that move through absorbing edges make the waves grow");
+        }
+
+        createScene(BOUNDARY_NEUMANN, BOUNDARY_NEUMANN, 0.6);
+        arena.used = arena_start;
+        scratch.used = 0;
+        check(!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, 32, MAX_THREADS, error, sizeof(error)), "a shape that moves too fast is accepted");
+        createScene(BOUNDARY_NEUMANN, BOUNDARY_NEUMANN, 0.1);
+        sceneAddCircle(scene, SHAPE_LENS, 0, {0.0, 0.0}, 0.2);
+        scene->shapes[4].motion.velocity.x = 0.1;
+        check(!sceneValidate(scene, error, sizeof(error)), "a lens that moves is accepted");
+        scratch.used = 0;
+    }
+
     printf(failure_count ? "\n%d checks failed\n" : "\nall checks passed\n", failure_count);
     return failure_count != 0;
 }

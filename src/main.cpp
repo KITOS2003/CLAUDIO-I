@@ -167,6 +167,7 @@ int main(int argument_count, char** arguments) {
     interface->averages = averages;
     interface->flows = flows;
     const size_t simulation_arena_start = arena.used;
+    const size_t simulation_scratch_start = scratch.used;
     SimulationStatus* status = &interface->status;
     double pending_time = 0.0; // time that the simulation still has to advance
     double previous_time = glfwGetTime();
@@ -203,6 +204,7 @@ int main(int argument_count, char** arguments) {
             bool resolution_changed = status->cells_per_side != (int)interface->settings.grid_size * interface->cells_per_vertex;
             if (sceneValidate(scene, status->error, sizeof(status->error)) || resolution_changed) {
                 arena.used = simulation_arena_start;
+                scratch.used = simulation_scratch_start; // the previous one may still have a part of it, if something moved
                 status->cells_per_side = (int)interface->settings.grid_size * interface->cells_per_vertex;
                 status->is_valid = simulationInitialize(simulation, &arena, &scratch, pool, interface->thread_count, scene, status->cells_per_side, max_thread_count, status->error, sizeof(status->error));
                 status->irregular_cell_count = simulation->irregular_cell_count;

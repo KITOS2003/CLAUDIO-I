@@ -15,12 +15,45 @@ current source. The git repository starts here: earlier versions are not in it.
     build/ondas_release --edit    # --help lists the options
     build/tests_release
 
-Everything is in `main`. The other branches are the steps that led to it, all of them are contained
-in it. Nothing has been pushed: there is no remote yet, the user will push it to GitHub.
+`main` has everything except moving shapes, that are in the branch `moving-shapes`. The user pushes to
+GitHub (`origin`) when they want.
+
+## Moving shapes: this is what is being done now
+
+The stages agreed with the user: (1) the physics and the local rebuild, without interface; (2) motion in the
+editor: constant speed, oscillation along a line or rotation, saved in the scene, with the path drawn;
+(3) moving lenses; (4) dragging shapes while the simulation runs; (5) maybe, shapes pushed by the waves.
+Shapes go through each other. Stage 1 is written and tested:
+
+- `Shape.motion`. Neumann boundaries that move are the conserving ones: c^2 u_n + V_n u_t = 0, without
+  pushing the medium. Dirichlet ones have u = 0 at the moving wall. Both reflect with the Doppler effect
+- Shapes are placed every two steps, or in each one from 0.2 times the speed of the waves. During
+  them the geometry is still, at the middle. The maximum speed is 0.5
+- Only the tiles of 8 x 8 cells near moving shapes are computed again. The result is exactly the same as
+  computing everything
+- The part swept by a Neumann wall goes to the damping of its cell. The cells that get covered must not
+  give their content to others: it is already counted there
+- What the layers of the absorbing edges add to the fluxes has to follow the open part of each face
+  when a shape goes through them. Without that, closed faces push their cells forever and it explodes
+- Errors with 128 cells against exact solutions are from 0.0006 to 0.005 for waves of height 1. Order 2
+  with Dirichlet. Neumann has a small part of first order, seen in a moving round cavity: 0.0011 at 256 cells
+- Not done: reading and writing `motion` in the files, transforming it with the shape, the boundaries that
+  are drawn and the mask of the renderer (they stay at the first place). That is for stage 2
+
+ms per step with 8 threads and closed edges. The time step is also a bit smaller than in most still scenes:
+
+| Cells | Scene | Still | Up to 0.2 c | At 0.4 c |
+|---|---|---|---|---|
+| 1024 | a circle of radius 0.1 | 0.41 | 0.84 | 1.52 |
+| 1024 | a long bar that turns and a circle | 0.44 | 1.70 | 3.25 |
+| 1024 | eight bars | 0.57 | 2.83 | 5.44 |
+| 2048 | a circle of radius 0.1 | 1.66 | 2.85 | 4.95 |
+| 2048 | a long bar that turns and a circle | 1.67 | 4.86 | 9.01 |
+| 2048 | eight bars | 1.97 | 7.53 | 14.43 |
 
 ## TODO
 
-1. **Permanent alignment links. This is next, the user wants it.** Now an alignment is done once
+1. **Permanent alignment links. For later, the user wants it.** Now an alignment is done once
    (fifth round): moving the reference later doesn't move what was aligned with it. With a link it
    would follow. Nothing is designed or written yet. What to know before starting:
    - The alignments are in `src/alignment.cpp`. The references of the editor (`references` and

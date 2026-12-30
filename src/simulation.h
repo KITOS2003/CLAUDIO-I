@@ -49,6 +49,7 @@ struct IrregularCell {
     Real corner_coefficients[4];     // lower left, lower right, upper left and upper right. Zero except where the slope jumps
     Real diagonal;                   // sum of all fluxes that leave the cell
     Real damping;
+    Real wall_push; // acceleration for each unit of time since wall_time, only next to a moving Dirichlet boundary
 };
 
 // Closest point of the boundary to the center of a cell that it crosses, relative to it and in
@@ -177,10 +178,16 @@ struct Simulation {
     CellRun* fluid_runs; // regular and irregular cells together
     int fluid_run_count;
     // Runs and irregular cells are sorted. The ones of row i of the grid, from 1 to
-    // rows, start here and end where the ones of row i + 1 start.
+    // rows, start in row_first and end in row_end.
     int* row_first_fluid_run;
     int* row_first_run;
     int* row_first_irregular;
+    int* row_end_fluid_run;
+    int* row_end_run;
+    int* row_end_irregular;
+
+    struct PrepareTask* preparation; // null if nothing moves
+    double wall_time; // when the moving shapes are where the equations have them
 };
 
 // What can be shown of the waves
@@ -205,7 +212,8 @@ const int MAX_CELLS_PER_SIDE = 8192;
 size_t simulationArenaSize(int cells_per_side, int max_thread_count);
 size_t simulationScratchSize(int cells_per_side);
 
-// The fields start with the pulses of the scene, at rest. scratch is restored.
+// The fields start with the pulses of the scene, at rest. scratch is restored, unless some
+// shape moves: then the simulation goes on using part of it.
 // thread_count is only for this call, steps can use up to max_thread_count.
 // If the scene is not valid it returns false and writes a message to error.
 bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryArena* scratch, ThreadPool* pool, int thread_count,
