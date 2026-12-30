@@ -224,8 +224,29 @@ Visualization update, 2026-12-30
   overlap. It can't be free lines, "Separate the walls" turns it into rectangles
 - With a single slit the lines don't have the spacing, the interface remembers it (`slit_spacing`)
 - `scenes/grating.scene`: the average intensity at x = 0.8 agrees with the sum of the waves of all the slits
-  within 3% of the maximum (rms), also with 1 and 2 slits. With other sizes there are ripples near the edges: the
-  absorbing ones reflect up to a third of the waves that arrive at a grazing angle
+  within 3% of the maximum (rms), also with 1 and 2 slits
+
+## Absorbing edges
+
+- Behind each absorbing edge there is a perfectly matched layer of 12 hidden cells, explained at the start of
+  `src/simulation.cpp`. The previous condition reflected 7% of the waves at 30 degrees from the perpendicular, 33% at
+  60 and 58% at 75. Now the tests measure less than 0.2% up to 60 degrees and 1.2% at 75. Grazing waves still
+  reflect some: about 4% at 80
+- The grid is no longer square: it has `columns` x `rows` cells and the domain starts at `first_column`, `first_row`.
+  Use `simulationCell` to find a cell of the domain. `CutCells` only has the domain, with its own stride
+- The layers repeat the last cells of the domain, so lenses and walls that cross an edge go on in them. The
+  absorption of each edge follows its fastest medium
+- Absorbing boundaries of shapes are still the simple condition, and reflect as before
+- Rejected: gradual damping, it needs layers longer than the wave (80 cells still reflect 25% at 75 degrees), and
+  stretching the coordinates too, that doesn't help
+- Cost with 8 threads, milliseconds for each unit of simulated time. Each step takes longer, but time steps
+  are 30% to 70% bigger. Scenes without absorbing edges give the same results, bit by bit
+
+| Scene | 1024 before | 1024 now | 2048 before | 2048 now |
+|---|---|---|---|---|
+| obstacles | 498 | 566 | 3802 | 3519 |
+| lens | 494 | 436 | 3873 | 2834 |
+| grating | 543 | 697 | 4277 | 3610 |
 
 ## Speed
 

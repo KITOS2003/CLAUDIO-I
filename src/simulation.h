@@ -80,14 +80,43 @@ struct BeamRun {
     int first_value; // two for each cell, that multiply the cosine and the sine of the phase
 };
 
+// Of the layers behind the absorbing edges, see simulation.cpp. What they add to the flux
+// from the left, to the one from below, and to the one that goes to walls.
+const int LAYER_FIELDS = 3;
+
 struct SimulationFields {
     Real* displacement;
     Real* velocity;
+    Real* layer_fluxes[LAYER_FIELDS]; // see layerRowOffset. Null without layers
+};
+
+// Oscillating walls that go on inside of a layer
+struct LayerSource {
+    int position; // along the edge
+    int boundary_condition;
+    double coefficient;
+};
+
+// All the cells of a layer that are at the same position along its edge are equal. The
+// position is the column or the row of the grid, starting at 1.
+struct AbsorbingLayer {
+    Real* along;    // flux between a position and the previous one
+    Real* across;   // flux between cells of the same position
+    Real* walls;    // flux to Dirichlet boundaries
+    Real* factors;  // c^2 / (cell_size^2 * mass), 0 in the solid
+    Real* dampings;
+    LayerSource* sources;
+    int source_count;
+    double max_stiffness;
 };
 
 struct Simulation {
     int cells_per_side;
-    int stride; // cell (column, row) is at (row + 1) * stride + column + 1
+    // The grid also has the layers, that are out of the domain. All its arrays have one extra
+    // cell in each side, simulationCell returns the index of a cell of the domain
+    int columns, rows;
+    int first_column, first_row; // of the domain: cells of the left and the lower layers
+    int stride;
     double cell_size;
     double time;
     double time_step; // biggest stable one, with some margin
@@ -117,7 +146,15 @@ struct Simulation {
     Real* block_edges;
 
     uint8_t* has_fluid;       // the cell is part of the simulation
-    uint8_t* center_is_solid; // the value of the cell is an extrapolation
+    uint8_t* center_is_solid; // the value of the cell is an extrapolation, or it is in a layer
+
+    bool has_layers;
+    AbsorbingLayer layers[4]; // indexed by DomainEdge. Without cells if the edge is not absorbing
+    // How fast the layers absorb what crosses them, by column and by row of the grid. In
+    // the centers of the cells, and in their left or lower faces
+    Real *column_absorptions, *column_face_absorptions;
+    Real *row_absorptions, *row_face_absorptions;
+    Real* layer_rows; // like thread_rows, of layer_fluxes
     double* mass;             // relative to a full cell outside of the lenses
 
     RegularRun* regular_runs;
@@ -139,8 +176,8 @@ struct Simulation {
     int boundary_point_count;
     CellRun* fluid_runs; // regular and irregular cells together
     int fluid_run_count;
-    // Runs and irregular cells are sorted. The ones of row i, from 1 to
-    // cells_per_side, start here and end where the ones of row i + 1 start.
+    // Runs and irregular cells are sorted. The ones of row i of the grid, from 1 to
+    // rows, start here and end where the ones of row i + 1 start.
     int* row_first_fluid_run;
     int* row_first_run;
     int* row_first_irregular;
@@ -154,6 +191,11 @@ enum Quantity {
     QUANTITY_ENERGY,            // density of energy, relative to the density outside of the lenses
     QUANTITY_COUNT,
 };
+
+// Index in the arrays of a cell of the domain, from (0, 0)
+static inline int simulationCell(const Simulation* simulation, int column, int row) {
+    return (row + simulation->first_row + 1) * simulation->stride + column + simulation->first_column + 1;
+}
 
 const int MIN_CELLS_PER_SIDE = 8;
 const int MAX_CELLS_PER_SIDE = 8192;

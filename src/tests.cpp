@@ -211,7 +211,7 @@ int main() {
     const int max_cells = DEBUG_BUILD ? 128 : 256;
     const int doubling_count = DEBUG_BUILD ? 2 : 3;
     const int stability_step_count = DEBUG_BUILD ? 2000 : 20000;
-    MemoryArena arena = memoryArenaCreateFromSystem(simulationArenaSize(max_cells, MAX_THREADS) + simulationScratchSize(max_cells) + 32 * 1024 * 1024);
+    MemoryArena arena = memoryArenaCreateFromSystem(simulationArenaSize(max_cells, MAX_THREADS) + simulationArenaSize(max_cells / 2, MAX_THREADS) + simulationScratchSize(max_cells) + 32 * 1024 * 1024);
     MemoryArena scratch = memoryArenaSplit(&arena, simulationScratchSize(max_cells));
     Scene* scene = memoryArenaPushArray<Scene>(&arena, 1);
     Simulation* simulation = memoryArenaPushArray<Simulation>(&arena, 1);
@@ -235,10 +235,10 @@ int main() {
             double square_sum = 0.0, max_error = 0.0;
             int count = 0;
             for (int pass = 0; pass < 2; pass++) {
-                for (int cell = 0; cell < simulation->stride * simulation->stride; cell++) {
+                for (int cell = 0; cell < simulation->stride * (simulation->rows + 2); cell++) {
                     if (!simulation->has_fluid[cell]) continue;
-                    double x = -1.0 + (cell % simulation->stride - 0.5) * simulation->cell_size;
-                    double y = -1.0 + (cell / simulation->stride - 0.5) * simulation->cell_size;
+                    double x = -1.0 + (cell % simulation->stride - simulation->first_column - 0.5) * simulation->cell_size;
+                    double y = -1.0 + (cell / simulation->stride - simulation->first_row - 0.5) * simulation->cell_size;
                     if (pass == 0) {
                         const double epsilon = 1e-4;
                         simulation->fields.displacement[cell] = solution.evaluate(x, y, 0.0);
@@ -292,7 +292,7 @@ int main() {
             for (int row = 1; row <= n; row++) {
                 for (int column = 1; column <= n; column++) {
                     const double x = -1.0 + (column - 0.5) * simulation->cell_size - center.x, y = -1.0 + (row - 0.5) * simulation->cell_size - center.y;
-                    const double along = c * x + s * y, across = c * y - s * x, u = simulation->fields.displacement[row * simulation->stride + column];
+                    const double along = c * x + s * y, across = c * y - s * x, u = simulation->fields.displacement[simulationCell(simulation, column - 1, row - 1)];
                     if (along < -0.5) max_behind = fmax(max_behind, fabs(u) / height);
                     if (along < 0.6 || along > 1.0 || fabs(across) > 0.3) continue;
                     double exact = 0.0;
@@ -313,6 +313,81 @@ int main() {
             check(max_behind < 2e-3, "a beam goes backwards");
         }
         check(log2(first_error / previous_error) / (doubling_count - 1) > 1.8, "the average order of the error of a beam is below 1.8");
+    }
+
+    // What absorbing edges reflect: the difference with a domain twice as big, where the waves
+    // don't reach the edges. Everything else is the same, also the cells and the time steps
+    {
+        printf("\nabsorbing edges\n");
+        arena.used = arena_start;
+        Scene* scenes = memoryArenaPushArray<Scene>(&arena, 1);
+        Simulation* big = memoryArenaPushArray<Simulation>(&arena, 1);
+        const int n = max_cells / 2, waves_per_side = n / 8;
+        const size_t reflection_start = arena.used;
+        const double angles[] = {0.0, 30.0, 45.0, 60.0, 75.0, 0.0}, limits[] = {0.002, 0.003, 0.005, 0.01, 0.04, 0.01};
+        for (int test = 0; test < 6; test++) {
+            arena.used = reflection_start;
+            const bool is_pulse = test == 5; // near a corner, with waves of every angle
+            Simulation* both[2] = {simulation, big};
+            const double angle = angles[test] * M_PI / 180.0;
+            const double ky = test == 0 ? 0.0 : M_PI * waves_per_side, kx = test == 0 ? M_PI * waves_per_side : ky / tan(angle), frequency = hypot(kx, ky);
+            for (int i = 0; i < 2; i++) {
+                emptyScene(scenes, {BOUNDARY_ABSORBING});
+                const int periodic = sceneAddBoundaryCondition(scenes, {BOUNDARY_PERIODIC});
+                if (!is_pulse) scenes->edge_conditions[EDGE_BOTTOM] = scenes->edge_conditions[EDGE_TOP] = periodic;
+                scenes->wave_speed = i == 0 ? 1.0 : 0.5;
+                if (is_pulse) sceneAddPulse(scenes, {(i == 0 ? 1.0 : 0.5) * 0.7, (i == 0 ? 1.0 : 0.5) * 0.6}, i == 0 ? 0.08 : 0.04, 1.0);
+                if (!simulationInitialize(both[i], &arena, &scratch, pool, core_count, scenes, n * (i + 1), MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+                for (int row = 0; row < both[i]->cells_per_side && !is_pulse; row++) {
+                    for (int column = 0; column < both[i]->cells_per_side; column++) {
+                        const double x = (column + 0.5) * 2.0 / n - (i + 1), y = (row + 0.5) * 2.0 / n - (i + 1), envelope = exp(-(x - 0.4) * (x - 0.4) / 0.04);
+                        const int cell = simulationCell(both[i], column, row);
+                        both[i]->fields.displacement[cell] = (Real)(envelope * cos(kx * x) * cos(ky * y));
+                        both[i]->fields.velocity[cell] = (Real)(envelope * frequency * sin(kx * x) * cos(ky * y));
+                    }
+                }
+            }
+            const double time_step = fmin(simulation->time_step, big->time_step), end_time = is_pulse ? 1.3 : 1.6 / cos(angle);
+            double reflected = 0.0;
+            for (int step = 0; step < end_time / time_step; step += 10) {
+                for (Simulation* one : both) simulationAdvance(one, pool, core_count, time_step, 10, INFINITY);
+                for (int row = 0; row < n; row++) {
+                    for (int column = 0; column < n; column++) {
+                        reflected = fmax(reflected, fabs(simulation->fields.displacement[simulationCell(simulation, column, row)] - big->fields.displacement[simulationCell(big, column + n / 2, row + n / 2)]));
+                    }
+                }
+            }
+            if (is_pulse) printf("pulse near a corner: %.3f%% reflected\n", 100.0 * reflected);
+            else printf("waves at %2.0f degrees: %.3f%% reflected\n", angles[test], 100.0 * reflected);
+            check(reflected < limits[test], "an absorbing edge reflects too much");
+        }
+
+        // With everything that can cross an edge, for a long time. Nothing must be left
+        for (int test = 0; test < 4; test++) {
+            arena.used = reflection_start;
+            emptyScene(scenes, {BOUNDARY_ABSORBING});
+            const int wall = sceneAddBoundaryCondition(scenes, {test == 2 ? BOUNDARY_NEUMANN : BOUNDARY_DIRICHLET});
+            const Vector2 centers[] = {{-1.0, 0.1}, {0.98, -0.95}, {0.2, 1.0}, {0.3, -1.0}};
+            for (int i = 0; i < 4; i++) {
+                const bool is_lens = test == 0 || (test == 3 && i % 2 == 0);
+                sceneAddEllipse(scenes, is_lens ? SHAPE_LENS : SHAPE_OBSTACLE, wall, centers[i], 0.5, 0.11, 35.0 * i + 10.0);
+                if (!is_lens) continue;
+                scenes->shapes[i].wave_speed = i % 2 == 0 ? 0.4 : 2.5;
+                scenes->shapes[i].slope_ratio = i < 2 ? 5.0 : 0.2;
+            }
+            sceneAddPulse(scenes, {-0.2, -0.2}, 0.1, 1.0);
+            if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scenes, 48, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+            double highest[2] = {};
+            for (int moment = 0; moment < 2; moment++) {
+                simulationAdvance(simulation, pool, core_count, simulation->time_step, moment == 0 ? 20 : stability_step_count, INFINITY);
+                for (int cell = 0; cell < simulation->stride * (simulation->rows + 2); cell++) {
+                    const double value = fabs(simulation->fields.displacement[cell]);
+                    if (!(value <= highest[moment])) highest[moment] = value; // also NaN
+                }
+            }
+            printf("shapes across the edges %d: highest %.2e -> %.2e after %.0f\n", test, highest[0], highest[1], simulation->time);
+            check(highest[1] < 0.02, "the waves stay in the absorbing layers");
+        }
     }
 
     // Scene files: the ones of the project, and errors that must be explained
@@ -402,7 +477,7 @@ int main() {
         printf("\nthreads (%d cores)\n", core_count);
         char directory[MAX_PATH_LENGTH], path[MAX_PATH_LENGTH + 80];
         sceneDirectoryPath(directory, sizeof(directory));
-        const char* const names[] = {"obstacles", "ellipse", "periodic", "lens", "brewster", "laser", "crystal"};
+        const char* const names[] = {"obstacles", "ellipse", "periodic", "lens", "brewster", "laser", "crystal", "grating"};
         const int sizes[] = {8, 17, 48, 100};
         const int thread_counts[] = {1, 2, 3, 7, 8, 16, MAX_THREADS};
         for (const char* name : names) {
@@ -434,10 +509,10 @@ int main() {
                     simulationWriteVertices(simulation, pool, thread_count, vertices + (thread_count == 1 ? 0 : n * n), n, 1e30f);
                     // Without the halo, it only matters inside of a step
                     for (int row = 1; row <= n; row++) {
-                        const int cell = row * (n + 2) + 1;
+                        const int cell = simulationCell(simulation, 0, row - 1);
                         Real* results[2] = {simulation->fields.displacement + cell, simulation->fields.velocity + cell};
                         for (int i = 0; i < 2; i++) {
-                            Real* expected_row = expected + i * size / sizeof(Real) + cell;
+                            Real* expected_row = expected + i * size / sizeof(Real) + row * (n + 2) + 1;
                             if (thread_count == 1) memcpy(expected_row, results[i], n * sizeof(Real));
                             else is_equal = is_equal && memcmp(expected_row, results[i], n * sizeof(Real)) == 0;
                         }
@@ -500,7 +575,7 @@ int main() {
             float* vertices = averages + vertices_per_side * vertices_per_side;
             if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
             for (int row = 1; row <= n; row++) {
-                for (int column = 1; column <= n; column++) simulation->fields.displacement[row * simulation->stride + column] = (Real)cos(M_PI * ((column - 0.5) * cell_size - 1.0));
+                for (int column = 1; column <= n; column++) simulation->fields.displacement[simulationCell(simulation, column - 1, row - 1)] = (Real)cos(M_PI * ((column - 0.5) * cell_size - 1.0));
             }
             const int step_count = (int)ceil(2.0 / simulation->time_step);
             for (int i = 0; i < step_count; i++) {

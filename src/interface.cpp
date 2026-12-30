@@ -278,7 +278,7 @@ static float shownValue(const Interface* interface, Quantity quantity, double x,
     const Simulation* simulation = interface->simulation;
     if (!interface->status.is_valid || !(fabs(x) < 1.0) || !(fabs(y) < 1.0)) return NAN;
     const int column = (int)((x + 1.0) * 0.5 * simulation->cells_per_side), row = (int)((y + 1.0) * 0.5 * simulation->cells_per_side);
-    const int cell = (row + 1) * simulation->stride + column + 1;
+    const int cell = simulationCell(simulation, column, row);
     if (!simulation->has_fluid[cell] || simulation->center_is_solid[cell]) return NAN;
     if (quantity == QUANTITY_WAVE) return (float)simulation->fields.displacement[cell];
     const int vertices_per_side = (int)interface->settings.grid_size;
