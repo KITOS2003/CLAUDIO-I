@@ -148,6 +148,30 @@ ms per step with 8 threads and closed edges. The time step is also a bit smaller
      references, equal distances), what happens when dragging something that is linked (break it, or
      move only in what is left free), what to do with cycles and with deleted references, and
      how links are created, shown and removed
+2. **Physics of moving shapes. The user has not decided yet**, ask before writing anything. Details in
+   "Moving shapes, finished":
+   - Light drag: if a lens that moves should drag the waves inside (Fizeau). Now it doesn't, it is like a pattern
+     that travels. For light in glass the drag is the correct thing. It costs new terms in all the cells
+     inside of moving lenses, also in the fast loop
+   - Shapes pushed by the waves: the rules now are no turning, no friction, and going through each other and through
+     everything else. They were chosen without the user, who may want to change any of them
+3. **Port to Windows. For later.** Studied on 2026-12-30 by reading the code, nothing is written or compiled. It
+   needs no redesign, a few hundred lines. A real Windows machine is needed at the end, the user has not said if there is one.
+   - Compiler: GCC 15 with MinGW-w64, from Linux. It keeps `#embed`, `__builtin_` and the AVX2 function. The one of
+     Visual Studio doesn't
+   - Threads (`src/thread_pool.*`), the biggest part: pthreads, affinity, and the cores and caches that are read from `/sys`.
+     The stacks of the threads come from the arena, Windows threads don't allow that directly
+   - Files (`src/scene_file.cpp`, `src/interface.cpp`): `opendir`, `/proc/self/exe`, `mkdir`, and `\` in the paths, that are
+     split at `/`. `rename` doesn't replace a file that exists, so saving over a scene would fail
+   - Also: `sysconf` for the memory, `clock_gettime`, `/tmp` in the tests, and a message box for `fatalError` without console
+   - `windows.h` can define `interface` as a macro, a name used everywhere here (`WIN32_LEAN_AND_MEAN` or `#undef`)
+   - Build: GLFW with its Win32 files, that are already in `vendor`, and the `vulkan-1.dll` of the driver as the loader
+   - To check early: the alignment of the stack with AVX in GCC for Windows (it can crash), the big `malloc` of the start
+     (Windows counts all of it from the start, Linux only what is used), and paths with accents (UTF-8 in the manifest)
+   - Results may differ from Linux in the last digits (`sin` and `cos` of another library), but not with the threads
+   - Steps: (1) the system calls in one small file per system, with Linux as now; (2) compile the tests and run them
+     with Wine; (3) the window and Vulkan; (4) a real machine, for drivers, speed and affinity. The scripts in
+     `tools` need Weston and stay in Linux
 
 Ideas proposed, the user has not answered: removing single copies of a repeater (defects and
 waveguides in crystals), and cutting a pattern with an outline.
