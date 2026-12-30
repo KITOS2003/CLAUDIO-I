@@ -704,7 +704,7 @@ bool cutCellsCompute(CutCells* cells, MemoryArena* arena, ThreadPool* pool, int 
             const Vector2 center = {moving->centers[shape_index].x + motion->center_offset.x, moving->centers[shape_index].y + motion->center_offset.y};
             const double radius = hypot(drawn[i].start[0] / (n * 0.5) - 1.0 - center.x, drawn[i].start[1] / (n * 0.5) - 1.0 - center.y);
             moving->movable_shapes |= (uint64_t)1 << shape_index;
-            moving->own_speeds[shape_index] = fmax(moving->own_speeds[shape_index], hypot(motion->velocity.x, motion->velocity.y) + fabs(motion->angular_velocity) * M_PI / 180.0 * radius);
+            moving->own_speeds[shape_index] = fmax(moving->own_speeds[shape_index], (motion->free_density > 0.0 ? 0.0 : hypot(motion->velocity.x, motion->velocity.y)) + fabs(motion->angular_velocity) * M_PI / 180.0 * radius);
             moving->max_speed = fmax(moving->max_speed, moving->own_speeds[shape_index]);
         }
         for (int axis = 0; axis < 2; axis++) {

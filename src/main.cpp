@@ -207,6 +207,8 @@ int main(int argument_count, char** arguments) {
                 elapsed = 0.0;
             }
             if (status->is_valid) simulationDragShape(simulation, interface->dragged_shape, interface->dragged_shift);
+        } else if (interface->dragged_shape < 0 && status->is_valid) {
+            simulationReleaseShapes(simulation);
         }
 
         // A scene with errors leaves the previous simulation as it was

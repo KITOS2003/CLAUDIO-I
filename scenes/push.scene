@@ -1,0 +1,23 @@
+# Three circles of different densities that the waves push. The lightest one goes faster,
+# and the shadow of each one goes with it. They can also be thrown with the mouse.
+wave_speed 1
+damping 0
+
+boundary absorbing   absorbing
+boundary oscillating dirichlet 0 0.3 40 0
+boundary wall        neumann
+
+edges oscillating absorbing absorbing absorbing
+
+# floats <density>, relative to the medium
+shape obstacle circle
+    floats 30000
+    ellipse wall -0.6 0.6 0.1 0.1 0
+
+shape obstacle circle
+    floats 100000
+    ellipse wall -0.6 0 0.1 0.1 0
+
+shape obstacle circle
+    floats 300000
+    ellipse wall -0.6 -0.6 0.1 0.1 0

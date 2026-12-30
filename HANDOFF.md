@@ -23,7 +23,7 @@ GitHub (`origin`) when they want.
 The stages agreed with the user: (1) the physics and the local rebuild, without interface; (2) motion in the
 editor: constant speed, oscillation along a line or rotation, saved in the scene, with the path drawn;
 (3) moving lenses; (4) dragging shapes while the simulation runs; (5) maybe, shapes pushed by the waves.
-Shapes go through each other. Stages 1 to 4 are written and tested.
+Shapes go through each other. The five stages are written and tested.
 The physics and the local rebuild:
 
 - `Shape.motion`. Neumann boundaries that move are the conserving ones: c^2 u_n + V_n u_t = 0, without
@@ -62,6 +62,23 @@ Dragging in the simulation (stage 4), in 2D, with "Drag shapes":
 - Shapes that are not moving cost nothing (`is_resting`, and `still_shapes` in `placeMovingEdges`), but until Restart
   the time step is the one of moving shapes, almost half in simple scenes
 - A repeater is dragged with all its copies: the whole `crystal` takes 16 ms per step at 1024 while it moves
+
+Pushed by the waves (stage 5), `free_density` and `floats` in the files. The choices were made without asking the user:
+
+- The mass is the density by the area of the shape, relative to the medium. They only move along the plane, they
+  don't turn. The maximum speed is still 0.5 times the one of the slowest waves, there it stops accelerating
+- They go through everything and there is no friction, and they can leave the domain. Dragging one holds it, and it keeps
+  its velocity when it is released
+- The force (`computeFreeAccelerations`) comes from the Lagrangian of the waves, so what they lose is what the shape
+  gets. In walls it is the flux of momentum through a contour 2 cells away. Measuring it in the wall itself fails at
+  corners, where the slope is infinite: up to 18% of the momentum of the waves was missing. In lenses it is the
+  jump of the Lagrangian in the boundary
+- Where that contour touches another shape that part is skipped, so the force is not exact when two are nearer than
+  about 3 cells. It is not exact either in the part of a shape that is out of the domain
+- A free slab ends with the exact speed to 0.2% at 256 cells, with Neumann and with Dirichlet. In 2D the momentum that shapes
+  get and the one that waves lose differ in less than 3% of the total at 192 cells
+- The push is proportional to the square of the height and of the frequency. At 1024 the force takes 0.08 to 0.23 ms per
+  movement. While there is a free shape the simulation never rests, even without waves
 
 The editor:
 
@@ -392,7 +409,7 @@ Results must be identical with any number of threads; the tests check it.
 
 ## Check scripts, in `tools`
 
-- `editor_checks.sh`: the editor with scripted mouse and keyboard, 345 checks
+- `editor_checks.sh`: the editor with scripted mouse and keyboard, 354 checks
 - `screenshot.sh NAME [options]`: image of the window with the interface
 - `frame_times.sh [COMMIT]`: time of each part of a frame at 1024 and 2048, 2D and 3D
 - `compare_images.sh COMMIT`: same moments drawn by a commit and by the current source

@@ -524,7 +524,7 @@ static CommonMotion commonMotion(const Scene* scene, uint64_t shapes) {
         if (!(shapes >> i & 1)) continue;
         const Motion *a = &common.motion, *b = &scene->shapes[i].motion;
         const Vector2 center = sceneShapeCenter(scene, i);
-        common.is_common = common.is_common && a->velocity.x == b->velocity.x && a->velocity.y == b->velocity.y && a->angular_frequency == b->angular_frequency && a->angular_velocity == b->angular_velocity
+        common.is_common = common.is_common && a->velocity.x == b->velocity.x && a->velocity.y == b->velocity.y && a->angular_frequency == b->angular_frequency && a->angular_velocity == b->angular_velocity && a->free_density == b->free_density
             && (a->angular_velocity == 0.0 || hypot(center.x + b->center_offset.x - common.turning_point.x, center.y + b->center_offset.y - common.turning_point.y) < 1e-6);
     }
     common.radius = hypot(fmax(high.x - common.turning_point.x, common.turning_point.x - low.x), fmax(high.y - common.turning_point.y, common.turning_point.y - low.y));
@@ -549,13 +549,15 @@ static void motionSliders(Scene* scene, uint64_t shapes) {
     const double wave_speed = slowestWaveSpeed(scene), max_speed = MAX_SHAPE_SPEED * wave_speed;
     double speed = hypot(motion.velocity.x, motion.velocity.y), direction = speed > 0.0 ? atan2(motion.velocity.y, motion.velocity.x) * 180.0 / M_PI : 0.0;
     bool has_changed = false;
-    int type = speed == 0.0 ? 0 : motion.angular_frequency == 0.0 ? 1 : 2;
-    const char* const type_names[] = {"Still", "Constant speed", "Back and forth"};
+    int type = motion.free_density > 0.0 ? 3 : speed == 0.0 ? 0 : motion.angular_frequency == 0.0 ? 1 : 2;
+    const char* const type_names[] = {"Still", "Constant speed", "Back and forth", "Pushed by the waves"};
     if (ImGui::Combo("Along a line", &type, type_names, ARRAY_COUNT(type_names))) {
         has_changed = true;
         if (type == 2) speed = 0.15 * wave_speed;
         else if (type == 1 && speed == 0.0) speed = 0.2 * wave_speed;
-        else if (type == 0) speed = 0.0;
+        else if (type == 0 || type == 3) speed = 0.0;
+        motion.free_density = type == 3 ? 1e5 : 0.0;
+        if (type == 3) motion.angular_velocity = 0.0;
         motion.angular_frequency = type == 2 ? speed / 0.2 : 0.0;
     }
     // What the rotation leaves
@@ -575,11 +577,16 @@ static void motionSliders(Scene* scene, uint64_t shapes) {
             speed = distance * motion.angular_frequency;
         }
     }
+    if (type == 3) {
+        has_changed |= numberSlider("Density", &motion.free_density, 1e2, 1e8, 1.0, 1e12, "%.3g", ImGuiSliderFlags_Logarithmic);
+        ImGui::SetItemTooltip("Mass for each unit of area, if the medium has 1. The push grows with the square\nof the height of the waves and of their frequency. It does not make them turn");
+        has_changed |= numberSlider("First speed", &speed, 0.0, max_line_speed, 0.0, max_line_speed, "%.4g");
+    }
     if (type != 0) has_changed |= numberSlider("Direction", &direction, -180.0, 180.0, -360.0, 360.0, "%.4g deg");
     const double max_turn = fmax(max_speed - speed, 0.0) / common.radius * 180.0 / M_PI;
     const bool turned = motion.angular_velocity != 0.0;
-    has_changed |= numberSlider("Turning speed", &motion.angular_velocity, -fmin(max_turn, 180.0), fmin(max_turn, 180.0), -max_turn, max_turn, "%.4g deg/time");
-    ImGui::SetItemTooltip("Counterclockwise. Its farthest point can't go faster than half of the speed of the waves, in the slowest lens");
+    if (type != 3) has_changed |= numberSlider("Turning speed", &motion.angular_velocity, -fmin(max_turn, 180.0), fmin(max_turn, 180.0), -max_turn, max_turn, "%.4g deg/time");
+    if (type != 3) ImGui::SetItemTooltip("Counterclockwise. Its farthest point can't go faster than half of the speed of the waves, in the slowest lens");
     if (turned) {
         has_changed |= pointSlider("Turns around", &turning_point.x);
         if (hypot(turning_point.x - common.center.x, turning_point.y - common.center.y) > 1e-9 && ImGui::Button("Turn around its center")) {
@@ -587,7 +594,7 @@ static void motionSliders(Scene* scene, uint64_t shapes) {
             has_changed = true;
         }
     }
-    if (type != 0 || turned) {
+    if ((type != 0 && type != 3) || turned) {
         const double fastest = speed + fabs(motion.angular_velocity) * M_PI / 180.0 * common.radius;
         ImGui::TextDisabled(wave_speed < scene->wave_speed ? "Up to %.0f%% of the speed in the slowest lens" : "Up to %.0f%% of the speed of the waves", 100.0 * fastest / wave_speed);
         if (fastest > max_speed * 1.001) ImGui::TextDisabled("The maximum is %.0f%%", 100.0 * MAX_SHAPE_SPEED);
@@ -945,7 +952,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                                    "  of the last row changes the step between them. Disorder moves every copy at random\n"
                                    "  Motion, at the end of its panel, makes a shape or a group move at a constant speed, back and forth, or\n"
                                    "  turn. Drag the red circle to change its speed and direction (Shift: in steps of 15 degrees) or how far\n"
-                                   "  it goes, and the red square to change the point it turns around\n"
+                                   "  it goes, and the red square to change the point it turns around. It can also be pushed by the waves\n"
                                    "  Its first copy and these circles are only aligned with the repeater itself and with what was\n"
                                    "  marked with A\n"
                                    "  Hold A to align: click one or two things and drag another. With one it follows its center,\n"
@@ -1684,7 +1691,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             else snprintf(label, sizeof(label), "%d  %s, %d curve%s", i + 1, type_name, shape->curve_count, shape->curve_count == 1 ? "" : "s");
             const size_t length = strlen(label);
             if (shape->repeater.count > 1) snprintf(label + length, sizeof(label) - length, ", x%d", repeaterCopyCount(&shape->repeater));
-            if (!motionIsStill(&shape->motion)) snprintf(label + strlen(label), sizeof(label) - strlen(label), ", moves");
+            if (!motionIsStill(&shape->motion)) snprintf(label + strlen(label), sizeof(label) - strlen(label), shape->motion.free_density > 0.0 ? ", pushed" : ", moves");
             if (ImGui::Selectable(label, selectedItems(interface).shapes >> i & 1)) {
                 if (io->KeyCtrl) toggleItem(interface, SELECTION_SHAPE, i);
                 else selectItems(interface, {(uint64_t)1 << i, 0});
@@ -2965,7 +2972,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                     draw_list->AddLine(goes_back ? other_end : start, tip, color, thickness);
                     if (goes_back) draw_list->AddLine(ImVec2(other_end.x - 7.0f * y, other_end.y + 7.0f * x), ImVec2(other_end.x + 7.0f * y, other_end.y - 7.0f * x), color, thickness);
                     // Where it goes after that, until it is far out of the domain
-                    for (float along = length + 6.0f; !goes_back && along < 4.0f * pixels_per_unit; along += 12.0f) {
+                    for (float along = length + 6.0f; !goes_back && motion->free_density == 0.0 && along < 4.0f * pixels_per_unit; along += 12.0f) {
                         const ImVec2 dash = ImVec2(start.x + along * x, start.y + along * y);
                         draw_list->AddLine(dash, ImVec2(dash.x + 5.0f * x, dash.y + 5.0f * y), color, 1.0f);
                     }

@@ -57,7 +57,7 @@ static void testInput(Interface* i, GLFWwindow*) {
     if (f == 144) s->damping = 0.5; CHORD(147, ImGuiKey_Q, false)
     if (f == 151) { expect(!i->should_quit && ImGui::IsPopupOpen("Unsaved changes", ImGuiPopupFlags_AnyPopup), "quitting with changes asks first"); }
     TAP(152, ImGuiKey_Escape) if (f == 156) expect(!i->should_quit && i->pending_action == FILE_ACTION_NONE && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup), "Esc cancels");
-    CHORD(157, ImGuiKey_O, false) if (f == 161) { expect(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup) && i->files->count == 14, "open dialog lists the scenes"); } TAP(162, ImGuiKey_Escape)
+    CHORD(157, ImGuiKey_O, false) if (f == 161) { expect(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup) && i->files->count == 15, "open dialog lists the scenes"); } TAP(162, ImGuiKey_Escape)
     if (f == 166) { memcpy(i->saved_scene, s, sizeof(Scene)); } TAP(167, ImGuiKey_N) if (f == 171) expect(strstr(i->path, "/scenes/") != nullptr, "N opens the next scene");
     if (f == 172) { i->settings.grid_size = 256; i->cells_per_vertex = 2; i->should_restart = true; } if (f == 176) expect(i->status.cells_per_side == 512, "the resolution can change while running");
     CHORD(178, ImGuiKey_N, false) if (f == 182) expect(s->shape_count == 0 && !i->path[0] && i->status.is_valid && i->is_editing, "new scene");
@@ -620,4 +620,23 @@ static void testInput17(Interface* i) {
     // off, and restart
     if (f == 2061) { i->shape_drag_enabled = false; MOVE(shift.x, shift.y); } if (f == 2063) DOWN; if (f == 2064) MOVE(0.0, 0.0); if (f == 2067) { expect(i->drag == DRAG_VIEW, "it can be turned off"); UP; } if (f == 2069) i->settings.top_down_view = {0.0f, 0.0f, 1.0f};
     if (f == 2070) i->should_restart = true; if (f == 2075) { expect(ok && !i->simulation->preparation && isSolid(0.0, 0.0) && !isSolid(0.4, -0.1) && i->status.time < time && i->status.time_step == step, "restart takes everything back"); printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
+}
+
+// T18: shapes that the waves push, chosen in the panel and thrown with the mouse
+static void testInput18(Interface* i) {
+    ImGuiIO* io = &ImGui::GetIO(); Scene* s = i->scene; static int frame; static double last_time, last_y, released_y, thrown; int f = ++frame;
+    Vector2 shift = {}, target = {}; if (i->status.is_valid && s->shape_count > 0) simulationShapeShifts(i->simulation, 0, &shift, &target);
+    const bool ok = i->status.is_valid && !i->status.error[0];
+    if (f == 5) { i->is_editing = true; i->is_paused = true; s->shape_count = s->curve_count = s->pulse_count = 0; sceneAddCircle(s, SHAPE_OBSTACLE, 0, {0.0, 0.0}, 0.2); sceneAddBeam(s, {-0.6, 0.0}, 0.2, 1.0, 0.0, 40.0);
+        Motion m = {}; m.free_density = 2000.0; sceneSetMotion(s, 1, m, {}); expect(s->shapes[0].motion.free_density == 2000.0 && !motionIsStill(&s->shapes[0].motion), "a shape can be pushed by the waves"); }
+    if (f == 9) { i->is_editing = false; i->is_paused = false; i->simulation_speed = 1.0; i->settings.view_mode = VIEW_MODE_2D; }
+    if (f == 12) expect(ok && simulationIsMovable(i->simulation, 0), "the simulation accepts it");
+    if (f > 12 && f < 1990 && i->status.time > 1.2) { printf("       pushed to %.4f, %.4f\n", shift.x, shift.y); expect(shift.x > 0.002 && fabs(shift.y) < 0.1 * shift.x, "the beam pushes it forward"); last_y = shift.x; frame = 1999; }
+    if (f == 1990) expect(false, "the time goes on");
+    if (f == 2000) { expect(shift.x > last_y, "and it goes on"); MOVE(shift.x, shift.y); } if (f == 2002) DOWN; if (f == 2003) MOVE(0.05, 0.1); if (f == 2005) MOVE(0.1, 0.4);
+    if (f == 2008) expect(i->drag == DRAG_SHAPE && target.y > shift.y, "it can be held with the mouse");
+    if (f == 2009) UP; if (f == 2012) { expect(target.x == shift.x && target.y == shift.y, "and released"); released_y = last_y = shift.y; last_time = i->status.time; }
+    if (f == 2017) { thrown = (shift.y - last_y) / (i->status.time - last_time); expect(thrown > 0.05, "it keeps the velocity it had"); last_y = shift.y; last_time = i->status.time; }
+    if (f == 2030) { const double speed = (shift.y - last_y) / (i->status.time - last_time); printf("       thrown at %.3f, later %.3f\n", thrown, speed); expect(shift.y > released_y && fabs(speed / thrown - 1.0) < 0.3, "that only the waves change"); }
+    if (f == 2031) i->should_restart = true; if (f == 2036) { expect(ok && hypot(shift.x, shift.y) < 0.01, "restart takes it back"); printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
 }

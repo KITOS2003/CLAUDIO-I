@@ -231,6 +231,7 @@ bool simulationMakeMovable(Simulation* simulation, MemoryArena* arena, size_t ar
                            const Scene* scene, uint64_t shapes, char* error, size_t error_size);
 bool simulationIsMovable(const Simulation* simulation, int shape_index);
 void simulationDragShape(Simulation* simulation, int shape_index, Vector2 target_shift);
+void simulationReleaseShapes(Simulation* simulation); // the ones that the waves push go on with the velocity they had. The others go on to their targets
 void simulationShapeShifts(const Simulation* simulation, int shape_index, Vector2* shift, Vector2* target_shift);
 
 // Steps of Runge-Kutta 4, up to max_step_count or until max_seconds have passed.

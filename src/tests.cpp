@@ -1669,10 +1669,15 @@ int main() {
         }
 
         // It doesn't depend on the threads, nor on how many steps are asked for each time. And it does not explode
-        for (int test = 0; test < 8; test++) {
+        for (int test = 0; test < 11; test++) {
             const BoundaryType wall = test % 3 == 0 ? BOUNDARY_NEUMANN : test % 3 == 1 ? BOUNDARY_DIRICHLET : BOUNDARY_ABSORBING;
             createScene(wall, test < 3 || test == 6 ? BOUNDARY_PERIODIC : BOUNDARY_ABSORBING, test < 3 ? 0.45 : test < 6 ? 0.12 : 0.35);
             if (test >= 6) addMovingLenses(0.35);
+            // The waves push all of them, that also go through each other and out of the domain
+            for (int i = 0; i < scene->shape_count && test >= 8; i++) {
+                Motion* motion = &scene->shapes[i].motion;
+                *motion = {{0.5 * motion->velocity.x, 0.5 * motion->velocity.y}, 0.0, 0.0, {}, 20.0};
+            }
             sceneAddPulse(scene, {-0.6, -0.7}, 0.1, 1.0);
             const int thread_counts[] = {1, 3, 8, 16}, call_steps[] = {1, 7, 2, 50}, n = 96;
             uint64_t expected = 0;
@@ -1702,7 +1707,7 @@ int main() {
                 if (i == 0) expected = hash;
                 check(hash == expected, "with moving shapes the result depends on the threads or the calls");
             }
-            printf("%s%s, maximum %.2f after 400 steps\n", test >= 6 ? "with moving lenses, " : "", test % 3 == 0 ? "Neumann" : test % 3 == 1 ? "Dirichlet" : "absorbing", max_height);
+            printf("%s%s, maximum %.2f after 400 steps\n", test >= 8 ? "pushed by the waves, " : test >= 6 ? "with moving lenses, " : "", test % 3 == 0 ? "Neumann" : test % 3 == 1 ? "Dirichlet" : "absorbing", max_height);
             check(max_height < 1.0, "moving shapes make the waves grow");
         }
 
@@ -1802,6 +1807,123 @@ int main() {
             check(kept_error < 0.01 && geometry_error < 0.02 && changed_count <= 6 && max_height < 2.0, "dragging a shape does not work");
         }
 
+        // Shapes that the waves push. A pulse hits a free slab, and nothing of its energy or its momentum is lost
+        for (int test = 0; test < 6; test++) {
+            const bool is_lens = test >= 3;
+            const double width = 0.15, first_speed = test == 2 ? -0.1 : 0.0, thickness = 0.2, slab_density = is_lens ? 250.0 : 570.0;
+            double final_speeds[2], energy_errors[2], momentum_errors[2];
+            for (int i = 0; i < 2; i++) {
+                const int n = 128 << i;
+                arena.used = arena_start;
+                scratch.used = 0;
+                emptyScene(scene, {BOUNDARY_PERIODIC});
+                const int condition = sceneAddBoundaryCondition(scene, {test == 1 ? BOUNDARY_DIRICHLET : BOUNDARY_NEUMANN, 0.0, 0.0, 0.0, 0.0, "slab"});
+                sceneAddRectangle(scene, is_lens ? SHAPE_LENS : SHAPE_OBSTACLE, condition, {{0.0, 0.0}, thickness, 2.0, 0.0});
+                if (is_lens) scene->shapes[0].wave_speed = test == 5 ? 1.5 : 1.0 / 1.5;
+                if (test == 4) scene->shapes[0].slope_ratio = 2.25 * 1.5;
+                scene->shapes[0].motion.velocity.x = first_speed;
+                scene->shapes[0].motion.free_density = slab_density;
+                if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+                const double end_time = 1.0;
+                const int step_count = (int)ceil(end_time / simulation->time_step);
+                double energies[2] = {}, momenta[2] = {};
+                for (int moment = 0; moment < 2; moment++) {
+                    const PrepareTask* preparation = simulation->preparation;
+                    for (int row = 0; row < n; row++) {
+                        for (int column = 0; column < n; column++) {
+                            const int cell = simulationCell(simulation, column, row);
+                            const double position = -1.0 + (column + 0.5) * simulation->cell_size + 0.55;
+                            if (moment > 0 || !simulation->has_fluid[cell]) continue;
+                            simulation->fields.displacement[cell] = exp(-position * position / (width * width));
+                            simulation->fields.velocity[cell] = 2.0 * position / (width * width) * exp(-position * position / (width * width));
+                        }
+                    }
+                    // In a row, all of them are the same
+                    const int row = n / 2 + 3;
+                    for (int column = 0; column < n; column++) {
+                        const int cell = simulationCell(simulation, column, row), next = simulationCell(simulation, (column + 1) % n, row), own_cell = (row + 1) * (n + 2) + column + 1, own_next = (row + 1) * (n + 2) + (column + 1) % n + 1;
+                        const CutCells* cells = preparation->cells;
+                        if (!simulation->has_fluid[cell]) continue;
+                        const double rate = simulation->fields.velocity[cell];
+                        energies[moment] += 0.5 * cells->mass[own_cell] * rate * rate * simulation->cell_size;
+                        if (!simulation->has_fluid[next]) continue;
+                        const double slope = (simulation->fields.displacement[next] - simulation->fields.displacement[cell]) / simulation->cell_size;
+                        const double stiffness = cells->segment_stiffness[0] ? 1.0 / cells->segment_stiffness[0][own_next].inverse_mean : 1.0;
+                        energies[moment] += 0.5 * stiffness * slope * slope * simulation->cell_size;
+                        momenta[moment] -= 0.5 * (cells->mass[own_cell] * rate + cells->mass[own_next] * simulation->fields.velocity[next]) * slope * simulation->cell_size;
+                    }
+                    const double speed = preparation->free_velocities[0].x;
+                    energies[moment] += 0.5 * slab_density * thickness * speed * speed;
+                    momenta[moment] += slab_density * thickness * speed;
+                    if (moment == 0) simulationAdvance(simulation, pool, core_count, end_time / step_count, step_count, INFINITY);
+                }
+                final_speeds[i] = simulation->preparation->free_velocities[0].x;
+                energy_errors[i] = fabs(energies[1] / energies[0] - 1.0);
+                momentum_errors[i] = fabs(momenta[1] - momenta[0]) / energies[0];
+                check(fabs(simulation->preparation->free_velocities[0].y) < 1e-3 * fabs(final_speeds[i]), "a slab is pushed along itself");
+            }
+            printf("free %s, speed %.4f -> %.4f with 128 cells, %.4f with 256. Lost energy %.1e, %.1e, momentum %.1e, %.1e\n", test == 0 ? "Neumann slab" : test == 1 ? "Dirichlet slab" : test == 2 ? "slab that comes" : test == 3 ? "slow lens" : test == 4 ? "lens with a slope jump" : "fast lens",
+                first_speed, final_speeds[0], final_speeds[1], energy_errors[0], energy_errors[1], momentum_errors[0], momentum_errors[1]);
+            if (!is_lens) {
+                // The reflected pulse has what is left of the energy and the opposite momentum
+                const double mass = slab_density * thickness, pulse_energy = sqrt(0.5 * M_PI) / width, total = 2.0 * pulse_energy + mass * first_speed + 0.5 * mass * first_speed * first_speed;
+                const double exact = sqrt(1.0 + 2.0 * total / mass) - 1.0;
+                printf("    exact %.4f\n", exact);
+                check(fabs(final_speeds[1] - exact) < 0.01 * fabs(exact), "a free slab does not end with the right speed");
+            }
+            check(energy_errors[1] < 0.005 && (momentum_errors[1] < 0.01 || (momentum_errors[1] < 0.04 && momentum_errors[1] < 0.4 * momentum_errors[0])), "energy or momentum are lost when waves push something");
+        }
+        // In any direction, also with the curves clockwise. The waves go up and to the right, and through the edges
+        for (int test = 0; test < 5; test++) {
+            const int n = 192;
+            arena.used = arena_start;
+            scratch.used = 0;
+            emptyScene(scene, {BOUNDARY_PERIODIC});
+            const int condition = sceneAddBoundaryCondition(scene, {test == 1 || test == 4 ? BOUNDARY_DIRICHLET : BOUNDARY_NEUMANN, 0.0, 0.0, 0.0, 0.0, "wall"});
+            if (test == 0 || test == 3) sceneAddCircle(scene, test == 3 ? SHAPE_LENS : SHAPE_OBSTACLE, condition, {0.15, -0.1}, 0.25);
+            else if (test != 4) sceneAddRectangle(scene, SHAPE_OBSTACLE, condition, {{0.1, 0.0}, 0.2, 0.6, 25.0});
+            else {
+                const Vector2 corners[3] = {{-0.1, -0.2}, {0.0, 0.35}, {0.35, -0.1}};
+                sceneBeginShape(scene, SHAPE_OBSTACLE);
+                for (int i = 0; i < 3; i++) sceneAddCurve(scene, condition, curveLine(corners[i], corners[(i + 1) % 3]));
+            }
+            scene->shapes[0].motion.free_density = 100.0;
+            if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+            Vector2 momenta[2] = {};
+            for (int moment = 0; moment < 2; moment++) {
+                for (int row = 0; row < n && moment == 0; row++) {
+                    for (int column = 0; column < n; column++) {
+                        const int cell = simulationCell(simulation, column, row);
+                        const double x = -1.0 + (column + 0.5) * simulation->cell_size, y = -1.0 + (row + 0.5) * simulation->cell_size;
+                        const double position = 0.8 * x + 0.6 * y + 0.55, side = 0.6 * x - 0.8 * y, height = exp(-position * position / 0.0225 - side * side / 0.09);
+                        if (!simulation->has_fluid[cell]) continue;
+                        simulation->fields.displacement[cell] = height;
+                        simulation->fields.velocity[cell] = 2.0 * position / 0.0225 * height;
+                    }
+                }
+                for (int row = 0; row < n; row++) {
+                    for (int column = 0; column < n; column++) {
+                        const int cell = simulationCell(simulation, column, row);
+                        const int neighbors[4] = {simulationCell(simulation, (column + n - 1) % n, row), simulationCell(simulation, (column + 1) % n, row), simulationCell(simulation, column, (row + n - 1) % n), simulationCell(simulation, column, (row + 1) % n)};
+                        if (!simulation->has_fluid[cell]) continue;
+                        double slopes[2] = {};
+                        for (int side = 0; side < 4; side++) {
+                            const double difference = simulation->has_fluid[neighbors[side]] ? simulation->fields.displacement[neighbors[side]] - simulation->fields.displacement[cell] : condition < 0 || scene->boundary_conditions[condition].type == BOUNDARY_NEUMANN ? 0.0 : -simulation->fields.displacement[cell];
+                            slopes[side / 2] += (side % 2 ? 0.5 : -0.5) * difference;
+                        }
+                        const double factor = -simulation->preparation->cells->mass[(row + 1) * (n + 2) + column + 1] * simulation->fields.velocity[cell] * simulation->cell_size;
+                        momenta[moment] = {momenta[moment].x + factor * slopes[0], momenta[moment].y + factor * slopes[1]};
+                    }
+                }
+                if (moment == 0) simulationAdvance(simulation, pool, core_count, simulation->time_step, (int)(0.95 / simulation->time_step), INFINITY);
+            }
+            const double areas[5] = {M_PI * 0.0625, 0.12, 0.12, M_PI * 0.0625, 0.11875}, mass = 100.0 * areas[test];
+            const Vector2 velocity = simulation->preparation->free_velocities[0], gained = {mass * velocity.x, mass * velocity.y}, lost = {momenta[0].x - momenta[1].x, momenta[0].y - momenta[1].y};
+            const double momentum_error = hypot(gained.x - lost.x, gained.y - lost.y) / hypot(momenta[0].x, momenta[0].y);
+            printf("free %s: gained momentum %.3f, %.3f of %.3f, %.3f, lost by the waves %.3f, %.3f\n", test == 0 ? "circle" : test == 1 ? "Dirichlet rectangle" : test == 2 ? "rectangle" : test == 3 ? "round lens" : "clockwise triangle", gained.x, gained.y, momenta[0].x, momenta[0].y, lost.x, lost.y);
+            check(momentum_error < 0.03, "the waves don't lose the momentum that a shape gets");
+        }
+
         createScene(BOUNDARY_NEUMANN, BOUNDARY_NEUMANN, 0.6);
         arena.used = arena_start;
         scratch.used = 0;
@@ -1815,7 +1937,7 @@ int main() {
         arena.used = arena_start;
         scratch.used = 0;
         Scene* scenes = memoryArenaPushArray<Scene>(&arena, 3);
-        const Motion motions[4] = {{{0.1, -0.2}, 0.0, 0.0, {}}, {{0.0, 0.3}, 1.7, 0.0, {}}, {{0.0, 0.0}, 0.0, 12.3, {}}, {{-0.05, 0.01}, 0.7, -20.0, {0.1, 1.0 / 3.0}}};
+        const Motion motions[4] = {{{0.1, -0.2}, 0.0, 0.0, {}, 1234.5}, {{0.0, 0.3}, 1.7, 0.0, {}}, {{0.0, 0.0}, 0.0, 12.3, {}}, {{-0.05, 0.01}, 0.7, -20.0, {0.1, 1.0 / 3.0}}};
         emptyScene(&scenes[0], {BOUNDARY_NEUMANN});
         sceneAddCircle(&scenes[0], SHAPE_OBSTACLE, 0, {0.2, 0.1}, 0.1);
         sceneAddRectangle(&scenes[0], SHAPE_CONTAINER, 0, {{0.0, 0.0}, 1.0, 1.5, 20.0});
@@ -1829,6 +1951,15 @@ int main() {
         bool is_equal = is_saved;
         for (int i = 0; i < 4 && is_saved; i++) is_equal = is_equal && memcmp(&scenes[0].shapes[i].motion, &scenes[1].shapes[i].motion, sizeof(Motion)) == 0;
         check(is_equal, "a motion is not read as it was written");
+        for (int i = 0; i < 4; i++) {
+            scenes[1] = scenes[0];
+            Motion* motion = &scenes[1].shapes[0].motion;
+            if (i == 0) motion->free_density = -1.0;
+            if (i == 1) motion->free_density = NAN;
+            if (i == 2) motion->angular_velocity = 10.0;
+            if (i == 3) motion->angular_frequency = 1.0;
+            check(sceneValidate(&scenes[0], error, sizeof(error)) && !sceneValidate(&scenes[1], error, sizeof(error)), "a wrong motion of something pushed by the waves is accepted");
+        }
 
         // Moving, rotating and resizing the scene takes the paths with it: they end in the same place of the shape
         double max_error = 0.0;

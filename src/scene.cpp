@@ -88,12 +88,13 @@ Vector2 curveDerivative(const Curve* curve, double t) {
 }
 
 bool motionIsStill(const Motion* motion) {
-    return motion->velocity.x == 0.0 && motion->velocity.y == 0.0 && motion->angular_velocity == 0.0;
+    return motion->velocity.x == 0.0 && motion->velocity.y == 0.0 && motion->angular_velocity == 0.0 && motion->free_density == 0.0;
 }
 
 Placement motionPlacement(const Motion* motion, Vector2 shape_center, double time) {
     const double frequency = motion->angular_frequency, angular_velocity = motion->angular_velocity * RADIANS_PER_DEGREE, angle = angular_velocity * time;
-    const double duration = frequency > 0.0 ? sin(frequency * time) / frequency : time, speed = frequency > 0.0 ? cos(frequency * time) : 1.0;
+    const bool is_free = motion->free_density > 0.0;
+    const double duration = is_free ? 0.0 : frequency > 0.0 ? sin(frequency * time) / frequency : time, speed = is_free ? 0.0 : frequency > 0.0 ? cos(frequency * time) : 1.0;
     Placement placement;
     placement.center = {shape_center.x + motion->center_offset.x, shape_center.y + motion->center_offset.y};
     placement.offset = {motion->velocity.x * duration, motion->velocity.y * duration};
@@ -268,6 +269,10 @@ bool sceneValidate(const Scene* scene, char* error, size_t error_size) {
         const Motion* motion = &shape->motion;
         if (!isfinite(motion->velocity.x) || !isfinite(motion->velocity.y) || !isfinite(motion->center_offset.x) || !isfinite(motion->center_offset.y) || !isfinite(motion->angular_velocity) || !(motion->angular_frequency >= 0.0 && isfinite(motion->angular_frequency))) {
             snprintf(error, error_size, "the motion of shape %d has invalid values", i + 1);
+            return false;
+        }
+        if (!(motion->free_density == 0.0 || (motion->free_density >= 1.0 && motion->free_density <= 1e12)) || (motion->free_density > 0.0 && (motion->angular_frequency != 0.0 || motion->angular_velocity != 0.0))) {
+            snprintf(error, error_size, "shape %d is pushed by the waves: it needs a density between 1 and 1e12, and it can't turn or go back and forth", i + 1);
             return false;
         }
         total_copies += repeaterPlaceCount(&shape->repeater);
@@ -847,6 +852,7 @@ Vector2 sceneShapeCenter(const Scene* scene, int shape_index) {
 }
 
 void sceneSetMotion(Scene* scene, uint64_t shapes, Motion motion, Vector2 turning_point) {
+    if (motion.free_density > 0.0) motion.angular_frequency = motion.angular_velocity = 0.0;
     if (motion.velocity.x == 0.0 && motion.velocity.y == 0.0) motion.angular_frequency = 0.0;
     for (int i = 0; i < scene->shape_count; i++) {
         if (!(shapes >> i & 1)) continue;

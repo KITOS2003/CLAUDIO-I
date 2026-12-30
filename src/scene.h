@@ -84,6 +84,9 @@ struct Motion {
     double angular_frequency;
     double angular_velocity; // degrees per unit of time, counterclockwise
     Vector2 center_offset;   // from the center of the shape, see sceneShapeCenter, to the point it turns around
+    // If it is not 0 the waves push it: it is its mass for each unit of area, relative to the medium outside of
+    // the lenses. Then the velocity is only the first one, and the rest are zeros
+    double free_density;
 };
 
 // Where a motion has taken something at some time, and how fast it goes there
