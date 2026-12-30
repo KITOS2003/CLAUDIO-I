@@ -11,15 +11,16 @@
 //   edges <left> <right> <bottom> <top>                  names of boundaries
 //   pulse <x> <y> <radius> <height>
 //   beam <x> <y> <radius> <height> <direction> <angular_frequency> [focus_distance]   see Pulse in scene.h
-//   repeat <copies> <step_x> <step_y>                    of the previous pulse, beam or shape
+//   charge <x> <y> <radius> <charge>                     an electric charge, see Pulse in scene.h. Followed by how it moves
+//   repeat <copies> <step_x> <step_y>                    of the previous pulse, beam, charge or shape
 //   rows grid|triangular|honeycomb|kagome <rows> <step_x> <step_y>   after "repeat", that is each row of it. See Repeater in scene.h
 //   disorder <fraction> <seed>                           after "repeat"
 //   rotated <degrees>                                    of the previous shape, for the editor. The curves already are
 //   speed <value>                                        of the waves inside of the previous lens
 //   slope <ratio>                                        inside divided by outside, in the boundary of the previous lens
-//   moves <velocity_x> <velocity_y> [angular_frequency]  the previous shape. With a frequency it goes back and forth, and this is its velocity at the start
+//   moves <velocity_x> <velocity_y> [angular_frequency]  the previous shape or charge. With a frequency it goes back and forth, and this is its velocity at the start
 //   floats <density>                                     the previous shape is pushed by the waves. Its velocity is the first one, and it can't turn
-//   turns <degrees_per_time> [<offset_x> <offset_y>]     the previous shape, counterclockwise. The offset is from its center to the point it turns around
+//   turns <degrees_per_time> [<offset_x> <offset_y>]     the previous shape or charge, counterclockwise. The offset is from its center to the point it turns around
 //   shape obstacle|container|lens [rectangle|circle|mirror|biconvex]   followed by its curves:
 //     line      <boundary> <x0> <y0> <x1> <y1>
 //     quadratic <boundary> <x0> <y0> ... <x2> <y2>       Bezier control points

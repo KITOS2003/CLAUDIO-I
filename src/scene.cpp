@@ -110,6 +110,11 @@ Vector2 placementPoint(const Placement* placement, Vector2 point) {
     return {placement->center.x + placement->offset.x + placement->cosine * x - placement->sine * y, placement->center.y + placement->offset.y + placement->sine * x + placement->cosine * y};
 }
 
+Vector2 placementVelocity(const Placement* placement, Vector2 point) {
+    const double x = point.x - placement->center.x, y = point.y - placement->center.y;
+    return {placement->velocity.x - placement->angular_velocity * (placement->sine * x + placement->cosine * y), placement->velocity.y + placement->angular_velocity * (placement->cosine * x - placement->sine * y)};
+}
+
 Vector2 placementInversePoint(const Placement* placement, Vector2 position) {
     const double x = position.x - placement->center.x - placement->offset.x, y = position.y - placement->center.y - placement->offset.y;
     return {placement->center.x + placement->cosine * x + placement->sine * y, placement->center.y - placement->sine * x + placement->cosine * y};
@@ -252,6 +257,24 @@ bool sceneValidate(const Scene* scene, char* error, size_t error_size) {
         }
         if (!(pulse->focus_distance >= 0.0 && isfinite(pulse->focus_distance))) {
             snprintf(error, error_size, "the focus of beam %d must be in front of it", i + 1);
+            return false;
+        }
+        const Motion* motion = &pulse->motion;
+        const bool has_motion = !motionIsStill(motion) || motion->angular_frequency != 0.0 || motion->center_offset.x != 0.0 || motion->center_offset.y != 0.0;
+        if (has_motion) {
+            const double radius = hypot(motion->center_offset.x, motion->center_offset.y) + hypot(repeaterCenter(&pulse->repeater).x, repeaterCenter(&pulse->repeater).y);
+            const double speed = hypot(motion->velocity.x, motion->velocity.y) + fabs(motion->angular_velocity) * RADIANS_PER_DEGREE * radius;
+            if (!pulse->is_charge || motion->free_density != 0.0 || !(motion->angular_frequency >= 0.0 && isfinite(motion->angular_frequency)) || !isfinite(speed)) {
+                snprintf(error, error_size, "the motion of pulse %d has invalid values, or it is not a charge", i + 1);
+                return false;
+            }
+            if (speed > MAX_CHARGE_SPEED * scene->wave_speed * (1.0 + 1e-9)) {
+                snprintf(error, error_size, "charge %d moves at %.3g times the speed of the waves, the maximum is %.3g", i + 1, speed / scene->wave_speed, MAX_CHARGE_SPEED);
+                return false;
+            }
+        }
+        if (pulse->is_charge && pulse->angular_frequency != 0.0) {
+            snprintf(error, error_size, "charge %d can't be a beam", i + 1);
             return false;
         }
         if (pulse->radius > 0.0 && isfinite(pulse->radius) && isfinite(pulse->height) && isfinite(pulse->center.x) && isfinite(pulse->center.y)) continue;
@@ -657,7 +680,7 @@ bool sceneSeparateGrating(Scene* scene, int shape_index, SceneItems* walls) {
         wall->curve_count = 4;
         walls->shapes |= (uint64_t)1 << (shape_index + i);
     }
-    if (!motionIsStill(&grating.motion)) sceneSetMotion(scene, walls->shapes, grating.motion, {center.x + grating.motion.center_offset.x, center.y + grating.motion.center_offset.y});
+    if (!motionIsStill(&grating.motion)) sceneSetMotion(scene, *walls, grating.motion, {center.x + grating.motion.center_offset.x, center.y + grating.motion.center_offset.y});
     return true;
 }
 
@@ -676,6 +699,12 @@ void sceneAddBeam(Scene* scene, Vector2 center, double radius, double height, do
     Pulse* pulse = &scene->pulses[scene->pulse_count - 1];
     pulse->direction = direction;
     pulse->angular_frequency = angular_frequency;
+}
+
+void sceneAddCharge(Scene* scene, Vector2 center, double radius, double charge, Motion motion) {
+    sceneAddPulse(scene, center, radius, charge);
+    scene->pulses[scene->pulse_count - 1].is_charge = 1;
+    scene->pulses[scene->pulse_count - 1].motion = motion;
 }
 
 double beamMaxFocusDistance(double radius, double wave_number) {
@@ -813,6 +842,10 @@ void sceneRotateAndScaleItems(Scene* scene, SceneItems items, Vector2 center, do
         pulse->radius *= scale;
         pulse->focus_distance *= scale;
         if (pulse->angular_frequency > 0.0 && rotation != 0.0) pulse->direction = remainder(pulse->direction + rotation, 360.0);
+        Motion* motion = &pulse->motion;
+        const Vector2 offset = motion->center_offset;
+        motion->center_offset = {c * offset.x - d * offset.y, d * offset.x + c * offset.y};
+        if (rotation != 0.0) motion->velocity = {(c * motion->velocity.x - d * motion->velocity.y) / scale, (d * motion->velocity.x + c * motion->velocity.y) / scale};
         Vector2* const steps[2] = {&pulse->repeater.step, &pulse->repeater.row_step};
         for (Vector2* step : steps) *step = {c * step->x - d * step->y, d * step->x + c * step->y};
     }
@@ -851,16 +884,23 @@ Vector2 sceneShapeCenter(const Scene* scene, int shape_index) {
     return {c * x - d * y + copies_center.x, d * x + c * y + copies_center.y};
 }
 
-void sceneSetMotion(Scene* scene, uint64_t shapes, Motion motion, Vector2 turning_point) {
+Vector2 scenePulseCenter(const Pulse* pulse) {
+    const Vector2 copies_center = repeaterCenter(&pulse->repeater);
+    return {pulse->center.x + copies_center.x, pulse->center.y + copies_center.y};
+}
+
+void sceneSetMotion(Scene* scene, SceneItems items, Motion motion, Vector2 turning_point) {
     if (motion.free_density > 0.0) motion.angular_frequency = motion.angular_velocity = 0.0;
     if (motion.velocity.x == 0.0 && motion.velocity.y == 0.0) motion.angular_frequency = 0.0;
-    for (int i = 0; i < scene->shape_count; i++) {
-        if (!(shapes >> i & 1)) continue;
-        const Vector2 center = sceneShapeCenter(scene, i);
+    for (int i = 0; i < scene->shape_count + scene->pulse_count; i++) {
+        const int pulse = i - scene->shape_count;
+        if (pulse < 0 ? !(items.shapes >> i & 1) : !(items.pulses >> pulse & 1) || !scene->pulses[pulse].is_charge) continue;
+        const Vector2 center = pulse < 0 ? sceneShapeCenter(scene, i) : scenePulseCenter(&scene->pulses[pulse]);
         motion.center_offset = {turning_point.x - center.x, turning_point.y - center.y};
         // Without rounding errors, around its center it is zero
         if (motion.angular_velocity == 0.0 || hypot(motion.center_offset.x, motion.center_offset.y) < 1e-9) motion.center_offset = {};
-        scene->shapes[i].motion = motion;
+        (pulse < 0 ? scene->shapes[i].motion : scene->pulses[pulse].motion) = motion;
+        if (pulse >= 0) scene->pulses[pulse].motion.free_density = 0.0; // nothing pushes them
     }
 }
 

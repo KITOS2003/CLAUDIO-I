@@ -83,6 +83,15 @@ struct BeamRun {
     int first_value; // two for each cell, that multiply the cosine and the sine of the phase
 };
 
+// A copy of a charge. Being J the current that it carries, its density times its velocity, Maxwell's equations
+// give  density * u_tt = div(stiffness * (grad(u) + P))  with P = (J_y, -J_x) / c. That is, P is added to the slope
+// in every flux between two cells, with the coefficient that this already has. The total never changes.
+struct Charge {
+    Vector2 position, center; // at the start, its own and the one of all its copies
+    Motion motion;
+    double radius, charge;
+};
+
 // Of the layers behind the absorbing edges, see simulation.cpp. What they add to the flux
 // from the left, to the one from below, and to the one that goes to walls.
 const int LAYER_FIELDS = 3;
@@ -173,6 +182,11 @@ struct Simulation {
     BeamRun* beam_runs;
     Real* beam_values;
     int* row_first_beam_run; // null without beams
+    Charge* charges;
+    int charge_count;
+    size_t charge_value_count; // numbers that each thread needs in charge_values
+    Real* charge_values;       // see advanceTask
+    struct ChargeMoment* charge_moments; // CHARGE_MOMENTS of each charge, for each thread
     BoundarySource* sources;
     int source_count;
     BoundaryPoint* boundary_points; // sorted by cell

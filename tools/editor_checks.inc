@@ -57,12 +57,12 @@ static void testInput(Interface* i, GLFWwindow*) {
     if (f == 144) s->damping = 0.5; CHORD(147, ImGuiKey_Q, false)
     if (f == 151) { expect(!i->should_quit && ImGui::IsPopupOpen("Unsaved changes", ImGuiPopupFlags_AnyPopup), "quitting with changes asks first"); }
     TAP(152, ImGuiKey_Escape) if (f == 156) expect(!i->should_quit && i->pending_action == FILE_ACTION_NONE && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup), "Esc cancels");
-    CHORD(157, ImGuiKey_O, false) if (f == 161) { expect(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup) && i->files->count == 15, "open dialog lists the scenes"); } TAP(162, ImGuiKey_Escape)
+    CHORD(157, ImGuiKey_O, false) if (f == 161) { expect(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup) && i->files->count == 19, "open dialog lists the scenes"); } TAP(162, ImGuiKey_Escape)
     if (f == 166) { memcpy(i->saved_scene, s, sizeof(Scene)); } TAP(167, ImGuiKey_N) if (f == 171) expect(strstr(i->path, "/scenes/") != nullptr, "N opens the next scene");
     if (f == 172) { i->settings.grid_size = 256; i->cells_per_vertex = 2; i->should_restart = true; } if (f == 176) expect(i->status.cells_per_side == 512, "the resolution can change while running");
     CHORD(178, ImGuiKey_N, false) if (f == 182) expect(s->shape_count == 0 && !i->path[0] && i->status.is_valid && i->is_editing, "new scene");
     // buttons of the toolbar, by position, and a click in the view for each
-    if (f >= 184 && f < 184 + 96) { int k = (f - 184) / 16, r = (f - 184) % 16; static const float xs[6] = {147, 215, 296, 370, 432, 630}; if (r == 0) io->AddMousePosEvent(i->settings.viewport_x / io->DisplayFramebufferScale.x + xs[k], i->settings.viewport_y / io->DisplayFramebufferScale.y - 23); if (r == 2 || r == 10) DOWN; if (r == 4 || r == 12) UP;
+    if (f >= 184 && f < 184 + 96) { int k = (f - 184) / 16, r = (f - 184) % 16; static const float xs[6] = {133, 195, 270, 338, 394, 574}; if (r == 0) io->AddMousePosEvent(i->settings.viewport_x / io->DisplayFramebufferScale.x + xs[k], i->settings.viewport_y / io->DisplayFramebufferScale.y - 23); if (r == 2 || r == 10) DOWN; if (r == 4 || r == 12) UP;
         if (r == 7) { expect(i->tool == (k == 5 ? TOOL_PULSE : TOOL_CIRCLE + k), "toolbar button chooses the tool"); expect(s->shape_count + s->pulse_count == k, "and adds nothing yet"); }
         if (r == 8) MOVE(-0.6 + 0.25 * k, 0.4 - 0.2 * k); if (r == 15) expect(s->shape_count + s->pulse_count == k + 1 && i->tool == TOOL_SELECT, "a click in the view places it"); }
     if (f == 282) { printf("       %d shapes, %d pulses\n", s->shape_count, s->pulse_count); expect(s->shape_count == 5 && s->pulse_count == 1, "toolbar tools add shapes"); expect(!i->status.error[0], "the new shapes are valid");
@@ -409,7 +409,7 @@ static void testInput11(Interface* i) {
     ImGuiIO* io = &ImGui::GetIO(); Scene* s = i->scene; static int frame, n; int f = ++frame; char error[256]; i->guides_enabled = false;
     static ImVec2 menu; Biconvex b = {}; const bool is_lens = s->shape_count && s->shapes[0].form == FORM_BICONVEX && sceneIsBiconvex(s, 0) && s->shapes[0].type == SHAPE_LENS; if (is_lens) b = sceneGetBiconvex(s, 0);
     if (f == 5) { i->is_editing = true; s->shape_count = s->curve_count = s->pulse_count = 0; }
-    if (f == 6) io->AddMousePosEvent(i->settings.viewport_x / io->DisplayFramebufferScale.x + 495, i->settings.viewport_y / io->DisplayFramebufferScale.y - 23); if (f == 8) DOWN; if (f == 10) UP; if (f == 13) expect(i->tool == TOOL_LENS, "its button");
+    if (f == 6) io->AddMousePosEvent(i->settings.viewport_x / io->DisplayFramebufferScale.x + 451, i->settings.viewport_y / io->DisplayFramebufferScale.y - 23); if (f == 8) DOWN; if (f == 10) UP; if (f == 13) expect(i->tool == TOOL_LENS, "its button");
     DRAGFROM(14, -0.5, 0.6, -0.2, -0.4) if (f == 27) { expect(is_lens && NEAR(b.height, 1.0) && NEAR(b.thickness, 0.3) && NEAR(b.center.x, -0.35) && b.rotation == 0, "a lens from corner to corner"); expect(i->status.is_valid && !i->status.error[0] && fabs(s->wave_speed / s->shapes[0].wave_speed - 1.5) < 1e-12, "it is simulated, with index 1.5"); n = i->history_count; }
     DRAGFROM(28, -0.35, 0.6, -0.3, 0.5) if (f == 40) expect(is_lens && NEAR(b.height, 0.8) && NEAR(b.thickness, 0.3) && NEAR(b.center.y, 0.1) && NEAR(b.center.x, -0.35), "its ends change the height");
     DRAGFROM(41, -0.2, 0.1, -0.15, 0.3) if (f == 53) expect(is_lens && NEAR(b.thickness, 0.4) && NEAR(b.height, 0.8), "its sides change the thickness");
@@ -515,7 +515,7 @@ static void testInput14(Interface* i) {
     static ImVec2 menu; Grating g = {}; const bool is_grating = s->shape_count && s->shapes[0].form == FORM_GRATING && sceneValidate(s, error, sizeof(error)); if (is_grating) g = sceneGetGrating(s, 0);
     #define IS_GRATING(slits, width, distance, total, depth) (is_grating && g.slit_count == (slits) && NEAR(g.slit_width, width) && NEAR(g.spacing, distance) && NEAR(g.length, total) && fabs(g.thickness - (depth)) < 0.01 && fabs(g.rotation) < 1e-9 && NEAR(g.center.y, 0.0))
     if (f == 5) { i->is_editing = true; s->shape_count = s->curve_count = s->pulse_count = 0; }
-    if (f == 6) io->AddMousePosEvent(i->settings.viewport_x / io->DisplayFramebufferScale.x + 562, i->settings.viewport_y / io->DisplayFramebufferScale.y - 23); if (f == 8) DOWN; if (f == 10) UP; if (f == 13) expect(i->tool == TOOL_GRATING, "its button");
+    if (f == 6) io->AddMousePosEvent(i->settings.viewport_x / io->DisplayFramebufferScale.x + 511, i->settings.viewport_y / io->DisplayFramebufferScale.y - 23); if (f == 8) DOWN; if (f == 10) UP; if (f == 13) expect(i->tool == TOOL_GRATING, "its button");
     DRAGFROM(14, -0.5, -0.6, -0.5, 0.6) if (f == 26) { expect(IS_GRATING(3, 0.05, 0.15, 1.2, 0.04) && NEAR(g.center.x, -0.5) && i->selection == SELECTION_SHAPE, "a new grating, from end to end"); n = i->history_count; }
     DRAGFROM(27, -0.5, 0.6, -0.5, 0.8) if (f == 39) { expect(IS_GRATING(3, 0.05, 0.15, 1.6, 0.04), "its ends change the length"); expect(i->history_count == n + 1, "in one change"); }
     DRAGFROM(40, -0.5, -0.175, -0.5, -0.19) if (f == 52) expect(IS_GRATING(3, 0.08, 0.15, 1.6, 0.04), "the first slit changes the width of all");
@@ -565,31 +565,31 @@ static void testInput15(Interface* i) {
 static void testInput16(Interface* i) {
     ImGuiIO* io = &ImGui::GetIO(); Scene* s = i->scene; static int frame, n; static double cx, cy; int f = ++frame; i->guides_enabled = false;
     const Motion m = s->shape_count ? s->shapes[0].motion : Motion{}; const bool ok = i->status.is_valid && !i->status.error[0];
-    if (f == 5) { i->is_editing = true; i->is_paused = true; s->shape_count = s->curve_count = s->pulse_count = 0; sceneAddRectangle(s, SHAPE_OBSTACLE, 0, {{0.0, 0.0}, 0.1, 0.6, 0.0}); sceneSetMotion(s, 1, {{0.3, 0.0}, 0.0, 0.0, {}}, {}); selectItems(i, {1, 0}); }
+    if (f == 5) { i->is_editing = true; i->is_paused = true; s->shape_count = s->curve_count = s->pulse_count = 0; sceneAddRectangle(s, SHAPE_OBSTACLE, 0, {{0.0, 0.0}, 0.1, 0.6, 0.0}); sceneSetMotion(s, {1, 0}, {{0.3, 0.0}, 0.0, 0.0, {}}, {}); selectItems(i, {1, 0}); }
     if (f == 9) { expect(ok && i->simulation->preparation, "a moving shape is simulated"); n = i->history_count; }
     DRAGFROM(10, 0.3, 0.0, 0.0, 0.4) if (f == 23) { expect(NEAR(m.velocity.x, 0.0) && NEAR(m.velocity.y, 0.4) && ok && i->history_count == n + 1, "the arrow changes its velocity"); }
     DRAGFROM(24, 0.0, 0.4, 0.9, 0.0) if (f == 37) { printf("       %f %f\n", m.velocity.x, m.velocity.y); expect(NEAR(m.velocity.x, 0.5) && ok, "that has a maximum"); }
     CHORD(38, ImGuiKey_Z, false) if (f == 42) expect(NEAR(m.velocity.y, 0.4), "and can be undone");
     // back and forth: the handle is half of the way
-    if (f == 43) sceneSetMotion(s, 1, {{0.2, 0.0}, 1.0, 0.0, {}}, {}); if (f == 47) n = i->history_count;
+    if (f == 43) sceneSetMotion(s, {1, 0}, {{0.2, 0.0}, 1.0, 0.0, {}}, {}); if (f == 47) n = i->history_count;
     DRAGFROM(48, 0.2, 0.0, 0.3, 0.0) if (f == 61) expect(NEAR(m.velocity.x, 0.3) && m.angular_frequency == 1.0 && ok, "the way of an oscillation, with the same period");
     // rotation, and the point it turns around
-    if (f == 62) sceneSetMotion(s, 1, {{0.0, 0.0}, 0.0, 30.0, {}}, {0.0, -0.2});
+    if (f == 62) sceneSetMotion(s, {1, 0}, {{0.0, 0.0}, 0.0, 30.0, {}}, {0.0, -0.2});
     DRAGFROM(68, 0.0, -0.2, 0.2, 0.2) if (f == 81) expect(NEAR(m.center_offset.x, 0.2) && NEAR(m.center_offset.y, 0.2) && m.angular_velocity == 30.0 && ok, "the point it turns around");
     DRAGFROM(82, 0.2, 0.2, 0.005, 0.005) if (f == 95) expect(m.center_offset.x == 0.0 && m.center_offset.y == 0.0, "goes back to the center");
     // its motion goes with it
-    if (f == 96) sceneSetMotion(s, 1, {{0.2, 0.0}, 0.0, 10.0, {}}, {0.0, -0.2});
+    if (f == 96) sceneSetMotion(s, {1, 0}, {{0.2, 0.0}, 0.0, 10.0, {}}, {0.0, -0.2});
     DRAGFROM(102, 0.0, 0.1, 0.3, 0.1) if (f == 115) expect(NEAR(sceneGetRectangle(s, 0).center.x, 0.3) && NEAR(m.center_offset.y, -0.2) && NEAR(m.center_offset.x, 0.0) && NEAR(m.velocity.x, 0.2), "a shape is moved with its motion");
     CHORD(116, ImGuiKey_D, false) if (f == 122) { expect(s->shape_count == 2 && s->shapes[1].motion.angular_velocity == 10.0 && NEAR(s->shapes[1].motion.center_offset.y, -0.2), "a copy has the same motion"); }
     // groups
-    if (f == 123) { selectItems(i, {3, 0}); CommonMotion common = commonMotion(s, 3); expect(!common.is_common, "each one turns around its own point"); sceneSetMotion(s, 3, {{0.2, 0.0}, 0.0, 0.0, {}}, {}); }
-    if (f == 127) { CommonMotion common = commonMotion(s, 3); expect(common.is_common, "a group with the same motion"); n = i->history_count; cx = common.center.x; cy = common.center.y; }
+    if (f == 123) { selectItems(i, {3, 0}); CommonMotion common = commonMotion(s, {3, 0}); expect(!common.is_common, "each one turns around its own point"); sceneSetMotion(s, {3, 0}, {{0.2, 0.0}, 0.0, 0.0, {}}, {}); }
+    if (f == 127) { CommonMotion common = commonMotion(s, {3, 0}); expect(common.is_common, "a group with the same motion"); n = i->history_count; cx = common.center.x; cy = common.center.y; }
     DRAGFROM(128, cx + 0.2, cy, cx, cy + 0.1) if (f == 141) { expect(NEAR(m.velocity.y, 0.1) && NEAR(m.velocity.x, 0.0) && !memcmp(&s->shapes[0].motion, &s->shapes[1].motion, sizeof(Motion)) && ok && i->history_count == n + 1, "has a single arrow for all of it"); }
     // lenses
     if (f == 142) { selectItems(i, {1, 0}); sceneSetShapeType(s, 0, SHAPE_LENS); } if (f == 146) expect(!motionIsStill(&m) && ok && i->status.irregular_cell_count > 0, "lenses move too");
     // too fast
-    if (f == 147) { sceneSetShapeType(s, 0, SHAPE_OBSTACLE); sceneSetMotion(s, 1, {{0.8, 0.0}, 0.0, 0.0, {}}, {}); } if (f == 151) { expect(!i->status.is_valid && strstr(i->status.error, "0.80 times"), "too fast shows an error"); printf("       %s\n", i->status.error); }
-    if (f == 152) { sceneSetMotion(s, 1, {{0.3, 0.0}, 0.0, 0.0, {}}, {}); sceneSetMotion(s, 2, {}, {}); i->is_paused = false; }
+    if (f == 147) { sceneSetShapeType(s, 0, SHAPE_OBSTACLE); sceneSetMotion(s, {1, 0}, {{0.8, 0.0}, 0.0, 0.0, {}}, {}); } if (f == 151) { expect(!i->status.is_valid && strstr(i->status.error, "0.80 times"), "too fast shows an error"); printf("       %s\n", i->status.error); }
+    if (f == 152) { sceneSetMotion(s, {1, 0}, {{0.3, 0.0}, 0.0, 0.0, {}}, {}); sceneSetMotion(s, {2, 0}, {}, {}); i->is_paused = false; }
     if (f == 156) { expect(ok, "slower fixes it"); } if (f == 220) { printf("       time %.2f, %d cells next to a boundary\n", i->status.time, i->status.irregular_cell_count); expect(i->status.time > 0.05 && i->status.irregular_cell_count < 2000, "it runs");
         const double x = sceneShapeCenter(s, 0).x + 0.3 * i->status.time, y = sceneShapeCenter(s, 0).y; const int k = simulationCell(i->simulation, (int)((x + 1) * 64), (int)((y + 1) * 64)); expect(i->simulation->center_is_solid[k], "and the solid is where it should");
         printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
@@ -628,7 +628,7 @@ static void testInput18(Interface* i) {
     Vector2 shift = {}, target = {}; if (i->status.is_valid && s->shape_count > 0) simulationShapeShifts(i->simulation, 0, &shift, &target);
     const bool ok = i->status.is_valid && !i->status.error[0];
     if (f == 5) { i->is_editing = true; i->is_paused = true; s->shape_count = s->curve_count = s->pulse_count = 0; sceneAddCircle(s, SHAPE_OBSTACLE, 0, {0.0, 0.0}, 0.2); sceneAddBeam(s, {-0.6, 0.0}, 0.2, 1.0, 0.0, 40.0);
-        Motion m = {}; m.free_density = 2000.0; sceneSetMotion(s, 1, m, {}); expect(s->shapes[0].motion.free_density == 2000.0 && !motionIsStill(&s->shapes[0].motion), "a shape can be pushed by the waves"); }
+        Motion m = {}; m.free_density = 2000.0; sceneSetMotion(s, {1, 0}, m, {}); expect(s->shapes[0].motion.free_density == 2000.0 && !motionIsStill(&s->shapes[0].motion), "a shape can be pushed by the waves"); }
     if (f == 9) { i->is_editing = false; i->is_paused = false; i->simulation_speed = 1.0; i->settings.view_mode = VIEW_MODE_2D; }
     if (f == 12) expect(ok && simulationIsMovable(i->simulation, 0), "the simulation accepts it");
     if (f > 12 && f < 1990 && i->status.time > 1.2) { printf("       pushed to %.4f, %.4f\n", shift.x, shift.y); expect(shift.x > 0.002 && fabs(shift.y) < 0.1 * shift.x, "the beam pushes it forward"); last_y = shift.x; frame = 1999; }
@@ -639,4 +639,31 @@ static void testInput18(Interface* i) {
     if (f == 2017) { thrown = (shift.y - last_y) / (i->status.time - last_time); expect(thrown > 0.05, "it keeps the velocity it had"); last_y = shift.y; last_time = i->status.time; }
     if (f == 2030) { const double speed = (shift.y - last_y) / (i->status.time - last_time); printf("       thrown at %.3f, later %.3f\n", thrown, speed); expect(shift.y > released_y && fabs(speed / thrown - 1.0) < 0.3, "that only the waves change"); }
     if (f == 2031) i->should_restart = true; if (f == 2036) { expect(ok && hypot(shift.x, shift.y) < 0.01, "restart takes it back"); printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
+}
+
+// T19: electric charges
+static void testInput19(Interface* i) {
+    ImGuiIO* io = &ImGui::GetIO(); Scene* s = i->scene; static int frame; static float highest; static Vector2 before; int f = ++frame;
+    const bool ok = i->status.is_valid && !i->status.error[0]; Pulse* c = &s->pulses[0];
+    if (f == 5) { i->is_editing = true; i->is_paused = true; s->shape_count = s->curve_count = s->pulse_count = 0; i->snap_enabled = false; i->tool = TOOL_CHARGE; } if (f == 8) MOVE(-0.4, 0.1);
+    if (f == 10) DOWN; if (f == 11) MOVE(-0.2, 0.1); if (f == 13) MOVE(0.1, 0.1); if (f == 15) UP;
+    if (f == 18) { expect(s->pulse_count == 1 && c->is_charge && NEAR(c->center.x, -0.4), "a charge is placed"); expect(NEAR(c->motion.velocity.x, 0.5) && NEAR(c->motion.velocity.y, 0.0), "with the speed of the drag"); expect(i->selection == SELECTION_PULSE && i->tool == TOOL_SELECT && ok, "and it stays selected"); }
+    // its arrow
+    if (f == 20) MOVE(0.1, 0.1); if (f == 22) DOWN; if (f == 23) MOVE(0.0, 0.3); if (f == 25) MOVE(-0.4, 1.0 - 0.2); if (f == 27) UP;
+    if (f == 29) { expect(NEAR(c->motion.velocity.x, 0.0) && NEAR(c->motion.velocity.y, 0.7), "its arrow changes the velocity"); expect(c->center.x == s->pulses[0].center.x && NEAR(c->center.x, -0.4), "not its place"); }
+    CHORD(31, ImGuiKey_Z, false) if (f == 35) expect(NEAR(c->motion.velocity.x, 0.5), "and it can be undone");
+    // moved from its center
+    if (f == 37) { selectItems(i, {0, 1}); MOVE(-0.4, 0.1); } if (f == 39) DOWN; if (f == 40) MOVE(-0.4, 0.0); if (f == 42) MOVE(-0.5, -0.2); if (f == 44) UP; if (f == 46) expect(NEAR(c->center.x, -0.5) && NEAR(c->center.y, -0.2) && NEAR(c->motion.velocity.x, 0.5), "it can be moved, with the same velocity");
+    // turns, alone and with a shape
+    if (f == 47) { sceneSetMotion(s, {0, 1}, {{}, 0.0, 90.0, {}}, {-0.3, -0.2}); expect(NEAR(c->motion.center_offset.x, 0.2), "it can turn around a point"); }
+    if (f == 51) { sceneAddCircle(s, SHAPE_OBSTACLE, 0, {0.5, 0.5}, 0.1); sceneSetMotion(s, {1, 1}, {{0.1, 0.0}, 0.0, 0.0, {}, 50.0}, {}); CommonMotion common = commonMotion(s, {1, 1}); expect(common.has_items && !common.is_common && c->motion.free_density == 0.0, "the waves don't push charges"); sceneSetMotion(s, {1, 1}, {{0.1, 0.0}, 0.0, 0.0, {}}, {}); expect(commonMotion(s, {1, 1}).is_common, "a charge and a shape can move together"); }
+    if (f == 55) { expect(ok, "that is valid"); sceneRemoveShape(s, 0); c->motion = {{0.0, 11.0}, 0.0, 0.0, {}}; } if (f == 59) { expect(strstr(i->status.error, "11 times") != nullptr, "too fast is explained"); }
+    // copy, and separate a repeater
+    if (f == 60) { c->motion = {{}, 5.0, 0.0, {}}; c->motion.velocity.y = 0.5; selectItems(i, {0, 1}); before = c->center; } CHORD(62, ImGuiKey_D, false) if (f == 66) { expect(s->pulse_count == 2 && s->pulses[1].is_charge && s->pulses[1].motion.velocity.y == 0.5, "its copy moves too"); sceneRemoveItems(s, {0, 2}); selectItems(i, {0, 1}); }
+    // the simulation
+    if (f == 70) { i->is_editing = false; i->is_paused = false; i->simulation_speed = 1.0; i->should_restart = true; i->settings.view_mode = VIEW_MODE_2D; }
+    if (f > 75 && f < 1990 && i->status.time > 0.6) { for (int k = 0; k < 40; k++) { const float value = shownValue(i, QUANTITY_WAVE, -0.8 + 0.02 * k, -0.2); highest = fmaxf(highest, isnan(value) ? 0.0f : fabsf(value)); } printf("       height %.3f\n", highest); expect(ok && highest > 0.02f && highest < 10.0f, "it makes waves"); frame = 1999; }
+    if (f == 1990) expect(false, "the time goes on");
+    if (f == 2000) { i->is_editing = true; c->motion = {}; i->should_restart = true; } if (f == 2006) { i->is_editing = false; }
+    if (f == 2060) { highest = 0.0f; for (int k = 0; k < 40; k++) highest = fmaxf(highest, fabsf(shownValue(i, QUANTITY_WAVE, -0.8 + 0.02 * k, -0.2))); expect(ok && i->status.time > 0.0 && highest == 0.0f, "at rest it makes none"); printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
 }

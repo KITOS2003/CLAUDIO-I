@@ -1,0 +1,30 @@
+# Smith-Purcell radiation: electric charges pass close to a metal grating, and what they induce in
+# each tooth sends a wave. All together they only add up in the directions with
+#     wavelength = period * (1 / speed - cos(angle))
+# The distance between the charges chooses the wavelength, 0.357 here: it leaves backward, at 122
+# degrees. Half of it, weaker, goes forward at 69. The charges come back through the periodic edges.
+wave_speed 1
+damping 0
+
+boundary absorbing absorbing
+boundary periodic  periodic
+boundary metal     neumann
+
+edges periodic periodic absorbing absorbing
+
+charge -0.95 -0.73 0.02 0.2
+repeat 7 0.2857142857142857 0
+moves 0.8 0
+
+shape obstacle rectangle
+    line metal -1.05 -1.05 1.05 -1.05
+    line metal 1.05 -1.05 1.05 -0.85
+    line metal 1.05 -0.85 -1.05 -0.85
+    line metal -1.05 -0.85 -1.05 -1.05
+
+shape obstacle rectangle
+    repeat 10 0.2 0
+    line metal -0.95 -0.9 -0.85 -0.9
+    line metal -0.85 -0.9 -0.85 -0.78
+    line metal -0.85 -0.78 -0.95 -0.78
+    line metal -0.95 -0.78 -0.95 -0.9

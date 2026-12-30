@@ -30,6 +30,13 @@ static const double BEAM_START_PERIODS = 3.0; // it grows during this time. A su
 static const int BEAM_VALUES_PER_CELL = 4; // of the grid, for all the beams. One that covered all of it would need 2
 static const int CELLS_PER_BEAM_RUN = 4;
 
+static const double CHARGE_REACH = 4.5;     // in radii. There it is 2e-9 of the center
+static const int CHARGE_VALUES_PER_SIDE = 64; // of the grid, for all the charges, in each thread
+static const double CHARGE_FADE_DISTANCE = 0.25; // from the absorbing edges, see advanceTask
+static const int CHARGE_ROWS = 7;           // see addCharges
+static const int CHARGE_MOMENTS = 6;        // start, middle and end of the two steps of a pass
+static const int MAX_CHARGES = 256;         // with their copies
+
 // Waves that arrive at an absorbing edge go on in a layer of hidden cells, a perfectly matched
 // layer. There the direction x across the edge is stretched by s = 1 + absorption / (i w):
 //
@@ -99,6 +106,7 @@ size_t simulationArenaSize(int cells_per_side, int max_thread_count) {
     size_t row_buffers = (size_t)max_thread_count * (2 + (2 + LAYER_FIELDS) * BUFFERED_STAGES * START_RING_ROWS) * (side + 30) * sizeof(Real);
     row_buffers += (side + 2 * MAX_STAGES * max_thread_count) * BLOCK_EDGE_STRIDE * sizeof(Real);
     row_buffers += 2 * LAYER_FIELDS * (2 * LAYER_CELLS + PACKED_LAYER_COLUMNS) * side * sizeof(Real) + 4 * side * (6 * sizeof(Real) + 16 * sizeof(LayerSource));
+    row_buffers += (size_t)max_thread_count * ((CHARGE_VALUES_PER_SIDE + CHARGE_ROWS) * (side + 30) * sizeof(Real) + MAX_CHARGES * CHARGE_MOMENTS * 64);
     return row_buffers + cells * (4 * sizeof(Real) + sizeof(double) + 2 + sizeof(IrregularCell) + sizeof(RegularRun) + sizeof(CellRun) + sizeof(BoundarySource) + sizeof(BoundaryPoint) + sizeof(Vector2)
         + BEAM_VALUES_PER_CELL * sizeof(Real)) + cells / CELLS_PER_BEAM_RUN * sizeof(BeamRun) + 1024 * 1024;
 }
@@ -371,6 +379,13 @@ static void computeCellFluxes(CellFluxes* fluxes, const Scene* scene, const CutC
         }
     }
 }
+
+// A charge at some time. Its density in a cell or a face of the grid is the product of two values
+struct ChargeMoment {
+    int first_column, first_row, count; // of the values
+    struct { Real x, y; } push;         // P in its center, multiplied by the size of a cell
+    const Real *column_centers, *column_faces, *row_centers, *row_faces; // the faces before the ones of the centers
+};
 
 struct PulseCopy {
     Vector2 center;
@@ -803,7 +818,7 @@ static void prepareTask(ThreadPool* pool, int thread_index, int, void* data) {
             int near_count = 0;
             for (int i = 0; i < scene->pulse_count && !touched_tiles; i++) {
                 const Pulse* pulse = &scene->pulses[i];
-                for (int copy = 0; copy < repeaterPlaceCount(&pulse->repeater) && pulse->angular_frequency == 0.0; copy++) {
+                for (int copy = 0; copy < repeaterPlaceCount(&pulse->repeater) && pulse->angular_frequency == 0.0 && !pulse->is_charge; copy++) {
                     Vector2 offset;
                     if (!repeaterOffset(&pulse->repeater, copy, &offset) || fabs(y - (pulse->center.y + offset.y)) > max_distance * pulse->radius) continue;
                     near_pulses[near_count++] = {{pulse->center.x + offset.x, pulse->center.y + offset.y}, i};
@@ -1264,7 +1279,7 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
         // The pulses that reach them
         for (int i = 0; i < scene->pulse_count; i++) {
             const Pulse* pulse = &scene->pulses[i];
-            for (int copy = 0; copy < repeaterPlaceCount(&pulse->repeater) && pulse->angular_frequency == 0.0; copy++) {
+            for (int copy = 0; copy < repeaterPlaceCount(&pulse->repeater) && pulse->angular_frequency == 0.0 && !pulse->is_charge; copy++) {
                 Vector2 offset;
                 if (!repeaterOffset(&pulse->repeater, copy, &offset)) continue;
                 const double center_column = (pulse->center.x + offset.x + 1.0) / simulation->cell_size + simulation->first_column + 0.5;
@@ -1309,6 +1324,36 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
         if (simulation->has_layers) max_stiffness = fmax(max_stiffness, max_layer_stiffness + max_absorption * max_absorption);
         double max_eigenvalue = 0.5 * max_damping + sqrt(0.25 * max_damping * max_damping + max_stiffness);
         simulation->time_step = (max_damping > 0.0 || simulation->has_layers || task->is_moving ? 2.5 : 2.7) / max_eigenvalue;
+    }
+
+    // Charges
+    for (int i = 0; i < scene->pulse_count; i++) {
+        const Pulse* pulse = &scene->pulses[i];
+        if (!pulse->is_charge || pulse->height == 0.0 || motionIsStill(&pulse->motion)) continue;
+        if (!simulation->charges) simulation->charges = memoryArenaPushArray<Charge>(arena, MAX_CHARGES);
+        const Vector2 center = scenePulseCenter(pulse);
+        const Placement placement = motionPlacement(&pulse->motion, center, 0.0);
+        for (int copy = 0; copy < repeaterPlaceCount(&pulse->repeater); copy++) {
+            Vector2 offset;
+            if (!repeaterOffset(&pulse->repeater, copy, &offset)) continue;
+            const Vector2 position = {pulse->center.x + offset.x, pulse->center.y + offset.y};
+            // Column centers, column faces, row centers and row faces, see advanceTask
+            simulation->charge_value_count += 4 * CHARGE_MOMENTS * (2 * (size_t)ceil(CHARGE_REACH * pulse->radius / simulation->cell_size) + 3);
+            if (simulation->charge_count == MAX_CHARGES || simulation->charge_value_count > (size_t)CHARGE_VALUES_PER_SIDE * simulation->stride) {
+                snprintf(error, error_size, "there are too many charges, or they are too wide");
+                scratch->used = scratch_start;
+                return false;
+            }
+            simulation->charges[simulation->charge_count++] = {position, center, pulse->motion, pulse->radius, pulse->height};
+            // They can go through many cells in a step, but not through all their width
+            const double max_speed = hypot(pulse->motion.velocity.x, pulse->motion.velocity.y) + fabs(placement.angular_velocity) * hypot(position.x - placement.center.x, position.y - placement.center.y);
+            if (max_speed > 0.0) simulation->time_step = fmin(simulation->time_step, 0.5 * pulse->radius / max_speed);
+        }
+    }
+    if (simulation->charge_count > 0) {
+        simulation->charge_value_count = (simulation->charge_value_count + 15) & ~(size_t)15;
+        simulation->charge_values = (Real*)memoryArenaPushUncleared(arena, (simulation->charge_value_count + CHARGE_ROWS * simulation->row_buffer_stride) * max_thread_count * sizeof(Real), 64);
+        simulation->charge_moments = memoryArenaPushArray<ChargeMoment>(arena, (size_t)simulation->charge_count * CHARGE_MOMENTS * max_thread_count);
     }
 
     // Beams: first count what they need, then write it
@@ -1548,6 +1593,9 @@ void simulationShapeShifts(const Simulation* simulation, int shape_index, Vector
 // Rows are reused without cleaning them, so cells without fluid contain old values.
 // They are always multiplied by zero.
 
+// The weights of the values at the start, middle and end of the step in each stage, see above
+static const double STAGE_WEIGHTS[4][3] = {{1.0, 0.0, 0.0}, {1.0 / 2.0, 1.0 / 2.0, 0.0}, {1.0 / 3.0, 2.0 / 3.0, 0.0}, {1.0 / 6.0, 4.0 / 6.0, 1.0 / 6.0}};
+
 struct AdvanceTask {
     Simulation* simulation;
     double time_step;
@@ -1571,6 +1619,8 @@ struct StepContext {
     double boundary_values[MAX_STAGES][MAX_BOUNDARY_CONDITIONS];
     Real beam_factors[MAX_STAGES][MAX_PULSES][2]; // of the two values of each cell
     Real wall_times[MAX_STAGES]; // since the one of the moving walls
+    ChargeMoment* charge_moments;
+    Real* charge_rows;
 
     // The same in every row, for each stage
     Real steps[MAX_STAGES], step_dampings[MAX_STAGES];
@@ -1697,6 +1747,115 @@ static inline __attribute__((always_inline)) void computeLayerCells(const StepCo
     if (last_column == columns || part == 0) next_left[count] = simulation->is_periodic[0] ? next_left[1 - first_column] : (Real)0;
 }
 
+// Adds what the charges push in some cells of a row, see Charge
+static inline __attribute__((always_inline)) void addCharges(const StepContext* context, int stage, int row, int first_column, int last_column, Real* __restrict next_v) {
+    const Simulation* simulation = context->simulation;
+    const int n = simulation->cells_per_side, rows = simulation->rows;
+    const int grid_row = row < 1 ? row + rows : row > rows ? row - rows : row;
+    const double* weights = STAGE_WEIGHTS[stage % 4];
+    const ChargeMoment* moments = context->charge_moments + stage / 4 * 3;
+    // With periodic edges it is also at both sides of the domain. A cell changes with the faces around it
+    int first = last_column + 1, last = first_column - 1;
+    for (int i = 0; i < simulation->charge_count; i++) {
+        for (int moment = 0; moment < 3; moment++) {
+            const ChargeMoment* charge = &moments[CHARGE_MOMENTS * i + moment];
+            if (weights[moment] == 0.0) continue;
+            for (int image = 0; image < 9; image++) {
+                const int columns_away = (image + 1) % 3 - 1, rows_away = (image / 3 + 1) % 3 - 1; // first itself
+                if ((columns_away != 0 && !simulation->is_periodic[0]) || (rows_away != 0 && !simulation->is_periodic[1])) continue;
+                const int first_row = charge->first_row + rows_away * n, start = charge->first_column + columns_away * n;
+                if (grid_row < first_row - 1 || grid_row >= first_row + charge->count) continue;
+                first = first < start - 1 ? first : start - 1;
+                last = last > start + charge->count - 1 ? last : start + charge->count - 1;
+            }
+        }
+    }
+    first = first > first_column ? first : first_column;
+    last = last < last_column ? last : last_column;
+    if (first > last) return;
+
+    // P multiplied by the size of a cell: across the left and the lower faces of each cell, across the upper ones, and
+    // both components in the lower left corners and in the upper left ones
+    Real* fluxes[CHARGE_ROWS];
+    for (int i = 0; i < CHARGE_ROWS; i++) {
+        fluxes[i] = context->charge_rows + i * simulation->row_buffer_stride;
+        memset(fluxes[i] + first, 0, (last - first + 2) * sizeof(Real));
+    }
+    for (int i = 0; i < simulation->charge_count; i++) {
+        for (int moment = 0; moment < 3; moment++) {
+            const ChargeMoment* charge = &moments[CHARGE_MOMENTS * i + moment];
+            if (weights[moment] == 0.0) continue;
+            for (int image = 0; image < 9; image++) {
+                const int columns_away = (image + 1) % 3 - 1, rows_away = (image / 3 + 1) % 3 - 1;
+                if ((columns_away != 0 && !simulation->is_periodic[0]) || (rows_away != 0 && !simulation->is_periodic[1])) continue;
+                const int start = charge->first_column + columns_away * n, j = grid_row - charge->first_row - rows_away * n, count = charge->count;
+                if (j < -1 || j >= count) continue;
+                const Real weight = (Real)weights[moment];
+                const Real center = j >= 0 ? charge->row_centers[j] : (Real)0, bottom = j >= 0 ? charge->row_faces[j] : (Real)0, top = j + 1 < count ? charge->row_faces[j + 1] : (Real)0;
+                const int low = first > start ? first : start, high = last + 1 < start + count - 1 ? last + 1 : start + count - 1;
+                const Real push_x = weight * charge->push.x, push_y = weight * charge->push.y;
+                const Real factors[CHARGE_ROWS] = {push_x * center, push_y * bottom, push_y * top, push_x * bottom, push_y * bottom, push_x * top, push_y * top};
+                for (int k = 0; k < (simulation->has_slope_jumps ? CHARGE_ROWS : 3); k++) {
+                    const Real* __restrict values = k == 1 || k == 2 ? charge->column_centers : charge->column_faces;
+                    Real* __restrict flux = fluxes[k];
+                    const Real factor = factors[k];
+                    for (int column = low; column <= high; column++) flux[column] += factor * values[column - start];
+                }
+            }
+        }
+    }
+    const Real *left = fluxes[0], *bottom = fluxes[1], *top = fluxes[2];
+    const Real *bottom_x = fluxes[3], *bottom_y = fluxes[4], *top_x = fluxes[5], *top_y = fluxes[6];
+    const Real step = context->steps[stage];
+    const int first_cell = grid_row * simulation->stride;
+    for (int run = simulation->row_first_run[grid_row]; run < simulation->row_end_run[grid_row]; run++) {
+        const Real step_coefficient = step * simulation->regular_runs[run].coefficient;
+        const int run_start = simulation->regular_runs[run].first_cell - first_cell, run_end = run_start + simulation->regular_runs[run].cell_count;
+        const int run_first = run_start > first ? run_start : first, run_last = run_end - 1 < last ? run_end - 1 : last;
+        for (int i = run_first; i <= run_last; i++) next_v[i] += step_coefficient * ((left[i + 1] - left[i]) + (top[i] - bottom[i]));
+    }
+    for (int j = simulation->row_first_irregular[grid_row]; j < simulation->row_end_irregular[grid_row]; j++) {
+        const IrregularCell* irregular = &simulation->irregular_cells[j];
+        const int i = irregular->cell - first_cell;
+        if (i < first) continue;
+        if (i > last) break;
+        const Real* coefficients = irregular->neighbor_coefficients;
+        Real acceleration = coefficients[EDGE_RIGHT] * left[i + 1] - coefficients[EDGE_LEFT] * left[i] + coefficients[EDGE_TOP] * top[i] - coefficients[EDGE_BOTTOM] * bottom[i];
+        if (simulation->has_slope_jumps) {
+            const Real* corners = irregular->corner_coefficients;
+            acceleration += corners[1] * (bottom_x[i + 1] - bottom_y[i + 1]) - corners[0] * (bottom_x[i] + bottom_y[i]) + corners[2] * (top_y[i] - top_x[i]) + corners[3] * (top_x[i + 1] + top_y[i + 1]);
+        }
+        next_v[i] += step * acceleration;
+    }
+
+    // In the layers the slope is only part of the flux, see computeLayerCells
+    for (int i = first; i <= last && simulation->has_layers; i++) {
+        const bool is_in_row = grid_row > simulation->first_row && grid_row <= simulation->first_row + n;
+        const int part = i <= simulation->first_column ? 0 : i <= simulation->first_column + n ? 1 : 2;
+        if (is_in_row && part == 1) {
+            i = simulation->first_column + n;
+            continue;
+        }
+        const AbsorbingLayer* layer = &simulation->layers[!is_in_row ? (grid_row <= simulation->first_row ? EDGE_BOTTOM : EDGE_TOP) : part == 0 ? EDGE_LEFT : EDGE_RIGHT];
+        const Real left_open = is_in_row ? (i == 1 && !simulation->is_periodic[0] ? (Real)0 : layer->across[grid_row]) : layer->along[i];
+        const Real right_open = is_in_row ? (i == simulation->columns && !simulation->is_periodic[0] ? (Real)0 : layer->across[grid_row]) : layer->along[i + 1];
+        const Real bottom_open = is_in_row ? layer->along[grid_row] : grid_row == 1 ? (Real)0 : layer->across[i];
+        const Real top_open = is_in_row ? layer->along[grid_row + 1] : grid_row == rows ? (Real)0 : layer->across[i];
+        const Real factor = layer->factors[is_in_row ? grid_row : i];
+        const Real left_flux = left_open * left[i], bottom_flux = bottom_open * bottom[i];
+        next_v[i] += step * factor * ((right_open * left[i + 1] - left_flux) + (top_open * top[i] - bottom_flux));
+        const Real absorption = simulation->column_absorptions[i], face_absorption = simulation->column_face_absorptions[i];
+        const Real row_absorption = simulation->row_absorptions[grid_row], row_face_absorption = simulation->row_face_absorptions[grid_row];
+        Real* results[2];
+        for (int field = 0; field < 2; field++) {
+            results[field] = stage == context->stage_count - 1 ? context->result.layer_fluxes[field] + layerRowOffset(simulation, grid_row) + i + (is_in_row && part == 2 ? rightLayerShift(simulation) : 0)
+                : layerInputRow(context, stage + 1, field, row, part, i);
+        }
+        *results[0] += step * (row_absorption - face_absorption) * left_flux;
+        *results[1] += step * (absorption - row_face_absorption) * bottom_flux;
+    }
+}
+
 static inline __attribute__((always_inline)) void computeStageRow(const StepContext* context, int stage, int row, int first_column, int last_column) {
     const Simulation* simulation = context->simulation;
     const int columns = simulation->columns, rows = simulation->rows;
@@ -1819,6 +1978,8 @@ static inline __attribute__((always_inline)) void computeStageRow(const StepCont
         }
     }
 
+    if (simulation->charge_count > 0) addCharges(context, stage, row, first_column, last_column, next_v);
+
     if (simulation->is_periodic[0]) {
         next_u[0] = next_u[columns];
         next_u[columns + 1] = next_u[1];
@@ -1908,6 +2069,9 @@ static void advanceTask(ThreadPool* pool, int thread_index, int, void* data) {
     }
     ComputeStageRowFunction* const compute_stage_row = simulation->uses_avx2 ? computeStageRowAvx2 : computeStageRowSse2;
     double time = simulation->time;
+    Real *const charge_values = simulation->charge_values + thread_index * (simulation->charge_value_count + CHARGE_ROWS * simulation->row_buffer_stride), *next_charge_value = charge_values;
+    context.charge_moments = simulation->charge_moments + (size_t)thread_index * simulation->charge_count * CHARGE_MOMENTS;
+    context.charge_rows = charge_values + simulation->charge_value_count;
 
     for (int step = 0, pass = 0;; pass++) {
         const int steps_left = task->max_step_count - step;
@@ -1916,8 +2080,6 @@ static void advanceTask(ThreadPool* pool, int thread_index, int, void* data) {
         context.stage_count = stage_count;
         step += pass_steps;
         for (int pass_step = 0; pass_step < pass_steps; pass_step++) {
-            // Weights of the values at the start, middle and end of the step
-            const double stage_weights[4][3] = {{1.0, 0.0, 0.0}, {1.0 / 2.0, 1.0 / 2.0, 0.0}, {1.0 / 3.0, 2.0 / 3.0, 0.0}, {1.0 / 6.0, 4.0 / 6.0, 1.0 / 6.0}};
             for (int i = 0; i < simulation->boundary_condition_count; i++) {
                 const BoundaryCondition* condition = &simulation->boundary_conditions[i];
                 double values[3];
@@ -1926,7 +2088,7 @@ static void advanceTask(ThreadPool* pool, int thread_index, int, void* data) {
                         + condition->amplitude * sin(condition->angular_frequency * (time + 0.5 * moment * time_step) + condition->phase * M_PI / 180.0);
                 }
                 for (int stage = 0; stage < 4; stage++) {
-                    const double* weights = stage_weights[stage];
+                    const double* weights = STAGE_WEIGHTS[stage];
                     context.boundary_values[4 * pass_step + stage][i] = weights[0] * values[0] + weights[1] * values[1] + weights[2] * values[2];
                 }
             }
@@ -1940,13 +2102,56 @@ static void advanceTask(ThreadPool* pool, int thread_index, int, void* data) {
                     sines[moment] = envelope * sin(phase);
                 }
                 for (int stage = 0; stage < 4; stage++) {
-                    const double* weights = stage_weights[stage];
+                    const double* weights = STAGE_WEIGHTS[stage];
                     context.beam_factors[4 * pass_step + stage][i][0] = weights[0] * cosines[0] + weights[1] * cosines[1] + weights[2] * cosines[2];
                     context.beam_factors[4 * pass_step + stage][i][1] = weights[0] * sines[0] + weights[1] * sines[1] + weights[2] * sines[2];
                 }
             }
+            // The density of a charge is the product of a function of the column and another one of the row
+            for (int i = 0; i < CHARGE_MOMENTS / 2 * simulation->charge_count; i++) {
+                const Charge* charge = &simulation->charges[i / 3];
+                const int moment = i % 3;
+                const Placement placement = motionPlacement(&charge->motion, charge->center, time + 0.5 * moment * time_step);
+                const Vector2 position = placementPoint(&placement, charge->position), velocity = placementVelocity(&placement, charge->position);
+                // Where a cell has its center in its index
+                double column = (position.x + 1.0) / simulation->cell_size + 0.5, row = (position.y + 1.0) / simulation->cell_size + 0.5;
+                const int n = simulation->cells_per_side;
+                if (simulation->is_periodic[0]) column -= n * floor((column - 0.5) / n);
+                if (simulation->is_periodic[1]) row -= n * floor((row - 0.5) / n);
+                // Also far away they fit in an int
+                column = fmin(fmax(column, -1e8), 1e8) + simulation->first_column;
+                row = fmin(fmax(row, -1e8), 1e8) + simulation->first_row;
+                const double radius = charge->radius / simulation->cell_size;
+                const int reach = (int)ceil(CHARGE_REACH * radius);
+                ChargeMoment* result = &context.charge_moments[CHARGE_MOMENTS * (i / 3) + 3 * pass_step + moment];
+                result->first_column = (int)floor(column) - reach;
+                result->first_row = (int)floor(row) - reach;
+                result->count = 2 * reach + 3;
+                // Where it leaves through an absorbing edge its field can't follow it, and that is like a sudden stop. It
+                // disappears little by little before, and what this sends is much weaker and longer
+                double presence = 1.0;
+                for (int side = 0; side < 4 && simulation->has_layers; side++) {
+                    if (simulation->layers[side].factors == nullptr) continue;
+                    const double coordinate = side < 2 ? position.x : position.y, distance = side % 2 ? 1.0 - coordinate : 1.0 + coordinate;
+                    const double t = fmin(fmax(distance / CHARGE_FADE_DISTANCE, 0.0), 1.0);
+                    presence *= t * t * t * (10.0 + t * (6.0 * t - 15.0));
+                }
+                const double factor = presence * charge->charge / (M_PI * charge->radius * charge->radius * sqrt(simulation->regular_coefficient));
+                result->push = {(Real)(factor * velocity.y), (Real)(-factor * velocity.x)};
+                if (i == 0 && pass_step == 0) next_charge_value = charge_values;
+                Real* const tables[4] = {next_charge_value, next_charge_value + result->count, next_charge_value + 2 * result->count, next_charge_value + 3 * result->count};
+                next_charge_value += 4 * result->count;
+                for (int k = 0; k < result->count; k++) {
+                    const double distances[4] = {result->first_column + k - column, result->first_column + k - 0.5 - column, result->first_row + k - row, result->first_row + k - 0.5 - row};
+                    for (int table = 0; table < 4; table++) tables[table][k] = (Real)exp(-distances[table] * distances[table] / (radius * radius));
+                }
+                result->column_centers = tables[0];
+                result->column_faces = tables[1];
+                result->row_centers = tables[2];
+                result->row_faces = tables[3];
+            }
             for (int stage = 0; stage < 4; stage++) {
-                const double* weights = stage_weights[stage];
+                const double* weights = STAGE_WEIGHTS[stage];
                 context.wall_times[4 * pass_step + stage] = (Real)(time - simulation->wall_time + time_step * (0.5 * weights[1] + weights[2]));
             }
             time += time_step;

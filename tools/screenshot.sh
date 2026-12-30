@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Saves an image of the window, with the interface, to build/tools/NAME.png
-# SELECT is the index of a shape or "all", MENU=x,y makes a right click there.
+# SELECT is the index of a shape or "all", SELECT_PULSE the one of a pulse, a beam or a charge, MENU=x,y makes a right click there.
 # REFERENCES=i,j are the shapes that the selected one is aligned with.
 # QUANTITY and PALETTE are indices, BOOST is "Weak waves" and AUTOMATIC=1 the automatic range.
 # MEASURES=1 adds two probes and a profile, and PROFILE=x0,y0,x1,y1 only that one.

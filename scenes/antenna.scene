@@ -1,0 +1,12 @@
+# An electric charge that goes up and down, the smallest antenna. The wave is its magnetic field, out
+# of the plane. It sends the most to the sides, and nothing in the direction in which it moves.
+wave_speed 1
+damping 0
+
+boundary absorbing absorbing
+
+edges absorbing absorbing absorbing absorbing
+
+# charge <x> <y> <radius> <charge>
+charge 0 0 0.03 0.5
+moves 0 0.6 20

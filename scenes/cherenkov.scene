@@ -1,0 +1,22 @@
+# Electric charges at 0.9 times the speed of light get into glass, where light only goes at 0.5. There
+# they are faster than their own waves, that stay behind in a cone like the one of a supersonic plane.
+wave_speed 1
+damping 0
+
+boundary absorbing absorbing
+
+edges absorbing absorbing absorbing absorbing
+
+# They come one by one from outside
+charge -1.1 0 0.025 0.15
+repeat 12 -2.8 0
+moves 0.9 0
+
+# Glass with a refractive index of 2: the slope ratio is its square
+shape lens rectangle
+    speed 0.5
+    slope 4
+    line absorbing -0.45 -1.05 1.05 -1.05
+    line absorbing 1.05 -1.05 1.05 1.05
+    line absorbing 1.05 1.05 -0.45 1.05
+    line absorbing -0.45 1.05 -0.45 -1.05

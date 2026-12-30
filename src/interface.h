@@ -28,6 +28,7 @@ enum EditorTool { // in the order of the toolbar
     TOOL_GRATING,
     TOOL_PULSE,
     TOOL_BEAM,
+    TOOL_CHARGE,
 };
 
 enum SelectionType {

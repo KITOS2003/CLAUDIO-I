@@ -1,0 +1,12 @@
+# An electric charge that goes around at 0.9 times the speed of light. It sends almost everything
+# forward, in a narrow beam that becomes a spiral of short pulses.
+wave_speed 1
+damping 0
+
+boundary absorbing absorbing
+
+edges absorbing absorbing absorbing absorbing
+
+# turns <degrees_per_time> <offset_x> <offset_y>, from the charge to the point it turns around
+charge 0.15 0 0.02 0.15
+turns 343.77 -0.15 0

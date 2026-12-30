@@ -15,10 +15,31 @@ current source. The git repository starts here: earlier versions are not in it.
     build/ondas_release --edit    # --help lists the options
     build/tests_release
 
-`main` has everything except moving shapes, that are in the branch `moving-shapes`. The user pushes to
+`main` has everything up to moving shapes. Moving charges are in the branch `moving-charges`. The user pushes to
 GitHub (`origin`) when they want.
 
-## Moving shapes: this is what is being done now
+## Moving charges
+
+- A charge is a kind of `Pulse` (`is_charge`), so selecting, copying and repeating it already worked. In the files, `charge`
+  followed by `moves` or `turns`. It is a Gaussian, without cut cells: at 1024 the four scenes run at full speed
+- u is the magnetic field out of the plane, not the potential: with a constant Gaussian as the source the average of u would grow
+  forever. The source is the curl of the current. `addCharges` adds P = (J_y, -J_x) / c to the slope between
+  two cells, with the coefficients that they already have, so cut cells, conductors (Neumann) and glass (slope ratio
+  n^2) need nothing special, and the average of u never changes
+- Exact against the Fourier modes in a periodic domain: order 2.0, slower and faster than the waves. Order 1.98 through glass and
+  against a conductor, compared with finer grids
+- Scenes: `antenna`, `synchrotron`, `cherenkov` and `smith_purcell`. In the last one the waves go in the directions that the
+  formula says, 122.4 and 69.1 degrees
+- **Absorbing edges**: a charge that goes through one acts as if it stopped there, because the layer absorbs its field at once.
+  It is made to disappear in the last 0.25 (`CHARGE_FADE_DISTANCE`), and appear in the same way. What this sends is 4% of the height of its field at
+  0.7 c and 2% at 1.6 c, two units of time after leaving. The field that it would still have outside is missing
+- It comes back through periodic edges. A charge that starts moving at t = 0 sends a ring: the field starts at zero. In `cherenkov` they
+  start out of the domain to avoid it
+- Dirichlet walls do nothing special to the current that touches them, they are not anything usual for this field
+- They follow their path: they don't lose energy, nor feel the waves. The electric field in the plane is not computed
+- With the speed over what the time step allows, it gets shorter so that they advance half of their radius at most
+
+## Moving shapes, finished
 
 The stages agreed with the user: (1) the physics and the local rebuild, without interface; (2) motion in the
 editor: constant speed, oscillation along a line or rotation, saved in the scene, with the path drawn;
@@ -409,7 +430,7 @@ Results must be identical with any number of threads; the tests check it.
 
 ## Check scripts, in `tools`
 
-- `editor_checks.sh`: the editor with scripted mouse and keyboard, 354 checks
+- `editor_checks.sh`: the editor with scripted mouse and keyboard, 369 checks
 - `screenshot.sh NAME [options]`: image of the window with the interface
 - `frame_times.sh [COMMIT]`: time of each part of a frame at 1024 and 2048, 2D and 3D
 - `compare_images.sh COMMIT`: same moments drawn by a commit and by the current source

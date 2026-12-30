@@ -143,6 +143,11 @@ struct Grating {
 // Part of the initial state or, with a frequency, the source of a beam: from its
 // center, a wave goes only in its direction with the profile
 // height * exp(-(distance to the axis / radius)^2). Other waves go through it.
+//
+// It can also be an electric charge that moves in the plane, with the density
+// height * exp(-(distance / radius)^2) / (pi radius^2). Then u is the magnetic field, out of the plane, of the
+// waves and of the current. Neumann boundaries are perfect conductors, and glass is a lens
+// with a slope ratio equal to the square of its refractive index.
 struct Pulse {
     Vector2 center;
     double radius, height;
@@ -150,6 +155,8 @@ struct Pulse {
     double angular_frequency; // 0 if it is not a beam
     double direction;         // of a beam, in degrees
     double focus_distance;    // from the center to where the beam is narrowest. 0 if it is there, without converging
+    int64_t is_charge;        // 64 bits without padding
+    Motion motion;            // of a charge. It can be faster than the waves
 };
 
 enum DomainEdge { EDGE_LEFT, EDGE_RIGHT, EDGE_BOTTOM, EDGE_TOP };
@@ -158,6 +165,7 @@ const int MAX_BOUNDARY_CONDITIONS = 32;
 const int MAX_SHAPES = 64;
 const int MAX_CURVES = 512;
 const int MAX_PULSES = 16;
+const double MAX_CHARGE_SPEED = 10.0; // relative to the waves outside of the lenses
 const int MAX_SLITS = 60;
 const int MAX_COPIES = 2500;        // of a repeater, with the places that its pattern leaves empty
 const int MAX_TOTAL_COPIES = 10000; // of all of them
@@ -174,7 +182,7 @@ struct Scene {
     int shape_count;
     Curve curves[MAX_CURVES];
     int curve_count;
-    Pulse pulses[MAX_PULSES]; // and beams
+    Pulse pulses[MAX_PULSES]; // and beams and charges
     int pulse_count;
 };
 
@@ -210,6 +218,7 @@ void sceneAddBiconvex(Scene* scene, ShapeType type, int boundary_condition, Bico
 void sceneAddGrating(Scene* scene, ShapeType type, int boundary_condition, Grating grating);
 void sceneAddPulse(Scene* scene, Vector2 center, double radius, double height);
 void sceneAddBeam(Scene* scene, Vector2 center, double radius, double height, double direction, double angular_frequency);
+void sceneAddCharge(Scene* scene, Vector2 center, double radius, double charge, Motion motion);
 // Diffraction doesn't let a beam converge further than this
 double beamMaxFocusDistance(double radius, double wave_number);
 // Radius of a converging beam at its focus. Further distances than the maximum count as it.
@@ -242,6 +251,7 @@ bool repeaterOffset(const Repeater* repeater, int copy, Vector2* offset, bool is
 bool motionIsStill(const Motion* motion);
 Placement motionPlacement(const Motion* motion, Vector2 shape_center, double time);
 Vector2 placementPoint(const Placement* placement, Vector2 point); // where a point of the shape is
+Vector2 placementVelocity(const Placement* placement, Vector2 point); // of that point of the shape
 Vector2 placementInversePoint(const Placement* placement, Vector2 position); // the point of the shape that is there
 int repeaterCopyCount(const Repeater* repeater); // without the empty places
 Vector2 repeaterCenter(const Repeater* repeater); // of the whole set, from the first copy
@@ -257,8 +267,9 @@ void sceneSetRepeater(Scene* scene, SceneItems item, Repeater repeater);
 void sceneFreeForm(Scene* scene, int shape_index);
 // Of all its copies. It keeps its place in the shape when it is moved, rotated or resized
 Vector2 sceneShapeCenter(const Scene* scene, int shape_index);
-// The same motion for all of them but the lenses, turning around the same point
-void sceneSetMotion(Scene* scene, uint64_t shapes, Motion motion, Vector2 turning_point);
+Vector2 scenePulseCenter(const Pulse* pulse); // also of all its copies
+// The same motion for all the shapes and charges, turning around the same point
+void sceneSetMotion(Scene* scene, SceneItems items, Motion motion, Vector2 turning_point);
 // Turns every copy in its place, around a center that is given for the first one.
 void sceneRotateCopies(Scene* scene, int shape_index, Vector2 center, double rotation);
 // Only for shapes with that form. The lines keep their boundary conditions.

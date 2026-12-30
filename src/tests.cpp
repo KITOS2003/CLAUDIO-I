@@ -1931,6 +1931,185 @@ int main() {
         scratch.used = 0;
     }
 
+    // Charges, that move in the plane and make a magnetic field out of it
+    {
+        printf("\ncharges\n");
+        const size_t charges_start = arena.used;
+        // Without anything else and with periodic edges, each Fourier mode of the field is an oscillator with a known
+        // force: exp(-i k.V t). Slower and faster than the waves
+        for (int test = 0; test < 3; test++) {
+            const Vector2 velocity = test == 0 ? Vector2{0.5, 0.3} : test == 1 ? Vector2{-1.1, 1.3} : Vector2{0.0, 2.6};
+            const Vector2 start = {0.83, -0.4};
+            const double radius = 0.08, charge = 0.7, wave_speed = test == 1 ? 1.4 : 1.0, end_time = 1.1;
+            const int mode_count = 30, sample_side = 32;
+            static double exact[sample_side * sample_side];
+            for (int sample = 0; sample < sample_side * sample_side; sample++) exact[sample] = 0.0;
+            for (int k = -mode_count; k <= mode_count; k++) {
+                for (int l = -mode_count; l <= mode_count; l++) {
+                    const double x = M_PI * k, y = M_PI * l, wave_frequency = wave_speed * hypot(x, y), frequency = x * velocity.x + y * velocity.y;
+                    if (k == 0 && l == 0) continue;
+                    // exp(i k.(r - start)) times the solution of a'' = -w^2 a + i F exp(-i f t), that starts at rest
+                    const double force = wave_speed * charge * (x * velocity.y - y * velocity.x) * exp(-0.25 * radius * radius * (x * x + y * y)) / 4.0;
+                    double real, imaginary; // of a / (i F)
+                    if (fabs(wave_frequency - fabs(frequency)) < 1e-6) {
+                        real = sin(frequency * end_time) * end_time / (2.0 * frequency);
+                        imaginary = (end_time * cos(frequency * end_time) - sin(frequency * end_time) / frequency) / (2.0 * frequency);
+                    } else {
+                        const double response = 1.0 / (wave_frequency * wave_frequency - frequency * frequency);
+                        real = response * (cos(frequency * end_time) - cos(wave_frequency * end_time));
+                        imaginary = response * (-sin(frequency * end_time) + frequency / wave_frequency * sin(wave_frequency * end_time));
+                    }
+                    for (int sample = 0; sample < sample_side * sample_side; sample++) {
+                        const double phase = x * (-1.0 + (sample % sample_side + 0.5) * 2.0 / sample_side - start.x) + y * (-1.0 + (sample / sample_side + 0.5) * 2.0 / sample_side - start.y);
+                        exact[sample] -= force * (real * sin(phase) + imaginary * cos(phase));
+                    }
+                }
+            }
+            double errors[3], max_exact = 0.0, total = 0.0;
+            for (int i = 0; i < 3; i++) {
+                const int n = 96 << i, cells_per_sample = n / sample_side;
+                arena.used = charges_start;
+                scratch.used = 0;
+                emptyScene(scene, {BOUNDARY_PERIODIC});
+                scene->wave_speed = wave_speed;
+                sceneAddCharge(scene, start, radius, charge, {velocity, 0.0, 0.0, {}, 0.0});
+                if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+                const int step_count = (int)ceil(end_time / simulation->time_step);
+                simulationAdvance(simulation, pool, core_count, end_time / step_count, step_count, INFINITY);
+                errors[i] = total = 0.0;
+                for (int sample = 0; sample < sample_side * sample_side; sample++) {
+                    // Between the four cells around it, or in the center of one
+                    const int column = (sample % sample_side) * cells_per_sample + cells_per_sample / 2, row = (sample / sample_side) * cells_per_sample + cells_per_sample / 2;
+                    double value = 0.0;
+                    for (int j = 0; j < 4; j++) value += 0.25 * simulation->fields.displacement[simulationCell(simulation, column - (cells_per_sample % 2 ? 0 : j % 2), row - (cells_per_sample % 2 ? 0 : j / 2))];
+                    errors[i] = fmax(errors[i], fabs(value - exact[sample]));
+                    max_exact = fmax(max_exact, fabs(exact[sample]));
+                }
+                for (int cell = 0; cell < n * n; cell++) total += simulation->fields.displacement[simulationCell(simulation, cell % n, cell / n)] / (n * n);
+            }
+            printf("at %.2f times the speed of the waves: height %.3f, errors %.1e %.1e %.1e, order %.2f, average %.1e\n", hypot(velocity.x, velocity.y) / wave_speed, max_exact, errors[0], errors[1], errors[2], log2(errors[1] / errors[2]), total);
+            check(errors[2] < 0.01 * max_exact && log2(errors[1] / errors[2]) > 1.8, "the field of a charge is not the exact one");
+            check(fabs(total) < 1e-5 * max_exact, "a charge changes the average of the field");
+        }
+
+        // Far from the absorbing edges the charge does not notice them. It disappears before it goes through one, and
+        // the weak wave that this sends leaves too. The same with everything half as big has them far away
+        for (int test = 0; test < 2; test++) {
+            const double radius = 0.06, speed = test == 0 ? 0.7 : 1.6;
+            const int n = 192;
+            arena.used = charges_start;
+            Real* expected = memoryArenaPushArray<Real>(&arena, n * n);
+            const size_t runs_start = arena.used;
+            double max_error = 0.0, max_height = 0.0, heights_after[2] = {};
+            for (int i = 0; i < 2; i++) {
+                const double scale = i == 0 ? 0.5 : 1.0;
+                const int side = i == 0 ? 2 * n : n;
+                arena.used = runs_start;
+                scratch.used = 0;
+                emptyScene(scene, {BOUNDARY_ABSORBING});
+                sceneAddCharge(scene, {-0.3 * scale, 0.1 * scale}, scale * radius, scale, {{speed, 0.0}, 0.0, 0.0, {}, 0.0});
+                if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, side, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+                const double end_times[3] = {1.0 / speed, 1.0 / speed + 2.0, 1.0 / speed + 8.0};
+                for (int moment = 0; moment < 1 + 2 * i; moment++) {
+                    const double duration = end_times[moment] * scale - simulation->time;
+                    const int step_count = (int)ceil(duration / simulation->time_step);
+                    simulationAdvance(simulation, pool, core_count, duration / step_count, step_count, INFINITY);
+                    for (int cell = 0; cell < n * n; cell++) {
+                        const Real value = simulation->fields.displacement[simulationCell(simulation, cell % n + (side - n) / 2, cell / n + (side - n) / 2)];
+                        if (moment > 0) {
+                            heights_after[moment - 1] = fmax(heights_after[moment - 1], fabs(value));
+                            continue;
+                        }
+                        if (i == 0) expected[cell] = value;
+                        max_height = fmax(max_height, fabs(value));
+                        if (i == 1) max_error = fmax(max_error, fabs(value - expected[cell]));
+                    }
+                }
+            }
+            printf("near absorbing edges, at %.1f: error %.1e of %.2f, and %.1e and %.1e after it leaves\n", speed, max_error, max_height, heights_after[0], heights_after[1]);
+            check(max_error < 0.003 * max_height && heights_after[0] < 0.15 * max_height && heights_after[1] < 0.02 * max_height, "a charge is not right near absorbing edges");
+        }
+
+        // Into glass and out of it, and against a conductor. There is nothing exact, but it has to converge
+        for (int test = 0; test < 2; test++) {
+            const int sides[4] = {96, 192, 384, 768}, sample_side = 48;
+            static double samples[4][sample_side * sample_side];
+            for (int i = 0; i < 4; i++) {
+                const int cells_per_sample = sides[i] / sample_side;
+                arena.used = charges_start;
+                scratch.used = 0;
+                emptyScene(scene, {BOUNDARY_NEUMANN});
+                sceneAddCharge(scene, {-0.7, 0.05}, 0.1, 1.0, {{0.9, 0.1}, 0.0, 0.0, {}, 0.0});
+                sceneAddCircle(scene, test == 0 ? SHAPE_LENS : SHAPE_OBSTACLE, 0, {0.0, 0.0}, 0.43);
+                if (test == 0) {
+                    scene->shapes[0].wave_speed = 0.5;
+                    scene->shapes[0].slope_ratio = 4.0;
+                }
+                if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, sides[i], MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+                const double end_time = test == 0 ? 0.9 : 0.6;
+                const int step_count = (int)ceil(end_time / simulation->time_step);
+                simulationAdvance(simulation, pool, core_count, end_time / step_count, step_count, INFINITY);
+                for (int sample = 0; sample < sample_side * sample_side; sample++) {
+                    const int column = (sample % sample_side) * cells_per_sample + cells_per_sample / 2, row = (sample / sample_side) * cells_per_sample + cells_per_sample / 2;
+                    double value = 0.0;
+                    for (int j = 0; j < 4; j++) value += 0.25 * simulation->fields.displacement[simulationCell(simulation, column - j % 2, row - j / 2)];
+                    const double distance = hypot(-1.0 + (sample % sample_side + 0.5) * 2.0 / sample_side, -1.0 + (sample / sample_side + 0.5) * 2.0 / sample_side);
+                    samples[i][sample] = test == 1 && distance < 0.47 ? 0.0 : value;
+                }
+            }
+            double differences[3] = {}, height = 0.0;
+            for (int sample = 0; sample < sample_side * sample_side; sample++) {
+                height += samples[3][sample] * samples[3][sample];
+                for (int i = 0; i < 3; i++) differences[i] += pow(samples[i][sample] - samples[i + 1][sample], 2.0);
+            }
+            for (double& difference : differences) difference = sqrt(difference / height);
+            printf("%s: relative differences %.1e %.1e %.1e, order %.2f\n", test == 0 ? "through glass" : "against a conductor", differences[0], differences[1], differences[2], log2(differences[1] / differences[2]));
+            check(differences[2] < 0.01 && log2(differences[1] / differences[2]) > 1.6, "the field of a charge does not converge");
+        }
+
+        // It doesn't depend on the threads, nor on how many steps are asked for each time, with everything together
+        for (int test = 0; test < 3; test++) {
+            emptyScene(scene, {test == 0 ? BOUNDARY_PERIODIC : BOUNDARY_ABSORBING});
+            const int condition = sceneAddBoundaryCondition(scene, {BOUNDARY_NEUMANN, 0.0, 0.0, 0.0, 0.0, "wall"});
+            sceneAddCharge(scene, {0.7, 0.8}, 0.05, 1.0, {{0.9, 0.7}, 0.0, 0.0, {}, 0.0});
+            sceneAddCharge(scene, {-0.3, 0.2}, 0.04, -1.0, {{}, 0.0, 200.0, {0.3, 0.1}, 0.0});
+            sceneAddCharge(scene, {0.1, -0.8}, 0.06, 0.5, {{0.0, 0.8}, 8.0, 0.0, {}, 0.0});
+            scene->pulses[2].repeater = {{0.25, 0.0}, 3};
+            sceneAddCircle(scene, SHAPE_LENS, condition, {0.2, -0.1}, 0.4);
+            scene->shapes[0].slope_ratio = test == 1 ? 1.0 : 2.25;
+            sceneAddRectangle(scene, SHAPE_OBSTACLE, condition, {{-0.6, -0.3}, 0.1, 0.8, 20.0});
+            if (test == 2) scene->shapes[1].motion = {{0.2, 0.1}, 1.0, 0.0, {}, 0.0};
+            const int thread_counts[] = {1, 3, 8, 16}, call_steps[] = {1, 7, 2, 50}, n = 96, total_steps = 300;
+            uint64_t expected = 0;
+            for (int i = 0; i < 4; i++) {
+                arena.used = charges_start;
+                scratch.used = 0;
+                if (!simulationInitialize(simulation, &arena, &scratch, pool, thread_counts[i], scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+                simulation->uses_avx2 = simulation->uses_avx2 && i > 0;
+                simulation->steps_per_pass = 1 + i % 2;
+                simulation->min_streaming_cells = i == 2 ? 0 : n + 1;
+                if (i == 3) simulation->columns_per_block = 1;
+                for (int step = 0; step < total_steps;) step += simulationAdvance(simulation, pool, thread_counts[i], simulation->time_step, call_steps[i] < total_steps - step ? call_steps[i] : total_steps - step, INFINITY);
+                uint64_t hash = 14695981039346656037u;
+                double max_height = 0.0;
+                for (int cell = 0; cell < n * n; cell++) {
+                    const int grid_cell = simulationCell(simulation, cell % n, cell / n);
+                    const Real values[2] = {simulation->fields.displacement[grid_cell], simulation->fields.velocity[grid_cell]};
+                    for (Real value : values) {
+                        uint64_t bits = 0;
+                        memcpy(&bits, &value, sizeof(value));
+                        hash = (hash ^ bits) * 1099511628211u;
+                    }
+                    if (!(fabs(values[0]) <= max_height)) max_height = fabs(values[0]);
+                }
+                if (i == 0) expected = hash;
+                check(hash == expected, "with charges the result depends on the threads or the calls");
+                check(max_height > 0.1 && max_height < 20.0, "the field of the charges grows");
+            }
+        }
+        arena.used = charges_start;
+    }
+
     // Motions in the editor and in the files
     {
         printf("\nmotions\n");
@@ -1951,6 +2130,36 @@ int main() {
         bool is_equal = is_saved;
         for (int i = 0; i < 4 && is_saved; i++) is_equal = is_equal && memcmp(&scenes[0].shapes[i].motion, &scenes[1].shapes[i].motion, sizeof(Motion)) == 0;
         check(is_equal, "a motion is not read as it was written");
+        // Charges, and where the motions are not allowed
+        {
+            scenes[1] = scenes[0];
+            sceneAddPulse(&scenes[1], {0.1, 0.2}, 0.1, 1.0);
+            sceneAddCharge(&scenes[1], {-0.3, 1.0 / 3.0}, 0.03, -0.2, {{0.5, 1.7}, 0.0, 0.0, {}, 0.0});
+            sceneAddCharge(&scenes[1], {0.3, -0.1}, 0.02, 0.4, {{0.1, 0.0}, 3.0, 120.0, {0.1, 0.2}, 0.0});
+            scenes[1].pulses[2].repeater = {{0.1, 0.05}, 3};
+            const bool is_kept = sceneFileSave(&scenes[1], path, error, sizeof(error)) && sceneFileLoad(&scenes[2], path, &scratch, error, sizeof(error)) && memcmp(scenes[1].pulses, scenes[2].pulses, sizeof(scenes[1].pulses)) == 0;
+            remove(path);
+            check(is_kept, "a charge is not read as it was written");
+            for (int i = 0; i < 5; i++) {
+                scenes[2] = scenes[1];
+                if (i == 0) scenes[2].pulses[0].motion.velocity.x = 0.1; // not a charge
+                if (i == 1) scenes[2].pulses[1].motion.velocity.x = 10.1;
+                if (i == 2) scenes[2].pulses[1].motion.free_density = 100.0;
+                if (i == 3) scenes[2].pulses[2].motion.angular_velocity = NAN;
+                if (i == 4) scenes[2].pulses[2].angular_frequency = 10.0;
+                check(!sceneValidate(&scenes[2], error, sizeof(error)), "a wrong charge is accepted");
+            }
+            // They turn and move with the rest
+            scenes[2] = scenes[1];
+            sceneRotateAndScaleItems(&scenes[2], {0, 4}, {0.0, 0.0}, 90.0, 1.0);
+            const Pulse *pulse = &scenes[2].pulses[2], *original = &scenes[1].pulses[2];
+            const Placement placement = motionPlacement(&pulse->motion, scenePulseCenter(pulse), 0.7), original_placement = motionPlacement(&original->motion, scenePulseCenter(original), 0.7);
+            const Vector2 point = placementPoint(&placement, pulse->center), original_point = placementPoint(&original_placement, original->center);
+            check(hypot(point.x + original_point.y, point.y - original_point.x) < 1e-12, "the path of a charge does not turn with it");
+            const Placement later = motionPlacement(&original->motion, scenePulseCenter(original), 0.7 + 1e-6);
+            const Vector2 velocity = placementVelocity(&original_placement, original->center), later_point = placementPoint(&later, original->center);
+            check(hypot((later_point.x - original_point.x) / 1e-6 - velocity.x, (later_point.y - original_point.y) / 1e-6 - velocity.y) < 1e-4, "the velocity of a charge is not the one of its path");
+        }
         for (int i = 0; i < 4; i++) {
             scenes[1] = scenes[0];
             Motion* motion = &scenes[1].shapes[0].motion;

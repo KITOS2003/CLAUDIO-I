@@ -54,6 +54,7 @@ bool sceneFileLoad(Scene* scene, const char* path, MemoryArena* scratch, char* e
     char message[256] = "";
     bool has_edges = false;
     Repeater* repeater = nullptr; // of the last pulse or shape
+    Motion* motion = nullptr;     // of the last charge or shape
     int line_number = 0;
     char* line = text;
     while (line && !message[0]) {
@@ -118,7 +119,7 @@ bool sceneFileLoad(Scene* scene, const char* path, MemoryArena* scratch, char* e
         } else if (strcmp(keyword, "disorder") == 0) {
             first_number = 1;
             min_numbers = max_numbers = 2;
-        } else if (strcmp(keyword, "pulse") == 0) {
+        } else if (strcmp(keyword, "pulse") == 0 || strcmp(keyword, "charge") == 0) {
             first_number = 1;
             min_numbers = max_numbers = 4;
         } else if (strcmp(keyword, "beam") == 0) {
@@ -195,8 +196,7 @@ bool sceneFileLoad(Scene* scene, const char* path, MemoryArena* scratch, char* e
             if (loaded->shape_count == 0) snprintf(message, sizeof(message), "'rotated' must come after a shape");
             else loaded->shapes[loaded->shape_count - 1].rotation = numbers[0];
         } else if (strcmp(keyword, "moves") == 0 || strcmp(keyword, "turns") == 0 || strcmp(keyword, "floats") == 0) {
-            Motion* motion = loaded->shape_count > 0 ? &loaded->shapes[loaded->shape_count - 1].motion : nullptr;
-            if (!motion) snprintf(message, sizeof(message), "'%s' must come after a shape", keyword);
+            if (!motion) snprintf(message, sizeof(message), "'%s' must come after a shape or a charge", keyword);
             else if (strcmp(keyword, "moves") == 0) {
                 motion->velocity = {numbers[0], numbers[1]};
                 motion->angular_frequency = numbers[2];
@@ -208,14 +208,19 @@ bool sceneFileLoad(Scene* scene, const char* path, MemoryArena* scratch, char* e
             }
         } else if (strcmp(keyword, "damping") == 0) {
             loaded->damping = numbers[0];
-        } else if (strcmp(keyword, "pulse") == 0 || strcmp(keyword, "beam") == 0) {
+        } else if (strcmp(keyword, "pulse") == 0 || strcmp(keyword, "beam") == 0 || strcmp(keyword, "charge") == 0) {
             const bool is_beam = strcmp(keyword, "beam") == 0;
-            if (loaded->pulse_count == MAX_PULSES) snprintf(message, sizeof(message), "there are more than %d pulses and beams", MAX_PULSES);
+            if (loaded->pulse_count == MAX_PULSES) snprintf(message, sizeof(message), "there are more than %d pulses, beams and charges", MAX_PULSES);
             else if (is_beam && !(numbers[5] > 0.0)) snprintf(message, sizeof(message), "a beam needs a positive frequency");
             else if (is_beam) sceneAddBeam(loaded, {numbers[0], numbers[1]}, numbers[2], numbers[3], numbers[4], numbers[5]);
             else sceneAddPulse(loaded, {numbers[0], numbers[1]}, numbers[2], numbers[3]);
             if (!message[0] && is_beam) loaded->pulses[loaded->pulse_count - 1].focus_distance = numbers[6];
-            if (!message[0]) repeater = &loaded->pulses[loaded->pulse_count - 1].repeater;
+            if (!message[0]) {
+                Pulse* pulse = &loaded->pulses[loaded->pulse_count - 1];
+                pulse->is_charge = strcmp(keyword, "charge") == 0;
+                repeater = &pulse->repeater;
+                motion = pulse->is_charge ? &pulse->motion : nullptr;
+            }
         } else if (strcmp(keyword, "repeat") == 0) {
             if (!repeater) snprintf(message, sizeof(message), "'repeat' must come after a pulse or a shape");
             else if (!(numbers[0] >= 1.0 && numbers[0] <= MAX_COPIES) || numbers[0] != floor(numbers[0])) snprintf(message, sizeof(message), "there can be from 1 to %d copies", MAX_COPIES);
@@ -281,6 +286,7 @@ bool sceneFileLoad(Scene* scene, const char* path, MemoryArena* scratch, char* e
             if (!message[0]) {
                 loaded->shapes[loaded->shape_count - 1].form = (ShapeForm)form;
                 repeater = &loaded->shapes[loaded->shape_count - 1].repeater;
+                motion = &loaded->shapes[loaded->shape_count - 1].motion;
             }
         }
     }
@@ -327,6 +333,30 @@ static void writeRepeater(FILE* file, const char* indentation, const Repeater* r
     }
 }
 
+static void writeMotion(FILE* file, const char* indentation, const Motion* motion) {
+    if (motion->velocity.x != 0.0 || motion->velocity.y != 0.0) {
+        fprintf(file, "%smoves", indentation);
+        writeNumber(file, motion->velocity.x);
+        writeNumber(file, motion->velocity.y);
+        if (motion->angular_frequency > 0.0) writeNumber(file, motion->angular_frequency);
+        fputc('\n', file);
+    }
+    if (motion->free_density > 0.0) {
+        fprintf(file, "%sfloats", indentation);
+        writeNumber(file, motion->free_density);
+        fputc('\n', file);
+    }
+    if (motion->angular_velocity != 0.0) {
+        fprintf(file, "%sturns", indentation);
+        writeNumber(file, motion->angular_velocity);
+        if (motion->center_offset.x != 0.0 || motion->center_offset.y != 0.0) {
+            writeNumber(file, motion->center_offset.x);
+            writeNumber(file, motion->center_offset.y);
+        }
+        fputc('\n', file);
+    }
+}
+
 bool sceneFileSave(const Scene* scene, const char* path, char* error, size_t error_size) {
     if (!sceneValidate(scene, error, error_size)) return false;
     for (int i = 0; i < scene->curve_count; i++) {
@@ -361,15 +391,16 @@ bool sceneFileSave(const Scene* scene, const char* path, char* error, size_t err
     fputs("\n# edges <left> <right> <bottom> <top>\nedges", file);
     for (int edge : scene->edge_conditions) fprintf(file, " %s", scene->boundary_conditions[edge].name);
     fputc('\n', file);
-    if (scene->pulse_count > 0) fputs("\n# pulse <x> <y> <radius> <height>\n# beam <x> <y> <radius> <height> <direction> <angular_frequency> [focus_distance]\n", file);
+    if (scene->pulse_count > 0) fputs("\n# pulse <x> <y> <radius> <height>\n# beam <x> <y> <radius> <height> <direction> <angular_frequency> [focus_distance]\n# charge <x> <y> <radius> <charge>\n", file);
     for (int i = 0; i < scene->pulse_count; i++) {
         const Pulse* pulse = &scene->pulses[i];
         const bool is_beam = pulse->angular_frequency > 0.0;
         const double values[7] = {pulse->center.x, pulse->center.y, pulse->radius, pulse->height, pulse->direction, pulse->angular_frequency, pulse->focus_distance};
-        fputs(is_beam ? "beam" : "pulse", file);
+        fputs(pulse->is_charge ? "charge" : is_beam ? "beam" : "pulse", file);
         for (int j = 0; j < (!is_beam ? 4 : pulse->focus_distance > 0.0 ? 7 : 6); j++) writeNumber(file, values[j]);
         fputc('\n', file);
         writeRepeater(file, "", &pulse->repeater);
+        writeMotion(file, "", &pulse->motion);
     }
     for (int i = 0; i < scene->shape_count; i++) {
         const Shape* shape = &scene->shapes[i];
@@ -390,28 +421,7 @@ bool sceneFileSave(const Scene* scene, const char* path, char* error, size_t err
             writeNumber(file, shape->rotation);
             fputc('\n', file);
         }
-        const Motion* motion = &shape->motion;
-        if (motion->velocity.x != 0.0 || motion->velocity.y != 0.0) {
-            fputs("    moves", file);
-            writeNumber(file, motion->velocity.x);
-            writeNumber(file, motion->velocity.y);
-            if (motion->angular_frequency > 0.0) writeNumber(file, motion->angular_frequency);
-            fputc('\n', file);
-        }
-        if (motion->free_density > 0.0) {
-            fputs("    floats", file);
-            writeNumber(file, motion->free_density);
-            fputc('\n', file);
-        }
-        if (motion->angular_velocity != 0.0) {
-            fputs("    turns", file);
-            writeNumber(file, motion->angular_velocity);
-            if (motion->center_offset.x != 0.0 || motion->center_offset.y != 0.0) {
-                writeNumber(file, motion->center_offset.x);
-                writeNumber(file, motion->center_offset.y);
-            }
-            fputc('\n', file);
-        }
+        writeMotion(file, "    ", &shape->motion);
         for (int j = 0; j < shape->curve_count; j++) {
             const Curve* curve = &scene->curves[shape->first_curve + j];
             const CurveFormat* format = &CURVE_FORMATS[curve->type];
