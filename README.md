@@ -71,7 +71,7 @@ useful for very big grids. To check that everything works:
 | `--no-pinning` | Let the system move the threads between cores |
 | `--help` | List the options and the scenes |
 
-The included scenes are `beats`, `brewster`, `crystal`, `ellipse`, `grating`, `heart`, `laser`, `lens`,
+The included scenes are `beats`, `brewster`, `crystal`, `ellipse`, `focus`, `grating`, `heart`, `laser`, `lens`,
 `obstacles`, `parabola` and `periodic`.
 
 ### Keys

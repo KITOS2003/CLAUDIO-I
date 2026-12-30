@@ -57,7 +57,7 @@ static void testInput(Interface* i, GLFWwindow*) {
     if (f == 144) s->damping = 0.5; CHORD(147, ImGuiKey_Q, false)
     if (f == 151) { expect(!i->should_quit && ImGui::IsPopupOpen("Unsaved changes", ImGuiPopupFlags_AnyPopup), "quitting with changes asks first"); }
     TAP(152, ImGuiKey_Escape) if (f == 156) expect(!i->should_quit && i->pending_action == FILE_ACTION_NONE && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup), "Esc cancels");
-    CHORD(157, ImGuiKey_O, false) if (f == 161) { expect(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup) && i->files->count == 11, "open dialog lists the scenes"); } TAP(162, ImGuiKey_Escape)
+    CHORD(157, ImGuiKey_O, false) if (f == 161) { expect(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup) && i->files->count == 12, "open dialog lists the scenes"); } TAP(162, ImGuiKey_Escape)
     if (f == 166) { memcpy(i->saved_scene, s, sizeof(Scene)); } TAP(167, ImGuiKey_N) if (f == 171) expect(strstr(i->path, "/scenes/") != nullptr, "N opens the next scene");
     if (f == 172) { i->settings.grid_size = 256; i->cells_per_vertex = 2; i->should_restart = true; } if (f == 176) expect(i->status.cells_per_side == 512, "the resolution can change while running");
     CHORD(178, ImGuiKey_N, false) if (f == 182) expect(s->shape_count == 0 && !i->path[0] && i->status.is_valid && i->is_editing, "new scene");
@@ -550,6 +550,13 @@ static void testInput15(Interface* i) {
         expect(i->has_flows && fabs(power + powerAcrossProfile(i)) <= 1e-9 * fabs(power), "a profile in the other direction measures the opposite");
         // The same in all the domain, up
         static float flows[2 * 128 * 128]; for (int k = 0; k < 128 * 128; k++) flows[2 * k + 1] = 3; const float* old = i->flows; i->flows = flows; i->profile_ends[0] = {0.5, 0.2}; i->profile_ends[1] = {-0.5, 0.7};
-        expect(fabs(powerAcrossProfile(i) + 3) < 1e-6, "power of a uniform flow"); i->flows = old; printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
+        expect(fabs(powerAcrossProfile(i) + 3) < 1e-6, "power of a uniform flow"); i->flows = old; i->has_profile = false; }
+    // the focus of a beam
+    Scene* s = i->scene; const Pulse beam = s->pulses[0]; const double max_focus = beamMaxFocusDistance(beam.radius, beam.angular_frequency / s->wave_speed); static double radius;
+    if (f == 98) { i->is_editing = true; i->guides_enabled = false; s->shape_count = s->curve_count = s->pulse_count = 0; sceneAddBeam(s, {-0.5, 0.0}, 0.2, 1.0, 0.0, 80.0); s->pulses[0].focus_distance = 0.4; i->selection = SELECTION_PULSE; i->selected_index = 0; }
+    DRAGFROM(102, -0.1, 0.0, 0.1, 0.1) if (f == 116) { expect(NEAR(beam.focus_distance, 0.6) && beam.direction == 0.0 && beam.center.x == -0.5 && i->status.is_valid && !i->status.error[0], "the focus of a beam can be dragged along its axis"); radius = beamFocusRadius(beam.radius, beam.focus_distance, 80.0 / s->wave_speed); expect(radius > 0 && radius < beam.radius, "it is narrower there"); }
+    DRAGFROM(118, 0.1, 0.0, 0.9, 0.0) if (f == 132) expect(max_focus < 1.3 && fabs(beam.focus_distance - max_focus) < 1e-9, "but not further than possible");
+    if (f == 133) s->pulses[0].focus_distance = 0.2;
+    DRAGFROM(136, -0.24, 0.0, -0.5, 0.2) if (f == 150) { expect(fabs(beam.direction - 90.0) < 1.0 && beam.focus_distance == 0.2, "the arrow can be dragged with the focus next to it"); printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
     if (f == 84) { expect(i->probe_count == 1 && NEAR(i->probes[0].x, 0.4) && NEAR(i->probes[0].y, 0.5) && i->settings.top_down_view.center_x == 0, "the first probe can be dragged while it is placed"); }
 }

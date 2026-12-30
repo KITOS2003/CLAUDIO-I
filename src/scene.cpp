@@ -222,6 +222,10 @@ bool sceneValidate(const Scene* scene, char* error, size_t error_size) {
             snprintf(error, error_size, "beam %d needs a positive frequency", i + 1);
             return false;
         }
+        if (!(pulse->focus_distance >= 0.0 && isfinite(pulse->focus_distance))) {
+            snprintf(error, error_size, "the focus of beam %d must be in front of it", i + 1);
+            return false;
+        }
         if (pulse->radius > 0.0 && isfinite(pulse->radius) && isfinite(pulse->height) && isfinite(pulse->center.x) && isfinite(pulse->center.y)) continue;
         snprintf(error, error_size, "pulse %d needs a positive radius", i + 1);
         return false;
@@ -625,7 +629,7 @@ int shapeNextCurve(const Shape* shape, int curve_index) {
 
 void sceneAddPulse(Scene* scene, Vector2 center, double radius, double height) {
     if (scene->pulse_count == MAX_PULSES) fatalError("the scene has too many pulses");
-    scene->pulses[scene->pulse_count++] = {center, radius, height, {{0.0, 0.0}, 1}, 0.0, 0.0};
+    scene->pulses[scene->pulse_count++] = {center, radius, height, {{0.0, 0.0}, 1}, 0.0, 0.0, 0.0};
 }
 
 void sceneAddBeam(Scene* scene, Vector2 center, double radius, double height, double direction, double angular_frequency) {
@@ -633,6 +637,17 @@ void sceneAddBeam(Scene* scene, Vector2 center, double radius, double height, do
     Pulse* pulse = &scene->pulses[scene->pulse_count - 1];
     pulse->direction = direction;
     pulse->angular_frequency = angular_frequency;
+}
+
+double beamMaxFocusDistance(double radius, double wave_number) {
+    return 0.25 * wave_number * radius * radius;
+}
+
+double beamFocusRadius(double radius, double focus_distance, double wave_number) {
+    // Of the two Gaussian beams with this radius at this distance of the focus, the one that converges more
+    const double distance = fmin(focus_distance, beamMaxFocusDistance(radius, wave_number)), spread = 2.0 * distance / wave_number;
+    const double square = radius * radius;
+    return sqrt(2.0 * spread * spread / (square + sqrt(fmax(square * square - 4.0 * spread * spread, 0.0))));
 }
 
 void sceneFreeForm(Scene* scene, int shape_index) {
@@ -752,6 +767,7 @@ void sceneRotateAndScaleItems(Scene* scene, SceneItems items, Vector2 center, do
         double x = pulse->center.x - center.x, y = pulse->center.y - center.y;
         pulse->center = {center.x + c * x - d * y, center.y + d * x + c * y};
         pulse->radius *= scale;
+        pulse->focus_distance *= scale;
         if (pulse->angular_frequency > 0.0 && rotation != 0.0) pulse->direction = remainder(pulse->direction + rotation, 360.0);
         Vector2* const steps[2] = {&pulse->repeater.step, &pulse->repeater.row_step};
         for (Vector2* step : steps) *step = {c * step->x - d * step->y, d * step->x + c * step->y};

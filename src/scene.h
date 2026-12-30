@@ -127,6 +127,7 @@ struct Pulse {
     Repeater repeater;
     double angular_frequency; // 0 if it is not a beam
     double direction;         // of a beam, in degrees
+    double focus_distance;    // from the center to where the beam is narrowest. 0 if it is there, without converging
 };
 
 enum DomainEdge { EDGE_LEFT, EDGE_RIGHT, EDGE_BOTTOM, EDGE_TOP };
@@ -187,6 +188,10 @@ void sceneAddBiconvex(Scene* scene, ShapeType type, int boundary_condition, Bico
 void sceneAddGrating(Scene* scene, ShapeType type, int boundary_condition, Grating grating);
 void sceneAddPulse(Scene* scene, Vector2 center, double radius, double height);
 void sceneAddBeam(Scene* scene, Vector2 center, double radius, double height, double direction, double angular_frequency);
+// Diffraction doesn't let a beam converge further than this
+double beamMaxFocusDistance(double radius, double wave_number);
+// Radius of a converging beam at its focus. Further distances than the maximum count as it.
+double beamFocusRadius(double radius, double focus_distance, double wave_number);
 
 // Editing. Indices of curves are relative to their shape. Adding or removing
 // curves makes the form of the shape free.

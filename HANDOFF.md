@@ -32,7 +32,6 @@ in it. Nothing has been pushed: there is no remote yet, the user will push it to
      references, equal distances), what happens when dragging something that is linked (break it, or
      move only in what is left free), what to do with cycles and with deleted references, and
      how links are created, shown and removed
-2. Choosing the distance where a beam is focused (thirteenth round)
 
 Ideas proposed, the user has not answered: removing single copies of a repeater (defects and
 waveguides in crystals), and cutting a pattern with an outline.
@@ -173,8 +172,12 @@ Thirteenth round, in the branch `laser-beam` (it starts from `lens-slope-jump`):
   (`beam_runs` in `simulation.h`). Its Fourier transform says what it sends in each direction: a
   Gaussian profile forwards and 3e-5 or less backwards. Other waves go through it
 - Checked with the exact integral of plane waves, phase included: second order, also in a lens
-- The radius is where it is narrowest, at the source
-- TODO, asked for by the user but left for later: choosing the distance where the beam is focused
+- The radius is the one at the source, where it is narrowest unless it converges
+- `focus_distance` (last value of `beam` in the files, optional) makes it converge like after a lens. The curvature of
+  the wavefronts is chosen so that the narrowest place is at that distance: within 2% in most beams, up
+  to 8% to 14% nearer when it is few wavelengths wide or close to the limit. That limit is k R^2 / 4, further
+  distances count as it. In a lens it uses the wavelength of the lens, but the drawing in the editor the one
+  outside. Its focus is a point for the alignments, like the one of mirrors. Example: `scenes/focus.scene`
 - The arrow of a repeated beam can't be dragged, its direction is in the panel
 - `scenes/laser.scene` is an example: total reflection inside of a prism
 
@@ -320,7 +323,7 @@ Results must be identical with any number of threads; the tests check it.
 
 ## Check scripts, in `tools`
 
-- `editor_checks.sh`: the editor with scripted mouse and keyboard, 308 checks
+- `editor_checks.sh`: the editor with scripted mouse and keyboard, 312 checks
 - `screenshot.sh NAME [options]`: image of the window with the interface
 - `frame_times.sh [COMMIT]`: time of each part of a frame at 1024 and 2048, 2D and 3D
 - `compare_images.sh COMMIT`: same moments drawn by a commit and by the current source

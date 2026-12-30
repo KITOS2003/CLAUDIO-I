@@ -155,7 +155,8 @@ static const int NEW_SLITS = 3; // of a new grating
 
 // Of the arrow that shows where a beam goes, from the center of any of its copies
 static Vector2 beamArrowTip(const Pulse* pulse, Vector2 center) {
-    const double angle = pulse->direction * M_PI / 180.0, length = 0.2;
+    // Always away from the focus, both can be dragged
+    const double angle = pulse->direction * M_PI / 180.0, length = pulse->focus_distance > 0.0 && pulse->focus_distance < 0.26 ? pulse->focus_distance + 0.06 : 0.2;
     return {center.x + length * cos(angle), center.y + length * sin(angle)};
 }
 
@@ -1195,7 +1196,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             ImGui::SeparatorText(is_beam ? "Selected beam" : "Selected pulse");
             pointSlider("Center", &pulse->center.x);
             numberSlider("Radius", &pulse->radius, 0.005, 0.5, 0.005, 5.0, "%.4g");
-            if (is_beam) ImGui::SetItemTooltip("Where it is narrowest. The narrower it is, the more it spreads");
+            if (is_beam) ImGui::SetItemTooltip("At its center. The narrower it is, the more it spreads");
             numberSlider("Height", &pulse->height, -2.0, 2.0, -100.0, 100.0, "%.3g");
             if (is_beam) {
                 numberSlider("Direction##beam", &pulse->direction, -180.0, 180.0, -360.0, 360.0, "%.4g deg");
@@ -1205,7 +1206,16 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 numberSlider("Frequency##beam", &pulse->angular_frequency, 10.0, 300.0, 1e-3, 1e6, "%.4g", ImGuiSliderFlags_Logarithmic);
                 ImGui::SetItemTooltip("Angular frequency, like the one of the boundaries");
                 const double sine = wavelength / (M_PI * pulse->radius), cells = 0.5 * wavelength * interface->status.cells_per_side;
-                if (sine < 0.5) ImGui::TextDisabled("Spreads %.1f deg to each side", atan(sine) * 180.0 / M_PI);
+                const double wave_number = 2.0 * M_PI / wavelength, max_focus = beamMaxFocusDistance(pulse->radius, wave_number);
+                bool converges = pulse->focus_distance > 0.0;
+                if (ImGui::Checkbox("Converges", &converges)) pulse->focus_distance = converges ? fmin(0.6, 0.7 * max_focus) : 0.0;
+                ImGui::SetItemTooltip("Like after a lens, until it is narrowest at some distance");
+                if (converges) {
+                    numberSlider("Focus distance", &pulse->focus_distance, 0.05, 2.0, 0.01, 100.0, "%.4g");
+                    ImGui::SetItemTooltip("From its center to where it is narrowest. In the view, drag the circle on its axis");
+                    ImGui::TextDisabled("Radius at the focus: %.3g", beamFocusRadius(pulse->radius, pulse->focus_distance, wave_number));
+                    if (pulse->focus_distance > max_focus) ImGui::TextDisabled("It can't converge further than %.3g.\nA wider beam or shorter waves can", max_focus);
+                } else if (sine < 0.5) ImGui::TextDisabled("Spreads %.1f deg to each side", atan(sine) * 180.0 / M_PI);
                 else ImGui::TextDisabled("Too narrow for its wavelength to be a beam");
                 if (interface->status.cells_per_side > 0 && cells < 8.0) ImGui::TextDisabled("Only %.1f cells per wavelength", cells);
             }
@@ -1707,6 +1717,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             const double angle = pulse->angular_frequency > 0.0 ? (pulse->direction + 90.0) * M_PI / 180.0 : 0.0;
             handles[handle_count++] = {0, 1, {pulse->center.x + pulse->radius * cos(angle), pulse->center.y + pulse->radius * sin(angle)}, true};
             handles[handle_count++] = {0, 0, pulse->center, false};
+            if (pulse->angular_frequency > 0.0 && pulse->focus_distance > 0.0) handles[handle_count++] = {0, 2, alignmentFrame(scene, selectedItems(interface), 0).points[1], true};
         } else if (interface->is_editing && interface->selection == SELECTION_SHAPE) {
             const Shape* shape = &scene->shapes[interface->selected_index];
             if (shape->form == FORM_RECTANGLE) {
@@ -2242,7 +2253,13 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             if (interface->selection == SELECTION_PULSE) {
                 Pulse* pulse = &scene->pulses[interface->selected_index];
                 if (point == 0) pulse->center = target;
-                else pulse->radius = fmax(hypot(target.x - pulse->center.x, target.y - pulse->center.y), 0.005);
+                else if (point == 2) {
+                    const double angle = pulse->direction * M_PI / 180.0;
+                    double distance = (mouse.x - pulse->center.x) * cos(angle) + (mouse.y - pulse->center.y) * sin(angle);
+                    if (snaps) distance = round(distance / snap_step) * snap_step;
+                    pulse->focus_distance = fmin(fmax(distance, 0.05), fmax(beamMaxFocusDistance(pulse->radius, pulse->angular_frequency / scene->wave_speed), 0.05));
+                    snprintf(drag_label, sizeof(drag_label), "focus at %.3f", pulse->focus_distance);
+                } else pulse->radius = fmax(hypot(target.x - pulse->center.x, target.y - pulse->center.y), 0.005);
             } else if (scene->shapes[interface->selected_index].form == FORM_CIRCLE) {
                 double* p = scene->curves[scene->shapes[interface->selected_index].first_curve].parameters;
                 if (point == 0) {
@@ -2660,6 +2677,18 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                         const float x = (float)cos(pulse->direction * M_PI / 180.0), y = -(float)sin(pulse->direction * M_PI / 180.0), half = (float)pulse->radius * pixels_per_unit;
                         draw_list->AddLine(ImVec2(position.x - y * half, position.y + x * half), ImVec2(position.x + y * half, position.y - x * half), color, thickness);
                         draw_list->AddLine(position, end, color, thickness);
+                        if (pulse->focus_distance > 0.0) {
+                            // Its sides, until as far after the focus
+                            const double wave_number = pulse->angular_frequency / scene->wave_speed, distance = fmin(pulse->focus_distance, beamMaxFocusDistance(pulse->radius, wave_number));
+                            const double focus_radius = beamFocusRadius(pulse->radius, distance, wave_number), length = 0.5 * wave_number * focus_radius * focus_radius;
+                            for (int side = -1; side <= 1; side += 2) {
+                                for (int j = 0; j <= 32; j++) {
+                                    const double along = distance * j / 16.0, across = side * focus_radius * sqrt(1.0 + pow((along - distance) / length, 2.0));
+                                    draw_list->PathLineTo(ImVec2(position.x + (float)(along * x - across * y) * pixels_per_unit, position.y + (float)(along * y + across * x) * pixels_per_unit));
+                                }
+                                draw_list->PathStroke(color, 1.0f);
+                            }
+                        }
                         draw_list->AddTriangleFilled(end, ImVec2(end.x - 12.0f * x - 6.0f * y, end.y - 12.0f * y + 6.0f * x), ImVec2(end.x - 12.0f * x + 6.0f * y, end.y - 12.0f * y - 6.0f * x), color);
                     } else {
                         draw_list->AddCircle(position, (float)pulse->radius * pixels_per_unit, color, 0, thickness);

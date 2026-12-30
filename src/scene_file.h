@@ -10,7 +10,7 @@
 //   boundary <name> dirichlet|neumann|absorbing|periodic [offset amplitude angular_frequency phase]
 //   edges <left> <right> <bottom> <top>                  names of boundaries
 //   pulse <x> <y> <radius> <height>
-//   beam <x> <y> <radius> <height> <direction> <angular_frequency>   see Pulse in scene.h
+//   beam <x> <y> <radius> <height> <direction> <angular_frequency> [focus_distance]   see Pulse in scene.h
 //   repeat <copies> <step_x> <step_y>                    of the previous pulse, beam or shape
 //   rows grid|triangular|honeycomb|kagome <rows> <step_x> <step_y>   after "repeat", that is each row of it. See Repeater in scene.h
 //   disorder <fraction> <seed>                           after "repeat"

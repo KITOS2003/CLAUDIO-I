@@ -30,6 +30,11 @@ AlignmentFrame alignmentFrame(const Scene* scene, SceneItems items, int copy) {
             frame.axes[0] = pulse->direction;
             frame.axis_count = 1;
             frame.is_mirror = true;
+            if (pulse->focus_distance > 0.0) {
+                const double angle = pulse->direction / DEGREES_PER_RADIAN;
+                frame.points[1] = {pulse->center.x + pulse->focus_distance * cos(angle), pulse->center.y + pulse->focus_distance * sin(angle)};
+                frame.point_count = 2;
+            }
         }
     } else if (shape && shape->form == FORM_RECTANGLE) {
         Rectangle rectangle = sceneGetRectangle(scene, shape_index);

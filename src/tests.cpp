@@ -268,12 +268,27 @@ int main() {
     }
 
     // Beams, compared with their decomposition in plane waves of all the directions. The
-    // second one is inside of a lens, with other speed and a slope jump
-    for (int medium = 0; medium < 2; medium++) {
+    // second one is inside of a lens, with other speed and a slope jump. The third one converges
+    for (int medium = 0; medium < 3; medium++) {
         printf("%s", medium == 0 ? "\nbeams\n" : "");
-        const double speed = medium == 0 ? 1.0 : 0.5, wavelength = 0.2, k = 2.0 * M_PI / wavelength, radius = 0.2, height = 1.3, direction = 30.0;
+        const double speed = medium == 1 ? 0.5 : 1.0, wavelength = 0.2, k = 2.0 * M_PI / wavelength, radius = medium == 2 ? 0.28 : 0.2, height = 1.3, direction = 30.0;
         const double end_time = 1.9 / speed, c = cos(direction * M_PI / 180.0), s = sin(direction * M_PI / 180.0);
         const Vector2 center = {-0.5, -0.3};
+        // What the source sends in each direction, without the length of the source: the Fourier transform of its width
+        const int wave_count = 80, point_count = 400;
+        const double focus_distance = 0.55, focus_radius = beamFocusRadius(radius, focus_distance, k), front_radius = focus_distance * (1.0 + pow(0.5 * k * focus_radius * focus_radius / focus_distance, 2.0));
+        double sent[wave_count][2];
+        for (int i = 0; i < wave_count; i++) {
+            const double q = k * 0.9 * (2.0 * (i + 0.5) / wave_count - 1.0);
+            sent[i][0] = medium == 2 ? 0.0 : radius / (2.0 * sqrt(M_PI)) * exp(-0.25 * q * q * radius * radius);
+            sent[i][1] = 0.0;
+            for (int j = 0; j < point_count && medium == 2; j++) {
+                const double y = radius * 4.0 * (2.0 * (j + 0.5) / point_count - 1.0), advance = k * (hypot(front_radius, y) - front_radius);
+                const double weight = exp(-y * y / (radius * radius)) * cos(q * y) * 8.0 * radius / point_count / (2.0 * M_PI);
+                sent[i][0] += weight * cos(advance);
+                sent[i][1] += weight * sin(advance);
+            }
+        }
         double first_error = 0.0, previous_error = 0.0;
         for (int n = 64; n <= max_cells; n *= 2) {
             arena.used = arena_start;
@@ -284,6 +299,7 @@ int main() {
                 scene->shapes[0].slope_ratio = 3.0;
             }
             sceneAddBeam(scene, center, radius, height, direction, k * speed);
+            if (medium == 2) scene->pulses[0].focus_distance = focus_distance;
             if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
             const int step_count = (int)ceil(end_time / simulation->time_step);
             simulationAdvance(simulation, pool, core_count, end_time / step_count, step_count, INFINITY);
@@ -296,18 +312,18 @@ int main() {
                     if (along < -0.5) max_behind = fmax(max_behind, fabs(u) / height);
                     if (along < 0.6 || along > 1.0 || fabs(across) > 0.3) continue;
                     double exact = 0.0;
-                    const int wave_count = 80;
                     for (int i = 0; i < wave_count; i++) {
                         const double q = k * 0.9 * (2.0 * (i + 0.5) / wave_count - 1.0), p = sqrt(k * k - q * q), step = 1.8 * k / wave_count;
-                        const double amplitude = radius / (2.0 * sqrt(M_PI)) * exp(-0.25 * q * q * radius * radius) * k / p * exp(-0.5 * pow((p - k) * 0.4 * wavelength, 2.0));
-                        exact += height * step * amplitude * sin(k * speed * end_time - p * along - q * across);
+                        const double amplitude = k / p * exp(-0.5 * pow((p - k) * 0.4 * wavelength, 2.0));
+                        const double phase = k * speed * end_time - p * along - q * across;
+                        exact += height * step * amplitude * (sent[i][0] * sin(phase) + sent[i][1] * cos(phase));
                     }
                     square_sum += (u - exact) * (u - exact) / (height * height);
                     count++;
                 }
             }
             const double rms_error = sqrt(square_sum / count);
-            printf("%-36s %6d %11.3e %6.2f   behind %.1e\n", n > 64 ? "" : medium == 0 ? "oblique beam" : "inside of a lens", n, rms_error, n == 64 ? 0.0 : log2(previous_error / rms_error), max_behind);
+            printf("%-36s %6d %11.3e %6.2f   behind %.1e\n", n > 64 ? "" : medium == 0 ? "oblique beam" : medium == 1 ? "inside of a lens" : "converging", n, rms_error, n == 64 ? 0.0 : log2(previous_error / rms_error), max_behind);
             if (n == 64) first_error = rms_error;
             previous_error = rms_error;
             check(max_behind < 2e-3, "a beam goes backwards");
@@ -444,7 +460,8 @@ int main() {
             {"boundary p periodic\nedges p p p p\nshape obstacle\nellipse p 0 0 1 1 0\n", "only allowed at the edges"},
             {"boundary a neumann\nedges a a a a\npulse 0 0 0 1\n", "positive radius"},
             {"beam 0 0 0.1 1 0 0\n", "positive frequency"},
-            {"beam 0 0 0.1 1 0\n", "'beam' needs 6 values"},
+            {"beam 0 0 0.1 1 0\n", "'beam' needs 6 or 7 values"},
+            {"boundary a neumann\nedges a a a a\nbeam 0 0 0.1 1 0 9 -1\n", "in front of it"},
             {"repeat 3 1 0\n", "must come after"},
             {"boundary a neumann\nedges a a a a\npulse 0 0 1 1\nrows grid 3 0 1\n", "after a 'repeat'"},
             {"boundary a neumann\nedges a a a a\npulse 0 0 1 1\nrepeat 3 1 0\nrows round 3 0 1\n", "'round' is not a pattern"},

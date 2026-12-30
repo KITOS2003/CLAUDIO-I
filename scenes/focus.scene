@@ -1,0 +1,14 @@
+# A wide beam that converges to a focus and opens again. The average amplitude and the
+# arrows of the energy flow show it best.
+
+wave_speed 1
+damping 0
+
+# boundary <name> <type> [offset amplitude angular_frequency phase]
+boundary absorbing absorbing
+
+# edges <left> <right> <bottom> <top>
+edges absorbing absorbing absorbing absorbing
+
+# beam <x> <y> <radius> <height> <direction> <angular_frequency> [focus_distance]
+beam -0.85 0 0.3 0.6 0 78.5398163397448 0.85

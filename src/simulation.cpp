@@ -943,6 +943,14 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
                     const double wave_number = pulse->angular_frequency / wave_speed, length = BEAM_SOURCE_LENGTH * 2.0 * M_PI / wave_number;
                     // A layer that pushes with the phase of the wave makes it grow until this height
                     const double strength = pulse->height * 2.0 * wave_number * wave_speed * wave_speed / (length * sqrt(2.0 * M_PI));
+                    // To converge, the sides are ahead of the center: the wavefronts are circles with this radius,
+                    // a bit bigger than the distance because a beam is narrowest before the center of its circles
+                    double front_radius = 0.0;
+                    if (pulse->focus_distance > 0.0) {
+                        const double distance = fmin(pulse->focus_distance, beamMaxFocusDistance(pulse->radius, wave_number));
+                        const double focus_radius = beamFocusRadius(pulse->radius, distance, wave_number), spread = 0.5 * wave_number * focus_radius * focus_radius / distance;
+                        front_radius = distance * (1.0 + spread * spread);
+                    }
                     // The exponent is a dx^2 + 2 b dx dy + d dy^2, and it is ignored where it is bigger than this
                     const double max_exponent = 18.0;
                     const double p = 0.5 / (length * length), q = 1.0 / (pulse->radius * pulse->radius);
@@ -962,7 +970,9 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
                             simulation->beam_runs[run_count] = {simulationCell(simulation, first, row - 1), last - first + 1, i, (int)value_count};
                             for (int column = first; column <= last; column++) {
                                 const double dx = -1.0 + (column + 0.5) * simulation->cell_size - center_x;
-                                const double phase = wave_number * (c * dx + s * dy);
+                                const double across = c * dy - s * dx;
+                                const double delay = front_radius > 0.0 ? hypot(front_radius, across) - front_radius : 0.0;
+                                const double phase = wave_number * (c * dx + s * dy - delay);
                                 const double value = simulation->has_fluid[simulationCell(simulation, column, row - 1)] ? strength * exp(-(a * dx * dx + 2.0 * b * dx * dy + d * dy * dy)) : 0.0;
                                 Real* values = simulation->beam_values + value_count + 2 * (size_t)(column - first);
                                 values[0] = value * cos(phase);

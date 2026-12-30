@@ -112,7 +112,8 @@ bool sceneFileLoad(Scene* scene, const char* path, MemoryArena* scratch, char* e
             min_numbers = max_numbers = 4;
         } else if (strcmp(keyword, "beam") == 0) {
             first_number = 1;
-            min_numbers = max_numbers = 6;
+            min_numbers = 6;
+            max_numbers = 7;
         } else if (strcmp(keyword, "boundary") == 0) {
             first_number = 3;
             max_numbers = 4;
@@ -190,6 +191,7 @@ bool sceneFileLoad(Scene* scene, const char* path, MemoryArena* scratch, char* e
             else if (is_beam && !(numbers[5] > 0.0)) snprintf(message, sizeof(message), "a beam needs a positive frequency");
             else if (is_beam) sceneAddBeam(loaded, {numbers[0], numbers[1]}, numbers[2], numbers[3], numbers[4], numbers[5]);
             else sceneAddPulse(loaded, {numbers[0], numbers[1]}, numbers[2], numbers[3]);
+            if (!message[0] && is_beam) loaded->pulses[loaded->pulse_count - 1].focus_distance = numbers[6];
             if (!message[0]) repeater = &loaded->pulses[loaded->pulse_count - 1].repeater;
         } else if (strcmp(keyword, "repeat") == 0) {
             if (!repeater) snprintf(message, sizeof(message), "'repeat' must come after a pulse or a shape");
@@ -336,13 +338,13 @@ bool sceneFileSave(const Scene* scene, const char* path, char* error, size_t err
     fputs("\n# edges <left> <right> <bottom> <top>\nedges", file);
     for (int edge : scene->edge_conditions) fprintf(file, " %s", scene->boundary_conditions[edge].name);
     fputc('\n', file);
-    if (scene->pulse_count > 0) fputs("\n# pulse <x> <y> <radius> <height>\n# beam <x> <y> <radius> <height> <direction> <angular_frequency>\n", file);
+    if (scene->pulse_count > 0) fputs("\n# pulse <x> <y> <radius> <height>\n# beam <x> <y> <radius> <height> <direction> <angular_frequency> [focus_distance]\n", file);
     for (int i = 0; i < scene->pulse_count; i++) {
         const Pulse* pulse = &scene->pulses[i];
         const bool is_beam = pulse->angular_frequency > 0.0;
-        const double values[6] = {pulse->center.x, pulse->center.y, pulse->radius, pulse->height, pulse->direction, pulse->angular_frequency};
+        const double values[7] = {pulse->center.x, pulse->center.y, pulse->radius, pulse->height, pulse->direction, pulse->angular_frequency, pulse->focus_distance};
         fputs(is_beam ? "beam" : "pulse", file);
-        for (int j = 0; j < (is_beam ? 6 : 4); j++) writeNumber(file, values[j]);
+        for (int j = 0; j < (!is_beam ? 4 : pulse->focus_distance > 0.0 ? 7 : 6); j++) writeNumber(file, values[j]);
         fputc('\n', file);
         writeRepeater(file, "", &pulse->repeater);
     }
