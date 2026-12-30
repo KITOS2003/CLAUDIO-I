@@ -215,17 +215,18 @@ starting a step that doesn't fit was proposed and the user said no for now.
 
 Tried and rejected: sharing vertices between triangles with indices (slower).
 
-ms per step without graphics, 8 threads, median of 5. Nested is Runge-Kutta 4 without sums of
-the slopes, and the last column is the current version. Both are explained in `src/simulation.cpp`:
+ms per step without graphics, 8 threads, obstacles scene, medians. Nested is Runge-Kutta 4 without
+sums of the slopes, explained in `src/simulation.cpp` like the passes of two steps. The last column
+is the current version, with better bands and the end of each run of cells done with a whole vector.
+It was measured apart: the version before it took 0.463 at 1024 and 1.68 at 2048 that time
 
-| Cells | Original | Nested | With passes of two steps |
-|---|---|---|---|
-| 256 | 0.0344 | 0.0286 | 0.0266 (one step) |
-| 512 | 0.1165 | 0.0905 | 0.0899 (one step) |
-| 768 | - | 0.291 | 0.226 |
-| 1024 | 0.853 | 0.830 | 0.488 |
-| 2048 | 3.23 | 3.10 | 1.75 |
-| 4096 | 11.63 | 11.05 | 7.30 |
+| Cells | Original | Nested | With passes of two steps | Now |
+|---|---|---|---|---|
+| 256 | 0.0344 | 0.0286 | 0.0266 (one step) | 0.0244 |
+| 512 | 0.1165 | 0.0905 | 0.0899 (one step) | 0.0817 |
+| 1024 | 0.853 | 0.830 | 0.488 | 0.419 |
+| 2048 | 3.23 | 3.10 | 1.75 | 1.57 |
+| 4096 | 11.63 | 11.05 | 7.30 | 7.11 |
 
 - Two steps per pass from about 760 cells here, when the fields don't fit in the cache
   (`steps_per_pass`). They are bit by bit the same as one at a time
@@ -237,7 +238,12 @@ the slopes, and the last column is the current version. Both are explained in `s
 - Measured limits: about 2.8 GHz with all the cores and 25 GB/s reading and writing. One step per
   pass can't take less than 0.66 ms at 1024 and 2.6 at 2048
 - Three steps per pass, in a prototype: 8% less at 1024 and 4096, 5% more at 2048. Not done
-- No measurable gain: fused multiply-add, streaming 32 bytes at a time, other costs to divide the bands
+- Bands are divided by the span of each row, from its first to its last cell with fluid: solid cells
+  between others take almost as long as them. Counting only the fluid, threads took from 644 to
+  913 us per pass at 1024
+- The vector loops alone, in a synthetic copy, take 0.050 ms at 512 and 0.011 at 256
+- No measurable gain: fused multiply-add, streaming 32 bytes at a time, aligned rows, narrower
+  blocks of columns that fit in the L1. Differences under 5% need more than 10 alternated runs
 
 ## Where things are
 

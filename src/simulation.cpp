@@ -860,7 +860,6 @@ struct AdvanceTask {
 // What a thread needs to compute any row of any stage of a step
 struct StepContext {
     const Simulation* simulation;
-    double time_step;
     SimulationFields start, result;
     bool is_streaming;
     int stage_count; // of the pass
@@ -868,7 +867,10 @@ struct StepContext {
     double boundary_values[MAX_STAGES][MAX_BOUNDARY_CONDITIONS];
     Real beam_factors[MAX_STAGES][MAX_PULSES][2]; // of the two values of each cell
 
-    Real* ring_rows;
+    // The same in every row, for each stage
+    Real steps[MAX_STAGES], step_dampings[MAX_STAGES];
+    Real* ring_rows[MAX_STAGES][2]; // of its input, for each field
+    int ring_row_masks[MAX_STAGES];
     Real* result_rows; // a row of each field, when streaming
     Real* block_edges; // of row 0, the band and the rows around it have their own
 };
@@ -883,18 +885,19 @@ static inline Real* stageInputRow(const StepContext* context, int stage, int fie
         if (simulation->is_periodic[1]) row = row < 1 ? row + n : row > n ? row - n : row;
         return (field == 0 ? context->start.displacement : context->start.velocity) + row * simulation->stride;
     }
-    const int buffer = (stage - 1) * 2 + field;
     // Out of the domain there are only zeros
     if (!simulation->is_periodic[1] && (row < 1 || row > n)) return context->start.displacement;
-    const int ring_rows = stage % 4 == 0 ? START_RING_ROWS : RING_ROWS;
-    return context->ring_rows + (buffer * START_RING_ROWS + (row & (ring_rows - 1))) * simulation->row_buffer_stride;
+    return context->ring_rows[stage][field] + (row & context->ring_row_masks[stage]) * simulation->row_buffer_stride;
 }
+
+// Not aligned. Without AVX2 the compiler uses two smaller ones
+typedef Real RealVector __attribute__((vector_size(32), aligned(sizeof(Real)), may_alias));
+static const int VECTOR_CELLS = sizeof(RealVector) / sizeof(Real);
 
 static inline __attribute__((always_inline)) void computeStageRow(const StepContext* context, int stage, int row, int first_column, int last_column) {
     const Simulation* simulation = context->simulation;
     const int n = simulation->cells_per_side;
-    const double step_fractions[4] = {1.0 / 4.0, 1.0 / 3.0, 1.0 / 2.0, 1.0};
-    const Real step = step_fractions[stage % 4] * context->time_step;
+    const Real step = context->steps[stage], step_damping = context->step_dampings[stage];
 
     // All of these are indexed by the column, starting at 1
     const Real* u = stageInputRow(context, stage, 0, row);
@@ -924,28 +927,38 @@ static inline __attribute__((always_inline)) void computeStageRow(const StepCont
         }
     }
 
-    const Real step_damping = step * (Real)simulation->damping;
     for (int run = simulation->row_first_run[grid_row]; run < simulation->row_first_run[grid_row + 1]; run++) {
         const Real step_coefficient = step * simulation->regular_runs[run].coefficient;
         const int run_start = simulation->regular_runs[run].first_cell - first_cell;
         const int run_end = run_start + simulation->regular_runs[run].cell_count;
         const int first = run_start > first_column ? run_start : first_column;
         const int last = run_end < last_column + 1 ? run_end : last_column + 1;
-        // The first stage starts from its own input, so it reads less. The compiler needs
-        // to know that what is written never overlaps what is read (ivdep), or it does
-        // one cell at a time.
-        #define REGULAR_CELLS(start_u, start_v)                                                                                         \
-            _Pragma("GCC ivdep")                                                                                                        \
-            for (int i = first; i < last; i++) {                                                                                        \
-                const Real center_u = u[i], center_v = v[i];                                                                            \
-                next_u[i] = start_u + step * center_v;                                                                                  \
-                next_v[i] = start_v + (step_coefficient * (u[i - 1] + u[i + 1] + below[i] + above[i] - (Real)4 * center_u) - step_damping * center_v); \
+        // Type is a vector or a single number. The first stage starts from its own input,
+        // so it reads less.
+        #define REGULAR_CELLS(Type, start_u, start_v)                                                                                       \
+            {                                                                                                                               \
+                const Type center_u = *(const Type*)(u + i), center_v = *(const Type*)(v + i);                                              \
+                const Type neighbors = *(const Type*)(u + i - 1) + *(const Type*)(u + i + 1) + *(const Type*)(below + i) + *(const Type*)(above + i); \
+                *(Type*)(next_u + i) = start_u + step * center_v;                                                                           \
+                *(Type*)(next_v + i) = start_v + (step_coefficient * (neighbors - (Real)4 * center_u) - step_damping * center_v);           \
+            }
+        // The last cells of a run are done with a whole vector too, that repeats some of
+        // the previous ones. Most of the runs of small grids are short.
+        #define REGULAR_RUN(start_u_vector, start_v_vector, start_u_cell, start_v_cell)      \
+            if (last - first >= VECTOR_CELLS) {                                              \
+                int i = first;                                                               \
+                for (; i < last - VECTOR_CELLS; i += VECTOR_CELLS) REGULAR_CELLS(RealVector, start_u_vector, start_v_vector) \
+                i = last - VECTOR_CELLS;                                                     \
+                REGULAR_CELLS(RealVector, start_u_vector, start_v_vector)                    \
+            } else {                                                                         \
+                for (int i = first; i < last; i++) REGULAR_CELLS(Real, start_u_cell, start_v_cell) \
             }
         if (stage % 4 == 0) {
-            REGULAR_CELLS(center_u, center_v)
+            REGULAR_RUN(center_u, center_v, center_u, center_v)
         } else {
-            REGULAR_CELLS(start_u[i], start_v[i])
+            REGULAR_RUN(*(const RealVector*)(start_u + i), *(const RealVector*)(start_v + i), start_u[i], start_v[i])
         }
+        #undef REGULAR_RUN
         #undef REGULAR_CELLS
     }
     for (int j = simulation->row_first_irregular[grid_row]; j < simulation->row_first_irregular[grid_row + 1]; j++) {
@@ -1039,13 +1052,20 @@ static void advanceTask(ThreadPool* pool, int thread_index, int, void* data) {
     // Every thread has its own context, and all of them swap the fields in the same way
     StepContext context;
     context.simulation = simulation;
-    context.time_step = time_step;
     context.is_streaming = task->is_streaming;
     context.start = simulation->fields;
     context.result = simulation->next_fields;
     {
         const size_t rows_size = BUFFERED_STAGES * 2 * START_RING_ROWS * simulation->row_buffer_stride;
-        context.ring_rows = simulation->thread_rows + thread_index * rows_size;
+        const double step_fractions[4] = {1.0 / 4.0, 1.0 / 3.0, 1.0 / 2.0, 1.0};
+        for (int stage = 0; stage < MAX_STAGES; stage++) {
+            context.steps[stage] = step_fractions[stage % 4] * time_step;
+            context.step_dampings[stage] = context.steps[stage] * (Real)simulation->damping;
+            context.ring_row_masks[stage] = (stage % 4 == 0 ? START_RING_ROWS : RING_ROWS) - 1;
+            for (int field = 0; field < 2 && stage > 0; field++) {
+                context.ring_rows[stage][field] = simulation->thread_rows + thread_index * rows_size + ((stage - 1) * 2 + field) * START_RING_ROWS * simulation->row_buffer_stride;
+            }
+        }
         context.result_rows = simulation->result_rows + thread_index * 2 * simulation->row_buffer_stride;
         context.block_edges = simulation->block_edges + (size_t)(2 * thread_index + 1) * MAX_STAGES * BLOCK_EDGE_STRIDE;
     }
@@ -1146,22 +1166,33 @@ int simulationAdvance(Simulation* simulation, ThreadPool* pool, int thread_count
     task.max_seconds = max_seconds;
     task.is_streaming = n >= simulation->min_streaming_cells && thread_count >= MIN_STREAMING_THREADS;
 
-    // Bands with a similar amount of work
+    // Bands with a similar amount of work. Relative to a regular cell, measured
     {
-        const double irregular_cost = 4.0, row_cost = 8.0; // relative to a regular cell
-        double total_work = n * row_cost + simulation->irregular_cell_count * irregular_cost;
-        for (int i = 0; i < simulation->regular_run_count; i++) total_work += simulation->regular_runs[i].cell_count;
-        double work = 0.0;
-        int row = 1;
-        task.band_starts[0] = 1;
-        for (int band = 1; band < thread_count; band++) {
-            const int min_start = task.band_starts[band - 1] + MIN_BAND_ROWS, max_start = n + 1 - (thread_count - band) * MIN_BAND_ROWS;
-            while (row < min_start || (row < max_start && work < total_work * band / thread_count)) {
-                work += row_cost + irregular_cost * (simulation->row_first_irregular[row + 1] - simulation->row_first_irregular[row]);
-                for (int run = simulation->row_first_run[row]; run < simulation->row_first_run[row + 1]; run++) work += simulation->regular_runs[run].cell_count;
-                row++;
+        const double irregular_cost = 12.0, row_cost = 150.0;
+        // Each limit adds the rows that both bands compute, half of them for each one.
+        // This is the average of the stages
+        const double limit_cost = 0.5 * (4 * simulation->steps_per_pass - 1) * (n + row_cost);
+        double total_work = 0.0, work = 0.0;
+        for (int round = 0; round < 2; round++) {
+            // The first one only adds everything
+            int band = 1;
+            work = simulation->is_periodic[1] ? limit_cost : 0.0;
+            task.band_starts[0] = 1;
+            for (int row = 1; row <= n; row++) {
+                if (round == 1 && band < thread_count) {
+                    const int min_start = task.band_starts[band - 1] + MIN_BAND_ROWS, max_start = n + 1 - (thread_count - band) * MIN_BAND_ROWS;
+                    if (row >= max_start || (row >= min_start && work + limit_cost >= total_work * band / thread_count)) {
+                        task.band_starts[band++] = row;
+                        work += 2.0 * limit_cost;
+                    }
+                }
+                // Solid cells between others take almost as long as them
+                const int first_run = simulation->row_first_fluid_run[row], last_run = simulation->row_first_fluid_run[row + 1] - 1;
+                if (first_run > last_run) continue;
+                const int span = simulation->fluid_runs[last_run].first_cell + simulation->fluid_runs[last_run].cell_count - simulation->fluid_runs[first_run].first_cell;
+                work += row_cost + span + irregular_cost * (simulation->row_first_irregular[row + 1] - simulation->row_first_irregular[row]);
             }
-            task.band_starts[band] = row;
+            if (round == 0) total_work = work + 2.0 * limit_cost * (thread_count - 1) + (simulation->is_periodic[1] ? limit_cost : 0.0);
         }
         task.band_starts[thread_count] = n + 1;
     }
