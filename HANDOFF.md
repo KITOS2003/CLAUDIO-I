@@ -1,4 +1,4 @@
-# Handoff, 2026-12-29
+# Handoff, 2026-12-30
 
 2D wave simulator (cut cells, Runge-Kutta 4) with a Vulkan renderer, an ImGui
 interface, scene files and a scene editor. The rules of the code are in `bible`,
@@ -15,9 +15,8 @@ current source. The git repository starts here: earlier versions are not in it.
     build/ondas_release --edit    # --help lists the options
     build/tests_release
 
-The work is in the branch `nested-runge-kutta`. The branches are stacked, each one starts from the
-previous: `main`, `lens-slope-jump`, `laser-beam`, `repeaters-2d`, `nested-runge-kutta`. None of them has been merged
-into `main` or pushed, the user has not asked for it.
+Everything is in `main`. The other branches are the steps that led to it, all of them are contained
+in it. Nothing has been pushed: there is no remote yet, the user will push it to GitHub.
 
 ## TODO
 
@@ -38,7 +37,7 @@ into `main` or pushed, the user has not asked for it.
 Ideas proposed, the user has not answered: removing single copies of a repeater (defects and
 waveguides in crystals), and cutting a pattern with an outline.
 
-Optimization of the steps in the processor is active again, the user asked for it. The graphics card
+Optimization of the steps in the processor is finished, the user said to stop there. The graphics card
 is for later, and the version for the processor stays. See Speed.
 
 ## Now: polishing the editor and the usability at 1024
@@ -244,6 +243,12 @@ It was measured apart: the version before it took 0.463 at 1024 and 1.68 at 2048
 - The vector loops alone, in a synthetic copy, take 0.050 ms at 512 and 0.011 at 256
 - No measurable gain: fused multiply-add, streaming 32 bytes at a time, aligned rows, narrower
   blocks of columns that fit in the L1. Differences under 5% need more than 10 alternated runs
+
+While paused the program doesn't use the processor or the graphics card (before, 9.4% of the
+processor at 2048). The amplitudes are only written when the simulation changes
+(`outdated_frame_count` in `src/main.cpp`), and when nothing moves it waits for input
+(`interfaceWaitForChange`). Anything new that moves by itself while paused has to set `is_moving`
+of `Interface`, or it stops 0.25 s after the last input. The tools don't wait, except with `WAITS=1`.
 
 ## Where things are
 

@@ -26,6 +26,9 @@ def once(s, a, b):
 r = read(source + "/renderer.cpp").replace("VK_PRESENT_MODE_FIFO_KHR", "VK_PRESENT_MODE_MAILBOX_KHR") # no waiting for the screen
 u = read(source + "/interface.cpp").replace("../vendor/imgui", os.path.join(os.path.dirname(tools), "vendor/imgui"))
 m = read(source + "/main.cpp")
+# The program sleeps when it is paused and nothing changes, here only with WAITS=1. Older versions didn't
+m = m.replace("        const bool is_still = ", '        const bool is_still = getenv("WAITS") && ')
+capture_outdates = "outdated_frame_count = MAX_FRAMES_IN_FLIGHT; " if "outdated_frame_count" in m else ""
 
 if adds_checks:
     a = "void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* window) {\n"
@@ -103,10 +106,10 @@ m = once(m, "        float* amplitudes = rendererBeginFrame(renderer);\n", '''  
                 interface->aligned_items = {1ull << interface->selected_index, 0}; interface->aligned_shape_count = interface->scene->shape_count; interface->aligned_pulse_count = interface->scene->pulse_count; }
             float menu_x, menu_y; bool has_menu = getenv("MENU") && sscanf(getenv("MENU"), "%f,%f", &menu_x, &menu_y) == 2; ImGuiIO* io = &ImGui::GetIO();
             if (has_menu && frame == 2) io->AddMousePosEvent(menu_x, menu_y); if (has_menu && frame == 4) io->AddMouseButtonEvent(1, true); if (has_menu && frame == 6) io->AddMouseButtonEvent(1, false);
-            if (++frame == (has_menu ? 14 : 3)) { while (simulation->time < until) simulationAdvance(simulation, pool, interface->thread_count, simulation->time_step, 50, INFINITY); capture_now = true; capture_path = path; } } }
+            if (++frame == (has_menu ? 14 : 3)) { while (simulation->time < until) simulationAdvance(simulation, pool, interface->thread_count, simulation->time_step, 50, INFINITY); capture_now = true; capture_path = path; OUTDATES} } }
         PART(2)
         float* amplitudes = rendererBeginFrame(renderer);
         PART(3)
-''')
+'''.replace("OUTDATES", capture_outdates))
 m = once(m, "        rendererEndFrame(renderer, &interface->settings);\n", "        PART(4)\n        rendererEndFrame(renderer, &interface->settings);\n        PART(5)\n")
 write("renderer.cpp", r); write("interface.cpp", u); write("main.cpp", m)

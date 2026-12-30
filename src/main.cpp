@@ -151,14 +151,25 @@ int main(int argument_count, char** arguments) {
     SimulationStatus* status = &interface->status;
     double pending_time = 0.0; // time that the simulation still has to advance
     double previous_time = glfwGetTime();
+    double last_change_time = previous_time; // of anything that is drawn
+    int outdated_frame_count = MAX_FRAMES_IN_FLIGHT; // whose amplitudes are not the last ones of the simulation
 
     while (!interface->should_quit) {
+        // While nothing changes, wait instead of drawing the same image again. The interface
+        // needs some frames after each change, for instance to fade what is behind a dialog
+        const bool is_still = (interface->is_paused || !status->is_valid) && !interface->is_moving && glfwGetTime() - last_change_time > 0.25;
+        interface->has_waited = is_still;
+        if (is_still) {
+            interfaceWaitForChange(interface);
+            previous_time = glfwGetTime();
+        }
         glfwPollEvents();
         double current_time = glfwGetTime();
         double elapsed = fmin(current_time - previous_time, 0.1); // avoid jumps after a stall
         previous_time = current_time;
         interfaceUpdate(interface, &scratch, window);
         pool->pins_threads = interface->pins_threads;
+        if (interface->has_input) last_change_time = current_time;
 
         // A scene with errors leaves the previous simulation as it was
         if (interface->should_restart) {
@@ -176,8 +187,12 @@ int main(int argument_count, char** arguments) {
                 status->speed_ratio = 1.0;
             }
             previous_time = glfwGetTime();
+            last_change_time = previous_time;
+            outdated_frame_count = MAX_FRAMES_IN_FLIGHT;
         } else if (status->is_valid && interface->should_step) {
             simulationAdvance(simulation, pool, interface->thread_count, simulation->time_step, 1, INFINITY);
+            last_change_time = glfwGetTime();
+            outdated_frame_count = MAX_FRAMES_IN_FLIGHT;
         } else if (status->is_valid && !interface->is_paused) {
             // If the simulation can't keep up it runs in slow motion, the time
             // step never changes.
@@ -186,6 +201,7 @@ int main(int argument_count, char** arguments) {
             int wanted_steps = (int)(pending_time / simulation->time_step);
             if (wanted_steps > 0) {
                 int step_count = simulationAdvance(simulation, pool, interface->thread_count, simulation->time_step, wanted_steps, max_seconds_per_frame);
+                outdated_frame_count = MAX_FRAMES_IN_FLIGHT;
                 // The time of the steps that didn't fit is lost
                 pending_time -= wanted_steps * simulation->time_step;
                 status->speed_ratio += 0.1 * ((double)step_count / wanted_steps - status->speed_ratio);
@@ -199,12 +215,15 @@ int main(int argument_count, char** arguments) {
             glfwWaitEventsTimeout(0.1);
             continue;
         }
-        if (status->is_valid) {
+        if (outdated_frame_count == 0) {
+            // This frame already has them
+        } else if (status->is_valid) {
             interface->settings.max_amplitude = simulationWriteVertices(simulation, pool, interface->thread_count, amplitudes, (int)interface->settings.grid_size, SOLID_AMPLITUDE);
         } else {
             interface->settings.max_amplitude = 0.0f;
             memset(amplitudes, 0, (size_t)interface->settings.grid_size * interface->settings.grid_size * sizeof(float));
         }
+        if (outdated_frame_count > 0) outdated_frame_count--;
         rendererEndFrame(renderer, &interface->settings);
     }
 

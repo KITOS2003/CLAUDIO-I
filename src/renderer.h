@@ -100,9 +100,10 @@ struct Renderer {
 // scratch is only used for temporary allocations, it is restored on return.
 void rendererInitialize(Renderer* renderer, MemoryArena* scratch, GLFWwindow* window, uint32_t max_grid_size);
 
-// Returns the grid_size * grid_size amplitudes (row major) of the new frame, to
-// be completely overwritten before rendererEndFrame. The memory is only meant to
-// be written, reading it can be very slow. Returns null when there is nothing to
+// Returns the grid_size * grid_size amplitudes (row major) of the new frame, to be
+// written before rendererEndFrame. There is one array for each of the
+// MAX_FRAMES_IN_FLIGHT, used in turns, and they keep what was written the last time.
+// The memory is only meant to be written, reading it can be very slow. Returns null when there is nothing to
 // draw to (minimized window), then rendererEndFrame must not be called.
 float* rendererBeginFrame(Renderer* renderer);
 // Draws the grid and, over it, the current draw data of imgui.

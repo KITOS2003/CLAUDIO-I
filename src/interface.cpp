@@ -12,6 +12,7 @@
 #include <imgui.h>
 #include <imgui_impl_glfw.h>
 #include <imgui_impl_vulkan.h>
+#include <imgui_internal.h>
 
 static const unsigned char INTERFACE_FONT[] = {
 #embed "../vendor/imgui/misc/fonts/Roboto-Medium.ttf"
@@ -397,6 +398,10 @@ void interfaceInitialize(Interface* interface, MemoryArena* arena, GLFWwindow* w
         colors[ImGuiCol_TitleBgActive] = colors[ImGuiCol_TitleBg] = ImVec4(0.10f, 0.106f, 0.122f, 1.0f);
     }
     if (!ImGui_ImplGlfw_InitForVulkan(window, true)) fatalError("could not initialize the user interface");
+    glfwSetWindowUserPointer(window, interface);
+    glfwSetFramebufferSizeCallback(window, [](GLFWwindow* changed_window, int, int) { ((Interface*)glfwGetWindowUserPointer(changed_window))->window_has_changed = true; });
+    glfwSetWindowCloseCallback(window, [](GLFWwindow* changed_window) { ((Interface*)glfwGetWindowUserPointer(changed_window))->window_has_changed = true; });
+    glfwSetWindowRefreshCallback(window, [](GLFWwindow* changed_window) { ((Interface*)glfwGetWindowUserPointer(changed_window))->window_has_changed = true; });
 }
 
 void interfaceShutdown() {
@@ -413,9 +418,26 @@ bool interfaceOpenScene(Interface* interface, const char* path, MemoryArena* scr
     return is_loaded;
 }
 
+void interfaceWaitForChange(const Interface* interface) {
+    const double end_time = glfwGetTime() + 0.1; // only for the cursor
+    // The window system also sends events that change nothing, like its answer to the
+    // last frame. Drawing another one after them would never end
+    while (ImGui::GetCurrentContext()->InputEventsQueue.Size == 0 && !interface->window_has_changed) {
+        if (interface->has_text_cursor) {
+            const double time_left = end_time - glfwGetTime();
+            if (time_left <= 0.0) break;
+            glfwWaitEventsTimeout(time_left);
+        } else {
+            glfwWaitEvents();
+        }
+    }
+}
+
 void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* window) {
     ImGui_ImplVulkan_NewFrame();
     ImGui_ImplGlfw_NewFrame();
+    interface->has_input = interface->window_has_changed || ImGui::GetCurrentContext()->InputEventsQueue.Size > 0;
+    interface->window_has_changed = false;
     ImGui::NewFrame();
 
     ImGuiIO* io = &ImGui::GetIO();
@@ -1276,11 +1298,13 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
     const ImVec2 view_center = ImVec2(view_position.x + 0.5f * view_size.x, view_position.y + 0.5f * view_size.y);
 
     if (settings->view_mode == VIEW_MODE_3D) {
+        // After waiting, the time since the last frame is not the one of any movement
+        const float movement_time = interface->has_waited ? 1.0f / 60.0f : fminf(io->DeltaTime, 0.1f);
         // Moving the camera by hand takes over from the orbit
         Camera* camera = &settings->camera;
         if (interface->orbit_enabled) {
             float field_of_view = camera->vertical_field_of_view;
-            interface->orbit_time += io->DeltaTime;
+            interface->orbit_time += movement_time;
             *camera = cameraOrbitAtTime(interface->orbit_time);
             camera->vertical_field_of_view = field_of_view;
         }
@@ -1303,11 +1327,11 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             float length = sqrtf(vectorDot(movement, movement));
             if (length > 0.001f) {
                 interface->orbit_enabled = false;
-                float distance = (io->KeyShift ? 3.0f : 1.0f) * fminf(io->DeltaTime, 0.1f);
+                float distance = (io->KeyShift ? 3.0f : 1.0f) * movement_time;
                 camera->position = vectorAdd(camera->position, vectorScale(movement, distance / length));
             }
-            if (ImGui::IsKeyDown(ImGuiKey_UpArrow)) interface->height_scale = fminf(interface->height_scale * expf(io->DeltaTime), 1.0f);
-            if (ImGui::IsKeyDown(ImGuiKey_DownArrow)) interface->height_scale = fmaxf(interface->height_scale * expf(-io->DeltaTime), 0.005f);
+            if (ImGui::IsKeyDown(ImGuiKey_UpArrow)) interface->height_scale = fminf(interface->height_scale * expf(movement_time), 1.0f);
+            if (ImGui::IsKeyDown(ImGuiKey_DownArrow)) interface->height_scale = fmaxf(interface->height_scale * expf(-movement_time), 0.005f);
         }
         const Matrix4 view_projection = cameraViewProjection(camera, view_size.x / view_size.y);
         drawLenses(draw_list, scratch, scene, &view_projection, view_position, view_size, true);
@@ -2651,5 +2675,12 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
 
     settings->height_scale = interface->height_scale;
     settings->ambient_occlusion_strength = interface->ambient_occlusion_enabled ? 3.0f : 0.0f;
+    // What changes in the next frames without more input. Keys and buttons that are held move things
+    interface->is_moving = settings->view_mode == VIEW_MODE_3D && interface->orbit_enabled;
+    for (int key = ImGuiKey_NamedKey_BEGIN; key < ImGuiKey_NamedKey_END; key++) {
+        if (ImGui::IsKeyDown((ImGuiKey)key)) interface->is_moving = true;
+    }
+    interface->has_text_cursor = io->WantTextInput;
+
     ImGui::Render();
 }

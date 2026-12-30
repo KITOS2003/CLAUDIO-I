@@ -80,6 +80,12 @@ struct Interface {
     int thread_count, max_thread_count;
     bool pins_threads;
     SimulationStatus status; // written by the main program
+    bool has_waited; // written by the main program, nothing was drawn for some time before this frame
+    // To know when the next frame would be the same as this one
+    bool has_input;       // of the mouse, the keyboard or the window
+    bool window_has_changed; // since the last frame: its size, what is visible of it or that it should close
+    bool is_moving;       // something changes without more input
+    bool has_text_cursor; // it blinks
 
     float height_scale;
     bool ambient_occlusion_enabled;
@@ -142,4 +148,7 @@ void interfaceInitialize(Interface* interface, MemoryArena* arena, GLFWwindow* w
 bool interfaceOpenScene(Interface* interface, const char* path, MemoryArena* scratch);
 // Builds the whole interface of a frame, call it once per frame.
 void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* window);
+// Returns when the next frame can be different from the last one: with new input, or
+// after a short time if there is a text cursor.
+void interfaceWaitForChange(const Interface* interface);
 void interfaceShutdown();
