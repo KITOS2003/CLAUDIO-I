@@ -39,23 +39,28 @@ struct CellFluxes {
     int source_count;
 };
 
-// Rows of the temporaries of the time step, for each field
-static const int BUFFERED_STAGES = 3; // the inputs of stages 1, 2 and 3
-static const int RING_ROWS = 4;  // per thread, a power of two
-static const int LIMIT_ROWS = 8; // per limit between two bands, half at each side
-static const int MIN_STREAMING_THREADS = 5; // less can't use all the bandwidth of the memory
-static const int MIN_BAND_ROWS = LIMIT_ROWS; // so that two limits never share rows
+// A pass over the grid computes one or two time steps, of four stages each
+static const int MAX_STEPS_PER_PASS = 2;
+static const int MAX_STAGES = 4 * MAX_STEPS_PER_PASS;
+static const int BUFFERED_STAGES = MAX_STAGES - 1; // the first one reads the grid
 
-// Columns that a block leaves to the next one, for each row and field: two of the
-// inputs of stages 1, 2 and 3. In whole cache lines.
-static const int BLOCK_EDGE_INPUTS = 2;
-static const int BLOCK_EDGE_STRIDE = 16;
-static const int MIN_BLOCK_COLUMNS = 16;
+// Rows of the input of a stage that a thread keeps, for each field. Powers of two.
+// The input of the first stage of a step is also its start, that all of them read.
+static const int RING_ROWS = 4;
+static const int START_RING_ROWS = 8;
+static const int MIN_STREAMING_THREADS = 5; // less can't use all the bandwidth of the memory
+static const int MIN_BAND_ROWS = 8; // with less, most of the work would be repeated
+
+// Columns of the input of a stage that a block leaves to the next one, for each row and
+// field. The last stage of a step is three columns behind the first one and reads its input.
+static const int BLOCK_EDGE_INPUTS = 4;
+static const int BLOCK_EDGE_STRIDE = MAX_STAGES * 2 * BLOCK_EDGE_INPUTS;
+static const int MIN_BLOCK_COLUMNS = 32;
 
 size_t simulationArenaSize(int cells_per_side, int max_thread_count) {
     size_t cells = (size_t)(cells_per_side + 2) * (cells_per_side + 2);
-    size_t row_buffers = (size_t)max_thread_count * 2 * (BUFFERED_STAGES * (RING_ROWS + LIMIT_ROWS) + 1) * (cells_per_side + 32) * sizeof(Real);
-    row_buffers += (size_t)(cells_per_side + 2) * BLOCK_EDGE_STRIDE * sizeof(Real);
+    size_t row_buffers = (size_t)max_thread_count * 2 * (BUFFERED_STAGES * START_RING_ROWS + 1) * (cells_per_side + 32) * sizeof(Real);
+    row_buffers += (size_t)(cells_per_side + 2 + 2 * MAX_STAGES * max_thread_count) * BLOCK_EDGE_STRIDE * sizeof(Real);
     return row_buffers + cells * (4 * sizeof(Real) + sizeof(double) + 2 + sizeof(IrregularCell) + sizeof(RegularRun) + sizeof(CellRun) + sizeof(BoundarySource)
         + BEAM_VALUES_PER_CELL * sizeof(Real)) + cells / CELLS_PER_BEAM_RUN * sizeof(BeamRun) + 1024 * 1024;
 }
@@ -598,13 +603,14 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
     simulation->cells_per_side = n;
     simulation->stride = stride;
     simulation->cell_size = 2.0 / n;
-    simulation->columns_per_block = 16384 / sizeof(Real); // measured, narrower ones are slower in the grids that fit
+    simulation->columns_per_block = 8192 / sizeof(Real); // measured
     simulation->uses_avx2 = __builtin_cpu_supports("avx2");
     {
-        // Measured: streaming is faster when the start and the result of a step are
+        // Measured: both are faster when the start and the result of a pass are
         // somewhat bigger than the cache
         size_t cache_size = lastLevelCacheSize();
         if (cache_size == 0) cache_size = 8 * 1024 * 1024;
+        simulation->steps_per_pass = n >= (int)sqrt(1.1 * cache_size / (4 * sizeof(Real))) ? 2 : 1;
         simulation->min_streaming_cells = (int)sqrt(1.25 * cache_size / (4 * sizeof(Real)));
     }
     simulation->damping = scene->damping;
@@ -623,11 +629,9 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
     }
     simulation->max_thread_count = max_thread_count;
     simulation->row_buffer_stride = (size_t)(stride + 15) & ~(size_t)15; // whole cache lines
-    const size_t row_buffer_size = BUFFERED_STAGES * 2 * simulation->row_buffer_stride * max_thread_count;
-    simulation->thread_rows = (Real*)memoryArenaPush(arena, row_buffer_size * RING_ROWS * sizeof(Real), 64);
+    simulation->thread_rows = (Real*)memoryArenaPush(arena, BUFFERED_STAGES * 2 * START_RING_ROWS * simulation->row_buffer_stride * max_thread_count * sizeof(Real), 64);
     simulation->result_rows = (Real*)memoryArenaPush(arena, 2 * simulation->row_buffer_stride * max_thread_count * sizeof(Real), 64);
-    simulation->limit_rows = (Real*)memoryArenaPush(arena, row_buffer_size * LIMIT_ROWS * sizeof(Real), 64);
-    simulation->block_edges = (Real*)memoryArenaPush(arena, (size_t)stride * BLOCK_EDGE_STRIDE * sizeof(Real), 64);
+    simulation->block_edges = (Real*)memoryArenaPush(arena, (size_t)(stride + 2 * MAX_STAGES * max_thread_count) * BLOCK_EDGE_STRIDE * sizeof(Real), 64);
     simulation->has_fluid = memoryArenaPushArrayUncleared<uint8_t>(arena, cell_count);
     simulation->center_is_solid = memoryArenaPushArrayUncleared<uint8_t>(arena, cell_count);
     simulation->mass = memoryArenaPushArrayUncleared<double>(arena, cell_count);
@@ -783,10 +787,11 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
     return true;
 }
 
-// The four stages of a step are computed in a single pass over the grid, because
+// All the stages of a step are computed in a single pass over the grid, because
 // reading the memory of big grids is much slower than computing: when a row of a
 // stage is ready, the previous row of the next stage is computed while its data is
-// still in the cache.
+// still in the cache. In grids that don't fit in the cache a pass does two steps, so
+// the memory is read and written half of the times.
 //
 // The equation is linear, y' = A y + g(t), and then Runge-Kutta 4 can be nested:
 //
@@ -800,28 +805,29 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
 // sum of the slopes has to be kept, and the result is only written in the last stage.
 //
 // Every thread has a band of rows. Each stage needs the neighboring rows of the
-// previous one, so in a first phase every stage does one row less than the
-// previous one at each side of the band. What is missing around the limits between
-// bands is computed in a second phase:
+// previous one, so every stage does one row more than the next one at each side of the
+// band, except at the edges of the domain. Those rows are computed twice, by both
+// threads. That is faster than sharing them: what one thread has to keep for another
+// takes more space than the cache has. With one step:
 //
-//     stage 3       1 1 1 1 2 2 2 2 2 2 1 1 1 1
-//     stage 2     1 1 1 1 1 1 2 2 2 2 1 1 1 1 1 1
-//     stage 1   1 1 1 1 1 1 1 1 2 2 1 1 1 1 1 1 1 1
-//     stage 0   1 1 1 1 1 1 1 1 1|1 1 1 1 1 1 1 1 1
-//                        band A | band B
+//     stage 3           A A A A A|B B B B B
+//     stage 2         A A A A A A|A
+//                               B|B B B B B B
+//     stage 1       A A A A A A A|A A
+//                             B B|B B B B B B B
+//     stage 0     A A A A A A A A|A A A
+//                           B B B|B B B B B B B B
 //
-// Only the start and the result of the step are complete grids. The inputs of
-// stages 1, 2 and 3 are needed for three rows at a time, so every thread has a few
-// rows for them that it uses again and again without leaving the cache. The rows
-// around the limits have to survive until the second phase, where another thread
-// may read them, so they are stored apart.
+// Only the start and the result of the pass are complete grids. The inputs of the
+// other stages are needed for a few rows at a time, so every thread has some rows for
+// them that it uses again and again without leaving the cache.
 //
 // Normally the processor reads from memory what it is going to overwrite. In grids
 // that don't fit in the cache that takes a big part of the time, so the result is
 // computed in a row apart, and copied with instructions that write directly to
 // memory (streaming). In smaller grids that is slower.
 //
-// In big grids not even those few rows fit in the cache, so in the first phase bands
+// In big grids not even those few rows fit in the cache, so bands
 // are divided in blocks of columns, computed one after another. A block is one
 // column further to the left in every stage, because its last column needs the next
 // one of the previous stage:
@@ -846,7 +852,9 @@ struct AdvanceTask {
     int band_starts[MAX_THREADS + 1]; // first row of the band of each thread
     bool is_streaming;
     int step_count;                   // result
-    bool is_finished;                 // written by thread 0 before a barrier, read by all after it
+    // After even and odd passes. Written by thread 0 before the barrier and read by all after
+    // it, when thread 0 may already be in the next pass
+    bool is_finished[2];
 };
 
 // What a thread needs to compute any row of any stage of a step
@@ -855,19 +863,19 @@ struct StepContext {
     double time_step;
     SimulationFields start, result;
     bool is_streaming;
+    int stage_count; // of the pass
     // Combined for the nested stages, see above
-    double boundary_values[4][MAX_BOUNDARY_CONDITIONS];
-    Real beam_factors[4][MAX_PULSES][2]; // of the two values of each cell
+    double boundary_values[MAX_STAGES][MAX_BOUNDARY_CONDITIONS];
+    Real beam_factors[MAX_STAGES][MAX_PULSES][2]; // of the two values of each cell
 
-    int first_row, last_row; // band of the thread, both included
     Real* ring_rows;
     Real* result_rows; // a row of each field, when streaming
-    Real* lower_limit_rows; // null if there is no other band there
-    Real* upper_limit_rows;
+    Real* block_edges; // of row 0, the band and the rows around it have their own
 };
 
 // Row of the displacement (field 0) or the velocity (field 1) that a stage reads.
-// Next to periodic edges, rows can be out of the grid.
+// Next to periodic edges, rows can be out of the grid. Every row of the displacement
+// that is read has a copy of the opposite cells if the left and right edges are periodic.
 static inline Real* stageInputRow(const StepContext* context, int stage, int field, int row) {
     const Simulation* simulation = context->simulation;
     const int n = simulation->cells_per_side;
@@ -876,58 +884,44 @@ static inline Real* stageInputRow(const StepContext* context, int stage, int fie
         return (field == 0 ? context->start.displacement : context->start.velocity) + row * simulation->stride;
     }
     const int buffer = (stage - 1) * 2 + field;
-    const int lower_slot = row - context->first_row + LIMIT_ROWS / 2;
-    const int upper_slot = row - context->last_row - 1 + LIMIT_ROWS / 2;
-    if (context->lower_limit_rows && lower_slot < LIMIT_ROWS) {
-        return context->lower_limit_rows + (buffer * LIMIT_ROWS + lower_slot) * simulation->row_buffer_stride;
-    }
-    if (context->upper_limit_rows && upper_slot >= 0) {
-        return context->upper_limit_rows + (buffer * LIMIT_ROWS + upper_slot) * simulation->row_buffer_stride;
-    }
     // Out of the domain there are only zeros
-    if (row < 1 || row > n) return context->start.displacement;
-    return context->ring_rows + (buffer * RING_ROWS + row % RING_ROWS) * simulation->row_buffer_stride;
+    if (!simulation->is_periodic[1] && (row < 1 || row > n)) return context->start.displacement;
+    const int ring_rows = stage % 4 == 0 ? START_RING_ROWS : RING_ROWS;
+    return context->ring_rows + (buffer * START_RING_ROWS + (row & (ring_rows - 1))) * simulation->row_buffer_stride;
 }
 
 static inline __attribute__((always_inline)) void computeStageRow(const StepContext* context, int stage, int row, int first_column, int last_column) {
     const Simulation* simulation = context->simulation;
     const int n = simulation->cells_per_side;
     const double step_fractions[4] = {1.0 / 4.0, 1.0 / 3.0, 1.0 / 2.0, 1.0};
-    const Real step = step_fractions[stage] * context->time_step;
+    const Real step = step_fractions[stage % 4] * context->time_step;
 
     // All of these are indexed by the column, starting at 1
-    Real* u = stageInputRow(context, stage, 0, row);
+    const Real* u = stageInputRow(context, stage, 0, row);
     const Real* v = stageInputRow(context, stage, 1, row);
     const Real* below = stageInputRow(context, stage, 0, row - 1);
     const Real* above = stageInputRow(context, stage, 0, row + 1);
 
-    const int grid_row = row < 1 ? row + n : row;
+    const int grid_row = row < 1 ? row + n : row > n ? row - n : row;
     const int first_cell = grid_row * simulation->stride;
-    const Real* __restrict start_u = context->start.displacement + first_cell;
-    const Real* __restrict start_v = context->start.velocity + first_cell;
+    const int last_stage = context->stage_count - 1, first_stage_of_step = stage / 4 * 4;
+    const Real* __restrict start_u = stageInputRow(context, first_stage_of_step, 0, row);
+    const Real* __restrict start_v = stageInputRow(context, first_stage_of_step, 1, row);
     Real* result_u = context->result.displacement + first_cell;
     Real* result_v = context->result.velocity + first_cell;
     // The input of the next stage or, in the last one, the result
-    Real* __restrict next_u = stage < 3 ? stageInputRow(context, stage + 1, 0, row) : context->is_streaming ? context->result_rows : result_u;
-    Real* __restrict next_v = stage < 3 ? stageInputRow(context, stage + 1, 1, row) : context->is_streaming ? context->result_rows + simulation->row_buffer_stride : result_v;
+    Real* __restrict next_u = stage < last_stage ? stageInputRow(context, stage + 1, 0, row) : context->is_streaming ? context->result_rows : result_u;
+    Real* __restrict next_v = stage < last_stage ? stageInputRow(context, stage + 1, 1, row) : context->is_streaming ? context->result_rows + simulation->row_buffer_stride : result_v;
 
-    // What the previous block computed in this row. Rows around the limits are not
-    // reused, they still have it.
-    const bool is_reused = !(context->lower_limit_rows && row < context->first_row + LIMIT_ROWS / 2)
-        && !(context->upper_limit_rows && row > context->last_row - LIMIT_ROWS / 2);
-    const bool has_previous_block = is_reused && first_column > 1;
-    const bool has_next_block = is_reused && last_column < n;
-    Real* input_edges = simulation->block_edges + (size_t)grid_row * BLOCK_EDGE_STRIDE + stage * 2 * BLOCK_EDGE_INPUTS;
-    if (has_previous_block && stage < 3) {
+    // What the previous block computed in this row, that has been reused since then
+    const bool has_previous_block = first_column > 1;
+    const bool has_next_block = last_column < n;
+    Real* input_edges = context->block_edges + row * BLOCK_EDGE_STRIDE + stage * 2 * BLOCK_EDGE_INPUTS;
+    if (has_previous_block && stage < last_stage) {
         for (int i = 0; i < BLOCK_EDGE_INPUTS; i++) {
             next_u[first_column - BLOCK_EDGE_INPUTS + i] = input_edges[i];
             next_v[first_column - BLOCK_EDGE_INPUTS + i] = input_edges[BLOCK_EDGE_INPUTS + i];
         }
-    }
-
-    if (simulation->is_periodic[0]) {
-        u[0] = u[n];
-        u[n + 1] = u[1];
     }
 
     const Real step_damping = step * (Real)simulation->damping;
@@ -947,7 +941,7 @@ static inline __attribute__((always_inline)) void computeStageRow(const StepCont
                 next_u[i] = start_u + step * center_v;                                                                                  \
                 next_v[i] = start_v + (step_coefficient * (u[i - 1] + u[i + 1] + below[i] + above[i] - (Real)4 * center_u) - step_damping * center_v); \
             }
-        if (stage == 0) {
+        if (stage % 4 == 0) {
             REGULAR_CELLS(center_u, center_v)
         } else {
             REGULAR_CELLS(start_u[i], start_v[i])
@@ -964,10 +958,8 @@ static inline __attribute__((always_inline)) void computeStageRow(const StepCont
             + coefficients[EDGE_BOTTOM] * below[i] + coefficients[EDGE_TOP] * above[i]
             - irregular->diagonal * u[i] - irregular->damping * v[i];
         if (simulation->has_slope_jumps) {
-            // The rows of other threads don't have a copy of the other periodic edge
-            const int before = i == 1 && simulation->is_periodic[0] ? n : i - 1, after = i == n && simulation->is_periodic[0] ? 1 : i + 1;
             const Real* corners = irregular->corner_coefficients;
-            acceleration += corners[0] * below[before] + corners[1] * below[after] + corners[2] * above[before] + corners[3] * above[after];
+            acceleration += corners[0] * below[i - 1] + corners[1] * below[i + 1] + corners[2] * above[i - 1] + corners[3] * above[i + 1];
         }
         for (int k = 0; k < irregular->source_count; k++) {
             const BoundarySource* source = &simulation->sources[irregular->first_source + k];
@@ -990,7 +982,11 @@ static inline __attribute__((always_inline)) void computeStageRow(const StepCont
         }
     }
 
-    if (stage < 3) {
+    if (simulation->is_periodic[0]) {
+        next_u[0] = next_u[n];
+        next_u[n + 1] = next_u[1];
+    }
+    if (stage < last_stage) {
         for (int i = 0; has_next_block && i < BLOCK_EDGE_INPUTS; i++) {
             input_edges[i] = next_u[last_column + 1 - BLOCK_EDGE_INPUTS + i];
             input_edges[BLOCK_EDGE_INPUTS + i] = next_v[last_column + 1 - BLOCK_EDGE_INPUTS + i];
@@ -998,6 +994,10 @@ static inline __attribute__((always_inline)) void computeStageRow(const StepCont
         return;
     }
     if (!context->is_streaming) return;
+    if (simulation->is_periodic[0]) {
+        result_u[0] = next_u[0];
+        result_u[n + 1] = next_u[n + 1];
+    }
     for (int run = simulation->row_first_fluid_run[grid_row]; run < simulation->row_first_fluid_run[grid_row + 1]; run++) {
         const int run_start = simulation->fluid_runs[run].first_cell - first_cell;
         const int run_end = run_start + simulation->fluid_runs[run].cell_count;
@@ -1027,7 +1027,7 @@ __attribute__((target("avx2"))) static void computeStageRowAvx2(const StepContex
     computeStageRow(context, stage, row, first_column, last_column);
 }
 
-static void advanceTask(ThreadPool* pool, int thread_index, int thread_count, void* data) {
+static void advanceTask(ThreadPool* pool, int thread_index, int, void* data) {
     AdvanceTask* task = (AdvanceTask*)data;
     Simulation* simulation = task->simulation;
     const double time_step = task->time_step;
@@ -1035,9 +1035,6 @@ static void advanceTask(ThreadPool* pool, int thread_index, int thread_count, vo
     clock_gettime(CLOCK_MONOTONIC, &start_time);
 
     const int first_row = task->band_starts[thread_index], last_row = task->band_starts[thread_index + 1] - 1;
-    // Periodic edges are one more limit between bands, the first and the last
-    const bool has_lower_limit = thread_index > 0 || simulation->is_periodic[1];
-    const bool has_upper_limit = thread_index < thread_count - 1 || simulation->is_periodic[1];
 
     // Every thread has its own context, and all of them swap the fields in the same way
     StepContext context;
@@ -1046,15 +1043,11 @@ static void advanceTask(ThreadPool* pool, int thread_index, int thread_count, vo
     context.is_streaming = task->is_streaming;
     context.start = simulation->fields;
     context.result = simulation->next_fields;
-    context.first_row = first_row;
-    context.last_row = last_row;
     {
-        const size_t rows_size = BUFFERED_STAGES * 2 * simulation->row_buffer_stride;
-        const int upper_limit = (thread_index + 1) % thread_count;
-        context.ring_rows = simulation->thread_rows + thread_index * RING_ROWS * rows_size;
+        const size_t rows_size = BUFFERED_STAGES * 2 * START_RING_ROWS * simulation->row_buffer_stride;
+        context.ring_rows = simulation->thread_rows + thread_index * rows_size;
         context.result_rows = simulation->result_rows + thread_index * 2 * simulation->row_buffer_stride;
-        context.lower_limit_rows = has_lower_limit ? simulation->limit_rows + thread_index * LIMIT_ROWS * rows_size : nullptr;
-        context.upper_limit_rows = has_upper_limit ? simulation->limit_rows + upper_limit * LIMIT_ROWS * rows_size : nullptr;
+        context.block_edges = simulation->block_edges + (size_t)(2 * thread_index + 1) * MAX_STAGES * BLOCK_EDGE_STRIDE;
     }
     const int n = simulation->cells_per_side;
     int block_count = 1;
@@ -1065,8 +1058,13 @@ static void advanceTask(ThreadPool* pool, int thread_index, int thread_count, vo
     ComputeStageRowFunction* const compute_stage_row = simulation->uses_avx2 ? computeStageRowAvx2 : computeStageRowSse2;
     double time = simulation->time;
 
-    for (int step = 1;; step++) {
-        {
+    for (int step = 0, pass = 0;; pass++) {
+        const int steps_left = task->max_step_count - step;
+        const int pass_steps = steps_left < simulation->steps_per_pass ? steps_left : simulation->steps_per_pass;
+        const int stage_count = 4 * pass_steps;
+        context.stage_count = stage_count;
+        step += pass_steps;
+        for (int pass_step = 0; pass_step < pass_steps; pass_step++) {
             // Weights of the values at the start, middle and end of the step
             const double stage_weights[4][3] = {{1.0, 0.0, 0.0}, {1.0 / 2.0, 1.0 / 2.0, 0.0}, {1.0 / 3.0, 2.0 / 3.0, 0.0}, {1.0 / 6.0, 4.0 / 6.0, 1.0 / 6.0}};
             for (int i = 0; i < simulation->boundary_condition_count; i++) {
@@ -1078,7 +1076,7 @@ static void advanceTask(ThreadPool* pool, int thread_index, int thread_count, vo
                 }
                 for (int stage = 0; stage < 4; stage++) {
                     const double* weights = stage_weights[stage];
-                    context.boundary_values[stage][i] = weights[0] * values[0] + weights[1] * values[1] + weights[2] * values[2];
+                    context.boundary_values[4 * pass_step + stage][i] = weights[0] * values[0] + weights[1] * values[1] + weights[2] * values[2];
                 }
             }
             for (int i = 0; i < MAX_PULSES; i++) {
@@ -1092,29 +1090,23 @@ static void advanceTask(ThreadPool* pool, int thread_index, int thread_count, vo
                 }
                 for (int stage = 0; stage < 4; stage++) {
                     const double* weights = stage_weights[stage];
-                    context.beam_factors[stage][i][0] = weights[0] * cosines[0] + weights[1] * cosines[1] + weights[2] * cosines[2];
-                    context.beam_factors[stage][i][1] = weights[0] * sines[0] + weights[1] * sines[1] + weights[2] * sines[2];
+                    context.beam_factors[4 * pass_step + stage][i][0] = weights[0] * cosines[0] + weights[1] * cosines[1] + weights[2] * cosines[2];
+                    context.beam_factors[4 * pass_step + stage][i][1] = weights[0] * sines[0] + weights[1] * sines[1] + weights[2] * sines[2];
                 }
             }
+            time += time_step;
         }
 
         for (int block = 0; block < block_count; block++) {
             const int block_start = 1 + (int)((int64_t)n * block / block_count), block_end = (int)((int64_t)n * (block + 1) / block_count);
-            for (int front = first_row; front <= last_row + 3; front++) {
-                for (int stage = 0; stage < 4; stage++) {
-                    int row = front - stage;
-                    int first = has_lower_limit ? first_row + stage : first_row, last = has_upper_limit ? last_row - stage : last_row;
-                    if (row < first || row > last) continue;
+            for (int front = first_row - stage_count + 1; front < last_row + stage_count; front++) {
+                for (int stage = 0; stage < stage_count; stage++) {
+                    const int row = front - stage;
+                    const int extra_rows = stage_count - 1 - stage;
+                    if (row < first_row - extra_rows || row > last_row + extra_rows) continue;
+                    if (!simulation->is_periodic[1] && (row < 1 || row > n)) continue;
                     compute_stage_row(&context, stage, row, block == 0 ? 1 : block_start - stage, block == block_count - 1 ? n : block_end - stage);
                 }
-            }
-        }
-        if (task->is_streaming) _mm_sfence(); // streamed data has its own order
-        threadPoolBarrier(pool);
-
-        if (has_lower_limit) {
-            for (int stage = 1; stage < 4; stage++) {
-                for (int row = first_row - stage; row < first_row + stage; row++) compute_stage_row(&context, stage, row, 1, n);
             }
         }
         if (thread_index == 0) {
@@ -1122,19 +1114,18 @@ static void advanceTask(ThreadPool* pool, int thread_index, int thread_count, vo
             clock_gettime(CLOCK_MONOTONIC, &now);
             double seconds = (double)(now.tv_sec - start_time.tv_sec) + (double)(now.tv_nsec - start_time.tv_nsec) * 1e-9;
             task->step_count = step;
-            task->is_finished = step >= task->max_step_count || seconds >= task->max_seconds;
+            task->is_finished[pass % 2] = step >= task->max_step_count || seconds >= task->max_seconds;
         }
-        if (task->is_streaming) _mm_sfence();
+        if (task->is_streaming) _mm_sfence(); // streamed data has its own order
         threadPoolBarrier(pool);
 
         SimulationFields previous_fields = context.start;
         context.start = context.result;
         context.result = previous_fields;
-        time += time_step;
-        if (task->is_finished) break;
+        if (task->is_finished[pass % 2]) break;
     }
 
-    // The other threads have already passed a barrier after reading these
+    // The other threads don't read these again
     if (thread_index != 0) return;
     simulation->fields = context.start;
     simulation->next_fields = context.result;
@@ -1147,6 +1138,7 @@ int simulationAdvance(Simulation* simulation, ThreadPool* pool, int thread_count
     if (thread_count > simulation->max_thread_count) thread_count = simulation->max_thread_count;
     if (thread_count > n / MIN_BAND_ROWS) thread_count = n / MIN_BAND_ROWS;
     if (thread_count < 1) thread_count = 1;
+    if (max_step_count < 1) max_step_count = 1;
     AdvanceTask task = {};
     task.simulation = simulation;
     task.time_step = time_step;
@@ -1174,6 +1166,14 @@ int simulationAdvance(Simulation* simulation, ThreadPool* pool, int thread_count
         task.band_starts[thread_count] = n + 1;
     }
 
+    // Passes leave these copies in their result, but the first one needs them too
+    if (simulation->is_periodic[0]) {
+        for (int row = 1; row <= n; row++) {
+            Real* u = simulation->fields.displacement + (size_t)row * simulation->stride;
+            u[0] = u[n];
+            u[n + 1] = u[1];
+        }
+    }
     threadPoolRun(pool, thread_count, advanceTask, &task);
     return task.step_count;
 }

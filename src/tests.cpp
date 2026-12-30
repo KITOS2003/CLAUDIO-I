@@ -423,6 +423,8 @@ int main() {
                     if (thread_count == 1) simulation->uses_avx2 = false;
                     // Nor writing directly to memory, which these sizes would not do
                     simulation->min_streaming_cells = thread_count % 4 == 0 ? 0 : n + 1;
+                    // Nor how many steps are done in each pass
+                    simulation->steps_per_pass = thread_count == 1 || thread_count == 3 || thread_count == 8 ? 1 : 2;
                     // Nor blocks of columns
                     if (thread_count != 1 && thread_count != 16) simulation->columns_per_block = 17;
                     int step_count = 0;
@@ -449,7 +451,12 @@ int main() {
         arena.used = arena_start;
         if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, 48, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
         pool->pins_threads = true;
-        check(simulationAdvance(simulation, pool, core_count, simulation->time_step, 1000000, 0.0) == 1, "the time limit is ignored");
+        // The time is checked after each pass, but it never does more steps than asked
+        for (int steps_per_pass = 1; steps_per_pass <= 2; steps_per_pass++) {
+            simulation->steps_per_pass = steps_per_pass;
+            check(simulationAdvance(simulation, pool, core_count, simulation->time_step, 1000000, 0.0) == steps_per_pass, "the time limit is ignored");
+            check(simulationAdvance(simulation, pool, core_count, simulation->time_step, 1, INFINITY) == 1, "wrong number of steps when only one is asked");
+        }
     }
 
     // Areas enclosed by the curves

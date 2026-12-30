@@ -15,8 +15,8 @@ current source. The git repository starts here: earlier versions are not in it.
     build/ondas_release --edit    # --help lists the options
     build/tests_release
 
-The work is in the branch `repeaters-2d`. The branches are stacked, each one starts from the
-previous: `main`, `lens-slope-jump`, `laser-beam`, `repeaters-2d`. None of them has been merged
+The work is in the branch `nested-runge-kutta`. The branches are stacked, each one starts from the
+previous: `main`, `lens-slope-jump`, `laser-beam`, `repeaters-2d`, `nested-runge-kutta`. None of them has been merged
 into `main` or pushed, the user has not asked for it.
 
 ## TODO
@@ -204,35 +204,40 @@ Ryzen 7 5700U, 8 threads, obstacles scene, 60 fps target, window of 1280 x 800:
 | Vertices | 2D | 3D |
 |---|---|---|
 | 1024 | 60 fps, full speed | 60 fps, full speed |
-| 2048 | 54 fps, 23% of the speed | 53 fps, 24% of the speed |
+| 2048 | 53 fps, 54% of the speed | 53 fps, 55% of the speed |
 
 "Speed" is simulated time against the requested 0.3 per second.
 
-At 2048 the processor is the limit: the steps average almost 14 ms per frame with a
-budget of 12 (`max_seconds_per_frame` in `src/main.cpp`), because the last one starts
-inside of the budget and ends after it, and copying to the vertices adds 4 ms. Not
+At 2048 the processor is the limit: the steps average 15 ms per frame with a
+budget of 12 (`max_seconds_per_frame` in `src/main.cpp`), because the last pass
+starts inside of the budget and ends after it, and copying to the vertices adds 3 ms. Not
 starting a step that doesn't fit was proposed and the user said no for now.
 
-Tried and rejected: two time steps per pass (no useful gain, but with the old formula, see
-below) and sharing vertices between triangles with indices (slower).
+Tried and rejected: sharing vertices between triangles with indices (slower).
 
-Runge-Kutta 4 is nested (see the comment in `src/simulation.cpp`), without sums of the slopes.
-ms per step without graphics, 8 threads, median of 5, before and after:
+ms per step without graphics, 8 threads, median of 5. Nested is Runge-Kutta 4 without sums of
+the slopes, and the last column is the current version. Both are explained in `src/simulation.cpp`:
 
-| Cells | Before | Nested |
-|---|---|---|
-| 256 | 0.0344 | 0.0297 |
-| 512 | 0.1165 | 0.0933 |
-| 1024 | 0.853 | 0.824 |
-| 2048 | 3.23 | 3.09 |
-| 4096 | 11.63 | 11.25 |
+| Cells | Original | Nested | With passes of two steps |
+|---|---|---|---|
+| 256 | 0.0344 | 0.0286 | 0.0266 (one step) |
+| 512 | 0.1165 | 0.0905 | 0.0899 (one step) |
+| 768 | - | 0.291 | 0.226 |
+| 1024 | 0.853 | 0.830 | 0.488 |
+| 2048 | 3.23 | 3.10 | 1.75 |
+| 4096 | 11.63 | 11.05 | 7.30 |
 
-Results differ from older commits by rounding only (2000 steps at 256 with double: 1e-14 in u),
-so `bench_simulation.sh` prints other hashes for them. Measured limits: about 2.8 GHz with all the
-cores and 25 GB/s reading and writing. A step reads and writes at least 16 bytes per cell, which is
-0.66 ms at 1024 and 2.6 at 2048: only several steps per pass can go much lower. That was tried
-when the sums had to be kept too, so it is worth trying again. No measurable gain: fused
-multiply-add, streaming 32 bytes at a time, other costs to divide the bands.
+- Two steps per pass from about 760 cells here, when the fields don't fit in the cache
+  (`steps_per_pass`). They are bit by bit the same as one at a time
+- Each thread computes again a few rows of its neighbors. Storing them to share them, as before,
+  took 4.5 MB at 1024 with two steps and that lost most of the gain
+- The time limit is checked after each pass, so at 2048 a frame can go over by one more step
+- The nested formula differs from commits before it by rounding only (2000 steps at 256 with
+  double: 1e-14 in u), so `bench_simulation.sh` prints other hashes for them
+- Measured limits: about 2.8 GHz with all the cores and 25 GB/s reading and writing. One step per
+  pass can't take less than 0.66 ms at 1024 and 2.6 at 2048
+- Three steps per pass, in a prototype: 8% less at 1024 and 4096, 5% more at 2048. Not done
+- No measurable gain: fused multiply-add, streaming 32 bytes at a time, other costs to divide the bands
 
 ## Where things are
 

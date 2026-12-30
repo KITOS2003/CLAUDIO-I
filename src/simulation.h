@@ -91,6 +91,7 @@ struct Simulation {
 
     // Only change the speed, the result is the same
     bool uses_avx2;
+    int steps_per_pass;      // 1 or 2 time steps each time that the grid is read
     int columns_per_block;   // approximately
     int min_streaming_cells; // smallest cells_per_side that writes results directly to memory
 
@@ -99,14 +100,13 @@ struct Simulation {
 
     // Zero in cells without fluid
     SimulationFields fields;
-    SimulationFields next_fields; // result of the time step being computed
+    SimulationFields next_fields; // result of the pass being computed
 
-    // Rows of the inputs of the middle stages of the time step, see simulation.cpp
+    // Rows of the inputs of all the stages but the first one, see simulation.cpp
     int max_thread_count;
     size_t row_buffer_stride;
     Real* thread_rows;
     Real* result_rows;
-    Real* limit_rows;
     Real* block_edges;
 
     uint8_t* has_fluid;       // the cell is part of the simulation
@@ -150,7 +150,7 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
                           const Scene* scene, int cells_per_side, int max_thread_count, char* error, size_t error_size);
 
 // Steps of Runge-Kutta 4, up to max_step_count or until max_seconds have passed.
-// Returns how many were done, at least one. time_step must not be greater than
+// The time is only checked every steps_per_pass steps. Returns how many were done, at least one. time_step must not be greater than
 // simulation->time_step. The result does not depend on the number of threads.
 int simulationAdvance(Simulation* simulation, ThreadPool* pool, int thread_count, double time_step, int max_step_count, double max_seconds);
 
