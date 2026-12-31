@@ -434,6 +434,16 @@ It was measured apart: the version before it took 0.463 at 1024 and 1.68 at 2048
 - The time limit is checked after each pass, so at 2048 a frame can go over by one more step
 - The nested formula differs from commits before it by rounding only (2000 steps at 256 with
   double: 1e-14 in u), so `bench_simulation.sh` prints other hashes for them
+- Pages of 2 MB (`memoryArenaCreateFromSystem` asks for them): up to 10% less at 1024, 7% to 17% at 2048, nothing clear at 512 and 4096
+- Results over the start (`updates_in_place`), when two grids don't fit in the cache but one does: here from 742 to 1072
+  cells, and only if the fluid and the layers fit too. The results are the same, bit by bit. It is slower with 16 threads
+  here, two in each core. In grids that don't fit it is up to 35% slower than streaming
+- With both, 8 threads, ms per step, before -> now. The table above is older, `obstacles` has layers since then.
+  At 896: obstacles 0.548 -> 0.437, heart 0.222 -> 0.135, periodic 0.357 -> 0.226. At 1024: 0.70 -> 0.67,
+  0.29 -> 0.18, 0.43 -> 0.36. At 2048, only the pages: obstacles 2.33 -> 2.16. In the program with `obstacles` at 2048: 58% -> 61% of the speed
+- Tried and rejected on 2026-12-30: rows of u and v interleaved (no gain), fields in 16 bits with a scale for each 16 cells
+  (error under 1e-4, but the conversion takes most of the gain), and computing only where there are waves (in
+  all the scenes almost everything has them after 2 units of time)
 - Measured limits: about 2.8 GHz with all the cores and 25 GB/s reading and writing. One step per
   pass can't take less than 0.66 ms at 1024 and 2.6 at 2048
 - Three steps per pass, in a prototype: 8% less at 1024 and 4096, 5% more at 2048. Not done

@@ -540,6 +540,8 @@ int main() {
                     simulation->min_streaming_cells = thread_count % 4 == 0 ? 0 : n + 1;
                     // Nor how many steps are done in each pass
                     simulation->steps_per_pass = thread_count == 1 || thread_count == 3 || thread_count == 8 ? 1 : 2;
+                    // Nor writing the result over the start
+                    simulation->updates_in_place = thread_count == 2 || thread_count == 8 || thread_count == 16;
                     // Nor blocks of columns
                     if (thread_count != 1 && thread_count != 16) simulation->columns_per_block = 17;
                     int step_count = 0;
@@ -1712,6 +1714,7 @@ int main() {
                 simulation->uses_avx2 = simulation->uses_avx2 && i > 0;
                 simulation->steps_per_pass = 1 + i % 2;
                 simulation->min_streaming_cells = i == 2 ? 0 : n + 1;
+                simulation->updates_in_place = i == 1;
                 const int total_steps = 400;
                 for (int step = 0; step < total_steps;) step += simulationAdvance(simulation, pool, thread_counts[i], simulation->time_step, call_steps[i] < total_steps - step ? call_steps[i] : total_steps - step, INFINITY);
                 uint64_t hash = 14695981039346656037u;
@@ -1784,6 +1787,7 @@ int main() {
                 scratch.used = 0;
                 if (!simulationInitialize(simulation, &arena, &scratch, pool, thread_counts[i], scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
                 const double time_step = 0.25 * simulation->cell_size;
+                simulation->updates_in_place = i == 1;
                 for (int step = 0; step < 120;) step += simulationAdvance(simulation, pool, thread_counts[i], time_step, call_steps[i] < 120 - step ? call_steps[i] : 120 - step, INFINITY);
                 const size_t value_count = (size_t)simulation->stride * (simulation->rows + 2), copy_start = arena.used;
                 // At the end of the arena, that is used again
@@ -1793,6 +1797,7 @@ int main() {
                 memcpy(previous, simulation->fields.displacement, value_count * sizeof(Real));
                 if (!simulationMakeMovable(simulation, &arena, arena_start, &scratch, 0, pool, thread_counts[i], scene, 0b100010, error, sizeof(error))) fatalError("%s", error);
                 for (size_t cell = 0; cell < value_count; cell++) if (simulation->has_fluid[cell]) kept_error = fmax(kept_error, fabs(simulation->fields.displacement[cell] - previous[cell]));
+                simulation->updates_in_place = i == 1; // it was initialized again
                 check(simulationIsMovable(simulation, 1) && simulationIsMovable(simulation, 5) && (test == 3 || !simulationIsMovable(simulation, 2)), "the shapes that were asked for can't be moved");
                 // One of them changes its mind, and the other starts later
                 const int total_steps = 700;
@@ -2111,6 +2116,7 @@ int main() {
                 simulation->uses_avx2 = simulation->uses_avx2 && i > 0;
                 simulation->steps_per_pass = 1 + i % 2;
                 simulation->min_streaming_cells = i == 2 ? 0 : n + 1;
+                simulation->updates_in_place = i == 3;
                 if (i == 3) simulation->columns_per_block = 1;
                 for (int step = 0; step < total_steps;) step += simulationAdvance(simulation, pool, thread_counts[i], simulation->time_step, call_steps[i] < total_steps - step ? call_steps[i] : total_steps - step, INFINITY);
                 uint64_t hash = 14695981039346656037u;

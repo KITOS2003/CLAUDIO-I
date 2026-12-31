@@ -142,13 +142,14 @@ struct Simulation {
     int steps_per_pass;      // 1 or 2 time steps each time that the grid is read
     int columns_per_block;   // approximately
     int min_streaming_cells; // smallest cells_per_side that writes results directly to memory
+    bool updates_in_place;   // passes write their result over their start, see simulation.cpp
 
     BoundaryCondition boundary_conditions[MAX_BOUNDARY_CONDITIONS];
     int boundary_condition_count;
 
     // Zero in cells without fluid
     SimulationFields fields;
-    SimulationFields next_fields; // result of the pass being computed
+    SimulationFields next_fields; // result of the pass being computed. In place, only of layer_fluxes
 
     // Rows of the inputs of all the stages but the first one, see simulation.cpp
     int max_thread_count;
@@ -156,6 +157,7 @@ struct Simulation {
     Real* thread_rows;
     Real* result_rows;
     Real* block_edges;
+    Real* band_edges; // see bandEdgeRow
 
     uint8_t* has_fluid;       // the cell is part of the simulation
     uint8_t* center_is_solid; // the value of the cell is an extrapolation, or it is in a layer
