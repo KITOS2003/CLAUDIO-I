@@ -467,6 +467,33 @@ processor at 2048). The amplitudes are only written when the simulation changes
 (`interfaceWaitForChange`). Anything new that moves by itself while paused has to set `is_moving`
 of `Interface`, or it stops 0.25 s after the last input. The tools don't wait, except with `WAITS=1`.
 
+## Simulation in the graphics card, a prototype
+
+In `prototypes/gpu`, the program doesn't use it. `run.sh` explains how to compare it with the processor. It has closed edges, obstacles,
+lenses, slopes that jump and walls that oscillate. Missing: absorbing and periodic edges, beams, charges, motions, and computing
+there what is shown.
+
+- Memory of this one (shared with the processor): reads 39 GB/s, writes 12, both 21.5 with two grids. One dispatch for each stage
+  would be about 17 ms per step at 2048, so each group does several steps of a tile in its shared memory
+- Tiles of 64 x 64 cells with their border, 16 KB of shared memory. Each invocation has 4 x 4 cells, and only shares u. From 72 up it is slower
+- Tiles without fluid are skipped, and the ones with boundaries have another shader. Those take about 3 times as long, 6 with slopes
+- Relative difference with the processor after 240 steps at 512, in 8 scenes: u 1e-6 to 3e-6. With 16 bits 2e-5 to 4e-5, and 6e-4 in v
+- Keeping the coefficients of the boundary cells in registers is not faster than reading them in every stage, and slower with slopes
+
+ms per step at 2048 with nothing else running, without the absorbing edges, beams and motions of the scenes. 32 bits do 3 steps per pass and 16 bits do 2:
+
+| Scene | Processor | 32 bits | 16 bits |
+|---|---|---|---|
+| box | 1.8 | 1.13 | 0.84 |
+| heart | 1.05 | 0.81 | 0.64 |
+| obstacles | 1.75 | 1.21 | 0.91 |
+| lens | 1.7 | 1.36 | 1.00 |
+| brewster (slopes) | 1.75 | 1.49 | 1.09 |
+| grating | 1.7 | 1.33 | 0.95 |
+| crystal | 1.85 | 1.73 | 1.30 |
+
+At 1024 it goes from 0.75 to 1.5 times the speed of the processor with 32 bits.
+
 ## Where things are
 
 - `src/interface.cpp`: panels, editor, shortcuts, files. `interfaceUpdate` is one long function.

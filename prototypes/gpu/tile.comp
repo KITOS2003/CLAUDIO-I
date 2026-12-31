@@ -1,5 +1,8 @@
 #version 450
 #extension GL_EXT_control_flow_attributes : require
+// Several time steps of a tile of the grid. See src/simulation.cpp for the stages of a step and IrregularCell.
+// MIXED: the tile has cells that are not regular. SLOPES: with the corner coefficients. LOADS_ONCE: keeps the
+// coefficients instead of reading them in every stage
 // T: cells per side of a tile with its border. STEPS per pass. FORMAT 0: rows of vec2(u, v), 1: blocks of 4x4 cells, 2: blocks in 16 bits
 const int H = 4 * STEPS, I = T - 2 * H, B = T / 4;
 layout(local_size_x = T / 4, local_size_y = T / 4) in;
@@ -11,7 +14,22 @@ layout(std430, binding = 1) writeonly buffer Out { Block result[]; };
 layout(std430, binding = 0) readonly buffer In { vec2 start[]; };
 layout(std430, binding = 1) writeonly buffer Out { vec2 result[]; };
 #endif
-layout(push_constant) uniform P { int n; float time_step, coefficient, damping; };
+// A block of 4x4 cells of a single medium, or solid with coefficient 0. In the others mixed is their index in mixed_cells, or -1
+struct BlockInfo { float coefficient; int mixed; };
+struct MixedCell {
+    vec4 neighbors; // left, right, bottom, top
+    float diagonal, damping, source;
+    int condition;
+#if SLOPES
+    vec4 corners;   // lower left, lower right, upper left, upper right
+#endif
+};
+layout(std430, binding = 2) readonly buffer Blocks { BlockInfo blocks[]; };
+layout(std430, binding = 3) readonly buffer MixedCells { MixedCell mixed_cells[]; };
+layout(std430, binding = 4) readonly buffer Tiles { uint tiles[]; };              // column and row, 16 bits each
+layout(std430, binding = 5) readonly buffer Values { float boundary_values[]; }; // for each stage of the command buffer and condition
+const int MAX_CONDITIONS = 32;
+layout(push_constant) uniform P { int n; float time_step, damping; int first_tile, first_stage; };
 shared float s[T * T];
 #define EACH(k) [[unroll]] for (int k = 0; k < 16; k++)
 int at(ivec2 block, int k) {
@@ -22,12 +40,16 @@ int at(ivec2 block, int k) {
 #endif
 }
 void main() {
-    const ivec2 own = ivec2(gl_LocalInvocationID.xy), base = ivec2(gl_WorkGroupID.xy) * I - H + own * 4;
-    float u[16], v[16], su[16], sv[16];
+    const ivec2 own = ivec2(gl_LocalInvocationID.xy), tile = ivec2(tiles[first_tile + gl_WorkGroupID.x] & 0xffffu, tiles[first_tile + gl_WorkGroupID.x] >> 16), base = tile * I - H + own * 4;
+    float u[16], v[16], su[16], sv[16], coefficient;
+    int mixed, flip;
     {   // closed edges are mirrors
         const bvec2 flips = bvec2(base.x < 0 || base.x >= n, base.y < 0 || base.y >= n);
         const ivec2 mirrored = ivec2(base.x < 0 ? -4 - base.x : base.x >= n ? 2 * n - 4 - base.x : base.x, base.y < 0 ? -4 - base.y : base.y >= n ? 2 * n - 4 - base.y : base.y) / 4;
-        const int flip = (flips.x ? 3 : 0) | (flips.y ? 12 : 0);
+        flip = (flips.x ? 3 : 0) | (flips.y ? 12 : 0);
+        const BlockInfo info = blocks[mirrored.y * (n / 4) + mirrored.x];
+        coefficient = info.coefficient;
+        mixed = info.mixed;
 #if FORMAT == 2
         const int b = mirrored.y * (n / 4) + mirrored.x;
         const vec2 scale = start[b].scale;
@@ -36,12 +58,16 @@ void main() {
         EACH(k) { vec2 x = start[at(mirrored, k ^ flip)]; u[k] = x.x; v[k] = x.y; }
 #endif
     }
+#if MIXED && LOADS_ONCE
+    MixedCell cells[16];
+    if (mixed >= 0) EACH(k) cells[k] = mixed_cells[mixed + (k ^ flip)];
+#endif
     const int corner = own.y * 4 * T + own.x * 4;
     const float steps[4] = float[4](time_step / 4.0, time_step / 3.0, time_step / 2.0, time_step);
     [[unroll]] for (int stage = 0; stage < H; stage++) {
         if (stage % 4 == 0) EACH(k) { su[k] = u[k]; sv[k] = v[k]; }
         // only the ones that others read
-        EACH(k) if (k < 4 || k >= 12 || (k & 3) == 0 || (k & 3) == 3) s[corner + (k >> 2) * T + (k & 3)] = u[k];
+        EACH(k) if (MIXED * SLOPES == 1 || k < 4 || k >= 12 || (k & 3) == 0 || (k & 3) == 3) s[corner + (k >> 2) * T + (k & 3)] = u[k];
         memoryBarrierShared(); barrier();
         float a[16];
         // At the edges of the tile anything will do, those cells are lost
@@ -51,6 +77,27 @@ void main() {
             const float l = x > 0 ? u[max(k - 1, 0)] : s[corner + y * T + left], r = x < 3 ? u[min(k + 1, 15)] : s[corner + y * T + right];
             const float d = y > 0 ? u[max(k - 4, 0)] : s[corner + x + below], t = y < 3 ? u[min(k + 4, 15)] : s[corner + x + above];
             a[k] = coefficient * (l + r + d + t - 4.0 * u[k]) - damping * v[k];
+#if MIXED
+            if (mixed >= 0) {
+#if LOADS_ONCE
+                #define CELL cells[k]
+#else
+                #define CELL mixed_cells[mixed + (k ^ flip)]
+#endif
+                vec4 neighbors = CELL.neighbors;
+                if ((flip & 3) != 0) neighbors = neighbors.yxzw;
+                if ((flip & 12) != 0) neighbors = neighbors.xywz;
+                a[k] = dot(neighbors, vec4(l, r, d, t)) - CELL.diagonal * u[k] - CELL.damping * v[k];
+                if (CELL.condition >= 0) a[k] += CELL.source * boundary_values[(first_stage + stage) * MAX_CONDITIONS + CELL.condition];
+#if SLOPES
+                vec4 corners = CELL.corners;
+                if ((flip & 3) != 0) corners = corners.yxwz;
+                if ((flip & 12) != 0) corners = corners.zwxy;
+                const int x0 = x > 0 ? x - 1 : left, x1 = x < 3 ? x + 1 : right, y0 = y > 0 ? (y - 1) * T : below, y1 = y < 3 ? (y + 1) * T : above;
+                a[k] += dot(corners, vec4(s[corner + y0 + x0], s[corner + y0 + x1], s[corner + y1 + x0], s[corner + y1 + x1]));
+#endif
+            }
+#endif
         }
         const float h = steps[stage % 4];
         EACH(k) { u[k] = su[k] + h * v[k]; v[k] = sv[k] + h * a[k]; }
