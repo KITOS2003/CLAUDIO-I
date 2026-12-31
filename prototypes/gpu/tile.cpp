@@ -1,7 +1,7 @@
 // Prototype of the time steps in the graphics card, compared with the processor. See run.sh for the arguments.
 //
-// It has closed edges, obstacles, lenses and oscillating walls. What it doesn't have is taken out of the scenes: absorbing
-// and periodic edges are closed, and there are no beams, charges nor motions.
+// It has closed and absorbing edges, obstacles, lenses and oscillating walls. What it doesn't have is taken out of the scenes:
+// periodic edges are closed, and there are no beams, charges nor motions.
 #include <vulkan/vulkan.h>
 
 #include "base.cpp"
@@ -15,11 +15,10 @@
 
 #include <stdlib.h>
 
-struct Constants { int n; float time_step, damping; int first_tile, first_stage; };
 struct Buffer { VkBuffer buffer; void* data; };
 
 static const int MAX_PASSES = 200; // in each command buffer
-static const int BINDINGS = 6;
+static const int BINDINGS = 11;
 
 static VkDevice device;
 static VkQueue queue;
@@ -72,7 +71,7 @@ static void createDevice() {
     set_info.bindingCount = BINDINGS;
     set_info.pBindings = bindings;
     check(vkCreateDescriptorSetLayout(device, &set_info, nullptr, &set_layout), "vkCreateDescriptorSetLayout");
-    VkPushConstantRange range = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Constants)};
+    VkPushConstantRange range = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(GpuConstants)};
     VkPipelineLayoutCreateInfo layout_info = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     layout_info.setLayoutCount = 1;
     layout_info.pSetLayouts = &set_layout;
@@ -141,8 +140,8 @@ int main(int argument_count, char** arguments) {
     if (sscanf(arguments[4], "%d_%d_%d_%d", &tile_size, &steps_per_pass, &format, &loads_once) != 4) fatalError("wrong variant");
     if (n % 4 != 0 || compared_steps % 12 != 0) fatalError("cells must be multiple of 4, and steps of 12");
 
-    const size_t scratch_size = simulationScratchSize(n), cell_count = (size_t)n * n;
-    MemoryArena arena = memoryArenaCreateFromSystem(simulationArenaSize(n, 16) + scratch_size + cell_count * (16 + sizeof(MixedCell)) + (100 << 20));
+    const size_t scratch_size = simulationScratchSize(n);
+    MemoryArena arena = memoryArenaCreateFromSystem(simulationArenaSize(n, 16) + scratch_size + (size_t)(n + 24) * (n + 24) * (32 + sizeof(MixedCell)) + (100 << 20));
     MemoryArena scratch = memoryArenaSplit(&arena, scratch_size);
     static ThreadPool pool;
     threadPoolInitialize(&pool, &arena, 16);
@@ -157,18 +156,19 @@ int main(int argument_count, char** arguments) {
     if (!gpuBuildTables(&tables, &simulation, &arena, tile_size, steps_per_pass)) fatalError("the prototype can't do this scene");
     const bool has_slopes = tables.has_slopes;
     const int* tile_counts = tables.tile_counts;
-    const int blocks_per_side = n / 4, tiles_per_side = tables.tiles_per_side, tile_count = tile_counts[0] + tile_counts[1];
-
     createDevice();
-    Buffer blocks = createBuffer((size_t)blocks_per_side * blocks_per_side * sizeof(BlockInfo));
-    memcpy(blocks.data, tables.blocks, (size_t)blocks_per_side * blocks_per_side * sizeof(BlockInfo));
+    Buffer blocks = createBuffer((size_t)(simulation.columns / 4) * (simulation.rows / 4) * sizeof(BlockInfo));
+    memcpy(blocks.data, tables.blocks, (size_t)(simulation.columns / 4) * (simulation.rows / 4) * sizeof(BlockInfo));
     const size_t mixed_size = has_slopes ? sizeof(MixedCell) : offsetof(MixedCell, corners);
     Buffer mixed = createBuffer(tables.mixed_count * mixed_size);
     for (int i = 0; i < tables.mixed_count; i++) memcpy((uint8_t*)mixed.data + i * mixed_size, &tables.mixed_cells[i], mixed_size);
-    Buffer tiles = createBuffer((size_t)tile_count * 4);
-    memcpy(tiles.data, tables.tiles, (size_t)tile_count * 4);
+    Buffer tiles = createBuffer((size_t)tables.tile_count * 4);
+    memcpy(tiles.data, tables.tiles, (size_t)tables.tile_count * 4);
     Buffer fields[2], values = createBuffer((size_t)MAX_PASSES * 4 * steps_per_pass * MAX_BOUNDARY_CONDITIONS * sizeof(float));
-    for (Buffer& field : fields) field = createBuffer(cell_count * 8);
+    for (Buffer& field : fields) field = createBuffer(gpuFieldsSize(&simulation, format));
+    Buffer layer_cells = createBuffer(tables.layer_cell_count * sizeof(LayerCell)), layer_fluxes[2];
+    memcpy(layer_cells.data, tables.layer_cells, tables.layer_cell_count * sizeof(LayerCell));
+    for (Buffer& fluxes : layer_fluxes) fluxes = createBuffer(tables.layer_cell_count * sizeof(LayerFlux));
     VkDescriptorSet sets[2];
     {
         VkDescriptorPoolSize pool_size = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 * BINDINGS};
@@ -182,7 +182,8 @@ int main(int argument_count, char** arguments) {
         VkDescriptorSetAllocateInfo info = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, descriptor_pool, 2, layouts};
         check(vkAllocateDescriptorSets(device, &info, sets), "vkAllocateDescriptorSets");
         for (int i = 0; i < 2; i++) {
-            const VkBuffer buffers[BINDINGS] = {fields[i].buffer, fields[1 - i].buffer, blocks.buffer, mixed.buffer, tiles.buffer, values.buffer};
+            const VkBuffer buffers[BINDINGS] = {fields[i].buffer, fields[1 - i].buffer, blocks.buffer, mixed.buffer, tiles.buffer, values.buffer,
+                values.buffer, values.buffer /* these two are only used by the program */, layer_cells.buffer, layer_fluxes[i].buffer, layer_fluxes[1 - i].buffer};
             for (int j = 0; j < BINDINGS; j++) {
                 VkDescriptorBufferInfo buffer_info = {buffers[j], 0, VK_WHOLE_SIZE};
                 VkWriteDescriptorSet write = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, sets[i], (uint32_t)j, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &buffer_info, nullptr};
@@ -190,14 +191,14 @@ int main(int argument_count, char** arguments) {
             }
         }
     }
-    VkPipeline pipelines[2];
-    for (int kind = 0; kind < 2; kind++) {
+    VkPipeline pipelines[GPU_TILE_KINDS];
+    for (int kind = 0; kind < GPU_TILE_KINDS; kind++) {
         char path[128];
-        snprintf(path, sizeof(path), "build/gpu_prototype/tile_%d_%d_%d_%d_%d_%d.spv", tile_size, steps_per_pass, format, kind, kind && has_slopes, kind && loads_once);
+        snprintf(path, sizeof(path), "build/gpu_prototype/tile_%d_%d_%d_%d_%d_%d_%d.spv", tile_size, steps_per_pass, format, kind == 1 || kind == 3, (kind == 1 || kind == 3) && has_slopes, (kind == 1 || kind == 3) && loads_once, kind < 2 ? 0 : kind - 1);
         pipelines[kind] = createPipeline(path);
     }
 
-    gpuPackFields(&simulation, format, fields[0].data);
+    gpuPackFields(&simulation, tables.blocks, format, fields[0].data, (LayerFlux*)layer_fluxes[0].data);
 
     const double time_step = simulation.time_step;
     double time = 0.0;
@@ -211,9 +212,10 @@ int main(int argument_count, char** arguments) {
         vkCmdWriteTimestamp(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, queries, 0);
         for (int pass = 0; pass < pass_count; pass++) {
             vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout, 0, 1, &sets[current], 0, nullptr);
-            for (int kind = 0; kind < 2; kind++) {
+            int first_tile = 0;
+            for (int kind = 0; kind < GPU_TILE_KINDS; first_tile += tile_counts[kind++]) {
                 if (tile_counts[kind] == 0) continue;
-                const Constants constants = {n, (float)time_step, (float)simulation.damping, kind * tile_counts[0], pass * 4 * steps_per_pass};
+                const GpuConstants constants = {n, (float)time_step, (float)simulation.damping, first_tile, pass * 4 * steps_per_pass, simulation.columns, simulation.rows, simulation.first_column, simulation.first_row, tables.tile_shift_x, tables.tile_shift_y};
                 vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines[kind]);
                 vkCmdPushConstants(commands, pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(constants), &constants);
                 vkCmdDispatch(commands, (uint32_t)tile_counts[kind], 1, 1);
@@ -235,27 +237,22 @@ int main(int argument_count, char** arguments) {
     };
 
     const char* name = strrchr(scene_path, '/') ? strrchr(scene_path, '/') + 1 : scene_path;
-    printf("%-22s %4d %s, tiles: %4d plain %4d mixed %4d solid | ", name, n, arguments[4], tile_counts[0], tile_counts[1], tiles_per_side * tiles_per_side - tile_count);
+    printf("%-22s %4d %s, tiles: %4d plain %4d mixed %4d+%d layer %4d solid | ", name, n, arguments[4], tile_counts[0], tile_counts[1], tile_counts[2], tile_counts[3], tables.solid_tile_count);
     if (compared_steps > 0) {
         for (int passes = compared_steps / steps_per_pass; passes > 0; passes -= 20) run(passes < 20 ? passes : 20);
         for (int step = 0; step < compared_steps;) step += simulationAdvance(&simulation, &pool, 8, time_step, compared_steps - step, INFINITY);
+        // In the domain and in the layers
+        const size_t grid_size = (size_t)simulation.stride * (simulation.rows + 2);
         double errors[2] = {}, norms[2] = {};
-        for (int row = 0; row < n; row++) {
-            for (int column = 0; column < n; column++) {
-                float result[2];
-                if (format == 2) {
-                    const uint32_t* block = (const uint32_t*)fields[current].data + ((size_t)(row / 4) * blocks_per_side + column / 4) * 18;
-                    const uint32_t bits = block[2 + row % 4 * 4 + column % 4];
-                    memcpy(result, block, sizeof(result));
-                    result[0] *= (float)(int16_t)(bits & 0xffff) / 32767.0f;
-                    result[1] *= (float)(int16_t)(bits >> 16) / 32767.0f;
-                } else memcpy(result, (const float*)fields[current].data + 2 * ((size_t)row * n + column), sizeof(result));
-                const int cell = simulationCell(&simulation, column, row);
-                const double expected[2] = {simulation.fields.displacement[cell], simulation.fields.velocity[cell]};
-                for (int i = 0; i < 2; i++) {
-                    errors[i] += (result[i] - expected[i]) * (result[i] - expected[i]);
-                    norms[i] += expected[i] * expected[i];
-                }
+        Real* expected[2] = {memoryArenaPushArray<Real>(&arena, grid_size), memoryArenaPushArray<Real>(&arena, grid_size)};
+        Real* const results[2] = {simulation.fields.displacement, simulation.fields.velocity};
+        for (int i = 0; i < 2; i++) memcpy(expected[i], results[i], grid_size * sizeof(Real));
+        gpuUnpackFields(&simulation, tables.blocks, format, fields[current].data, (const LayerFlux*)layer_fluxes[current].data);
+        for (int i = 0; i < 2; i++) {
+            for (size_t cell = 0; cell < grid_size; cell++) {
+                if (!simulation.has_fluid[cell]) continue;
+                errors[i] += (double)(results[i][cell] - expected[i][cell]) * (results[i][cell] - expected[i][cell]);
+                norms[i] += (double)expected[i][cell] * expected[i][cell];
             }
         }
         printf("difference after %d steps: u %.1e v %.1e\n", compared_steps, sqrt(errors[0] / norms[0]), sqrt(errors[1] / norms[1]));

@@ -3,6 +3,8 @@
 // Several time steps of a tile of the grid. See src/simulation.cpp for the stages of a step and IrregularCell.
 // MIXED: the tile has cells that are not regular. SLOPES: with the corner coefficients. LOADS_ONCE: keeps the
 // coefficients instead of reading them in every stage
+// LAYERS: it also has cells of the layers behind the absorbing edges, see computeLayerCells in src/simulation.cpp. With 1
+// their blocks are of a single medium without walls, that is much faster, and there are no boundaries. With 2 they can be any
 // T: cells per side of a tile with its border. STEPS per pass. FORMAT 0: rows of vec2(u, v), 1: blocks of 4x4 cells, 2: blocks in 16 bits
 layout(constant_id = 0) const int DONE_STEPS = STEPS; // it can do less
 const int H = 4 * STEPS, I = T - 2 * H, B = T / 4;
@@ -15,7 +17,8 @@ layout(std430, binding = 1) writeonly buffer Out { Block result[]; };
 layout(std430, binding = 0) readonly buffer In { vec2 start[]; };
 layout(std430, binding = 1) writeonly buffer Out { vec2 result[]; };
 #endif
-// A block of 4x4 cells of a single medium, or solid with coefficient 0. In the others mixed is their index in mixed_cells, or -1
+// A block of 4x4 cells of a single medium, or solid with coefficient 0. In the others mixed is their index in mixed_cells, or -1.
+// In the layers it is -2 minus their index in layer_cells and in the fluxes
 struct BlockInfo { float coefficient; int mixed; };
 struct MixedCell {
     vec4 neighbors; // left, right, bottom, top
@@ -37,35 +40,76 @@ layout(std430, binding = 6) buffer Amplitudes { float amplitudes[]; };
 layout(std430, binding = 7) buffer Most { uint max_amplitude; };
 shared uint group_max;
 #endif
-layout(push_constant) uniform P { int n; float time_step, damping; int first_tile, first_stage; };
+#if LAYERS
+struct LayerCell {
+    float left, right, bottom, top; // fluxes for each unit of difference
+    float wall, factor, damping;
+    float absorption_x, absorption_y, face_absorption_x, face_absorption_y; // in the center, in the left face and in the lower one
+    float source;
+    int condition;
+};
+struct LayerFlux { float left, bottom, wall; }; // what the layer adds to the ones of the left and lower faces, and of the walls
+layout(std430, binding = 8) readonly buffer LayerCells { LayerCell layer_cells[]; };
+layout(std430, binding = 9) readonly buffer LayersIn { LayerFlux start_fluxes[]; };
+layout(std430, binding = 10) writeonly buffer LayersOut { LayerFlux result_fluxes[]; };
+shared float shared_left[T / 4 * T], shared_bottom[T / 4 * T]; // of the first column and the first row of each block
+#endif
+// The grid has the layers, the domain is n x n cells from first_column and first_row
+layout(push_constant) uniform P { int n; float time_step, damping; int first_tile, first_stage, columns, rows, first_column, first_row, tile_shift_x, tile_shift_y; };
 shared float s[T * T];
 #define EACH(k) [[unroll]] for (int k = 0; k < 16; k++)
 int at(ivec2 block, int k) {
 #if FORMAT == 0
-    return (block.y * 4 + (k >> 2)) * n + block.x * 4 + (k & 3);
+    return (block.y * 4 + (k >> 2)) * columns + block.x * 4 + (k & 3);
 #else
-    return (block.y * (n / 4) + block.x) * 16 + k;
+    return (block.y * (columns / 4) + block.x) * 16 + k;
 #endif
 }
 void main() {
-    const ivec2 own = ivec2(gl_LocalInvocationID.xy), tile = ivec2(tiles[first_tile + gl_WorkGroupID.x] & 0xffffu, tiles[first_tile + gl_WorkGroupID.x] >> 16), base = tile * I - H + own * 4;
+    const ivec2 own = ivec2(gl_LocalInvocationID.xy), tile = ivec2(tiles[first_tile + gl_WorkGroupID.x] & 0xffffu, tiles[first_tile + gl_WorkGroupID.x] >> 16), base = tile * I - ivec2(tile_shift_x, tile_shift_y) - H + own * 4;
     float u[16], v[16], su[16], sv[16], coefficient;
     int mixed, flip;
     {   // closed edges are mirrors
-        const bvec2 flips = bvec2(base.x < 0 || base.x >= n, base.y < 0 || base.y >= n);
-        const ivec2 mirrored = ivec2(base.x < 0 ? -4 - base.x : base.x >= n ? 2 * n - 4 - base.x : base.x, base.y < 0 ? -4 - base.y : base.y >= n ? 2 * n - 4 - base.y : base.y) / 4;
+        const bvec2 flips = bvec2(base.x < 0 || base.x >= columns, base.y < 0 || base.y >= rows);
+        const ivec2 mirrored = ivec2(base.x < 0 ? -4 - base.x : base.x >= columns ? 2 * columns - 4 - base.x : base.x, base.y < 0 ? -4 - base.y : base.y >= rows ? 2 * rows - 4 - base.y : base.y) / 4;
         flip = (flips.x ? 3 : 0) | (flips.y ? 12 : 0);
-        const BlockInfo info = blocks[mirrored.y * (n / 4) + mirrored.x];
+        const BlockInfo info = blocks[mirrored.y * (columns / 4) + mirrored.x];
         coefficient = info.coefficient;
         mixed = info.mixed;
 #if FORMAT == 2
-        const int b = mirrored.y * (n / 4) + mirrored.x;
+        const int b = mirrored.y * (columns / 4) + mirrored.x;
         const vec2 scale = start[b].scale;
         EACH(k) { vec2 x = unpackSnorm2x16(start[b].values[k ^ flip]) * scale; u[k] = x.x; v[k] = x.y; }
 #else
         EACH(k) { vec2 x = start[at(mirrored, k ^ flip)]; u[k] = x.x; v[k] = x.y; }
 #endif
     }
+#if LAYERS
+    // Not the mirror images: nothing comes from the end of a layer, and near it the cells next to a closed edge don't read them
+    const bool is_layer = mixed < -1 && flip == 0;
+    float left_added[16], bottom_added[16], start_left[16], start_bottom[16];
+    EACH(k) {
+        left_added[k] = bottom_added[k] = 0.0;
+        if (is_layer) { left_added[k] = start_fluxes[-2 - mixed + k].left; bottom_added[k] = start_fluxes[-2 - mixed + k].bottom; }
+    }
+#if LAYERS == 2
+    float wall_added[16], start_wall[16];
+    EACH(k) { wall_added[k] = 0.0; if (is_layer) wall_added[k] = start_fluxes[-2 - mixed + k].wall; }
+#else
+    float flux = 0.0, factor = 0.0, absorption_x[4], absorption_y[4], face_absorption_x[4], face_absorption_y[4];
+    [[unroll]] for (int i = 0; i < 4; i++) {
+        absorption_x[i] = absorption_y[i] = face_absorption_x[i] = face_absorption_y[i] = 0.0;
+        if (is_layer) {
+            absorption_x[i] = layer_cells[-2 - mixed + i].absorption_x;
+            face_absorption_x[i] = layer_cells[-2 - mixed + i].face_absorption_x;
+            absorption_y[i] = layer_cells[-2 - mixed + 4 * i].absorption_y;
+            face_absorption_y[i] = layer_cells[-2 - mixed + 4 * i].face_absorption_y;
+        }
+    }
+    if (is_layer) { flux = layer_cells[-2 - mixed + 5].left; factor = layer_cells[-2 - mixed + 5].factor; }
+#endif
+    const int own_block = (own.y * B + own.x) * 4;
+#endif
 #if MIXED && LOADS_ONCE
     MixedCell cells[16];
     if (mixed >= 0) EACH(k) cells[k] = mixed_cells[mixed + (k ^ flip)];
@@ -76,8 +120,16 @@ void main() {
         if (stage % 4 == 0) EACH(k) { su[k] = u[k]; sv[k] = v[k]; }
         // only the ones that others read
         EACH(k) if (MIXED * SLOPES == 1 || k < 4 || k >= 12 || (k & 3) == 0 || (k & 3) == 3) s[corner + (k >> 2) * T + (k & 3)] = u[k];
+#if LAYERS
+        if (stage % 4 == 0) EACH(k) { start_left[k] = left_added[k]; start_bottom[k] = bottom_added[k]; }
+#if LAYERS == 2
+        if (stage % 4 == 0) EACH(k) start_wall[k] = wall_added[k];
+#endif
+        [[unroll]] for (int i = 0; i < 4; i++) { shared_left[own_block + i] = left_added[4 * i]; shared_bottom[own_block + i] = bottom_added[i]; }
+#endif
         memoryBarrierShared(); barrier();
         float a[16];
+        const float h = steps[stage % 4];
         // At the edges of the tile anything will do, those cells are lost
         const int left = own.x == 0 ? 0 : -1, right = own.x == B - 1 ? 3 : 4, below = own.y == 0 ? 0 : -T, above = own.y == B - 1 ? 3 * T : 4 * T;
         EACH(k) {
@@ -106,20 +158,50 @@ void main() {
 #endif
             }
 #endif
+#if LAYERS
+            if (is_layer) {
+                #define LAYER layer_cells[-2 - mixed + (k ^ flip)]
+#if LAYERS == 2
+                const float ax = LAYER.absorption_x, ay = LAYER.absorption_y, fx = LAYER.face_absorption_x, fy = LAYER.face_absorption_y;
+                const float left_flux = LAYER.left * (u[k] - l), right_flux = LAYER.right * (r - u[k]), bottom_flux = LAYER.bottom * (u[k] - d), top_flux = LAYER.top * (t - u[k]);
+                float wall_flux = LAYER.wall * u[k];
+                if (LAYER.condition >= 0) wall_flux -= LAYER.source * boundary_values[(first_stage + stage) * MAX_CONDITIONS + LAYER.condition];
+                #define FACTOR LAYER.factor
+                #define DAMPING LAYER.damping
+#else
+                const float ax = absorption_x[x], ay = absorption_y[y], fx = face_absorption_x[x], fy = face_absorption_y[y];
+                // Nothing goes through the end
+                const float left_flux = x == 0 && base.x == 0 ? 0.0 : flux * (u[k] - l), right_flux = x == 3 && base.x + 4 == columns ? 0.0 : flux * (r - u[k]);
+                const float bottom_flux = y == 0 && base.y == 0 ? 0.0 : flux * (u[k] - d), top_flux = y == 3 && base.y + 4 == rows ? 0.0 : flux * (t - u[k]);
+                #define FACTOR factor
+                #define DAMPING damping
+#endif
+                const float right_added = x < 3 ? left_added[min(k + 1, 15)] : own.x == B - 1 ? 0.0 : shared_left[own_block + 4 + y];
+                const float top_added = y < 3 ? bottom_added[min(k + 4, 15)] : own.y == B - 1 ? 0.0 : shared_bottom[own_block + 4 * B + x];
+                float force = (right_flux + right_added) - (left_flux + left_added[k]) + (top_flux + top_added) - (bottom_flux + bottom_added[k]);
+#if LAYERS == 2
+                force -= wall_flux + wall_added[k];
+                wall_added[k] = start_wall[k] + h * (ax + ay) * wall_flux;
+#endif
+                a[k] = FACTOR * force - (ax + ay + DAMPING) * v[k] - ax * ay * u[k];
+                // The cells that come after this one don't read them
+                left_added[k] = start_left[k] + h * ((ay - fx) * left_flux - fx * left_added[k]);
+                bottom_added[k] = start_bottom[k] + h * ((ax - fy) * bottom_flux - fy * bottom_added[k]);
+            }
+#endif
         }
-        const float h = steps[stage % 4];
         EACH(k) { u[k] = su[k] + h * v[k]; v[k] = sv[k] + h * a[k]; }
         memoryBarrierShared(); barrier();
     }
-    const bool is_lost = any(lessThan(own, ivec2(STEPS))) || any(greaterThanEqual(own, ivec2(B - STEPS))) || any(greaterThanEqual(base, ivec2(n)));
+    const bool is_lost = any(lessThan(own, ivec2(STEPS))) || any(greaterThanEqual(own, ivec2(B - STEPS))) || any(lessThan(base, ivec2(0))) || any(greaterThanEqual(base, ivec2(columns, rows)));
 #if VERTICES
     if (WRITES_VERTICES) {
         if (gl_LocalInvocationIndex == 0) group_max = 0;
         memoryBarrierShared(); barrier();
-        if (!is_lost && (mixed >= 0 || coefficient != 0.0)) {
+        if (!is_lost && (mixed >= 0 || (mixed == -1 && coefficient != 0.0))) {
             float most = 0.0;
             EACH(k) {
-                const int vertex = (base.y + (k >> 2)) * n + base.x + (k & 3);
+                const int vertex = (base.y - first_row + (k >> 2)) * n + base.x - first_column + (k & 3);
                 if (mixed >= 0 && amplitudes[vertex] >= 1e30) continue; // not in the fluid
                 amplitudes[vertex] = u[k];
                 most = max(most, abs(u[k]));
@@ -131,10 +213,18 @@ void main() {
     }
 #endif
     if (is_lost) return;
+#if LAYERS
+#if LAYERS == 1
+    #define WALL_ADDED(k) 0.0
+#else
+    #define WALL_ADDED(k) wall_added[k]
+#endif
+    if (is_layer) EACH(k) result_fluxes[-2 - mixed + k] = LayerFlux(left_added[k], bottom_added[k], WALL_ADDED(k));
+#endif
 #if FORMAT == 2
     vec2 most = vec2(1e-30);
     EACH(k) most = max(most, abs(vec2(u[k], v[k])));
-    const int b = (base.y / 4) * (n / 4) + base.x / 4;
+    const int b = (base.y / 4) * (columns / 4) + base.x / 4;
     result[b].scale = most;
     EACH(k) result[b].values[k] = packSnorm2x16(vec2(u[k], v[k]) / most);
 #else

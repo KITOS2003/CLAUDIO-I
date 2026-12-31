@@ -469,8 +469,8 @@ of `Interface`, or it stops 0.25 s after the last input. The tools don't wait, e
 
 ## Simulation in the graphics card, a prototype
 
-In `prototypes/gpu`, the program doesn't use it. `run.sh` explains how to compare it with the processor. It has closed edges, obstacles,
-lenses, slopes that jump and walls that oscillate. Missing: absorbing and periodic edges, beams, charges, motions, and computing
+In `prototypes/gpu`, the program doesn't use it. `run.sh` explains how to compare it with the processor. It has closed and absorbing edges, obstacles,
+lenses, slopes that jump and walls that oscillate. Missing: periodic edges, beams, charges, motions, and computing
 there what is shown.
 
 - Memory of this one (shared with the processor): reads 39 GB/s, writes 12, both 21.5 with two grids. One dispatch for each stage
@@ -501,7 +501,7 @@ same simplified scenes, to compare. The commands go before the drawing ones of e
 `prototypes/gpu/vertices.comp` writes the amplitudes. How many steps fit in a frame comes from the times of the previous ones.
 Dragging, probes, averages and flow don't work with it.
 
-At 2048 in full screen with vsync, 60 Hz, `obstacles`. Frames per second and percentage of the requested speed:
+The next numbers are from before the absorbing edges, that were closed. At 2048 in full screen with vsync, 60 Hz, `obstacles`. Frames per second and percentage of the requested speed:
 
 | | Processor | 32 bits | 16 bits |
 |---|---|---|---|
@@ -512,6 +512,15 @@ At 2048 in full screen with vsync, 60 Hz, `obstacles`. Frames per second and per
 At 0.3 in 3D, processor against 16 bits: `heart` 52 fps 99% / 60 100%, `lens` 47 90% / 60 100%, `crystal` 45 87% / 60 100%.
 A step takes the same as alone, 1.2 and 0.9 ms. The last pass of each frame writes the vertices, 0.9 ms more, and with `vertices.comp`, that
 is only for the frames without steps, 3.2. The rest of the frame is 4 ms in 2D and 6 in 3D.
+
+With the absorbing edges, 3D at speed 0.3, processor against 16 bits: `obstacles` 43 fps 53% / 60 73%, `lens` 43 61% / 60 85%, `crystal` 43 59% / 60 56%,
+`brewster` 43 61% / 60 56%. With 32 bits `obstacles` has 60 37%. ms per step alone: `obstacles` 1.25 (processor 2.1, 32 bits 1.62), `crystal` 1.63 (2.2, 2.12).
+
+- The 12 cells of a layer are 3 blocks, so the grid of the shaders has the layers too, and the values that they add to the fluxes are in other buffers
+- The tiles with layers of a single medium without walls have their own shader (`LAYERS` 1). The general one (2) takes all the registers and is 3 or 4 times slower
+- Nothing comes from the end of a layer, and next to a layer the cells of a closed edge don't use mirror images: those would need the ones of the layer
+- The tiles are centered, or with 16 bits the ones that touch the edges are 255 instead of 172
+- `RADV_DEBUG=shaderstats,nocache` shows registers and instructions of each shader
 
 **The buffers have to be in the memory of the graphics device**, 1 GB here that is shared with the browser and the rest. When they don't fit
 the driver moves them to the one of the system without saying it, and a step goes from 1.2 to 3.0 (one of the fields) or 4.4 ms

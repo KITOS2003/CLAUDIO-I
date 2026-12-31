@@ -19,9 +19,10 @@ done
 for bits in "32 -DFORMAT=0 -DSTEPS=3" "16 -DFORMAT=2 -DSTEPS=2"; do
     read -r name options <<< "$bits"
     options+=" -DT=64 -DLOADS_ONCE=0 -DVERTICES=1"
-    glslang -V --quiet --vn gpu_${name}_plain_spirv -DMIXED=0 -DSLOPES=0 $options -o build/gpu_${name}_plain.spirv.h prototypes/gpu/tile.comp
-    glslang -V --quiet --vn gpu_${name}_mixed_spirv -DMIXED=1 -DSLOPES=0 $options -o build/gpu_${name}_mixed.spirv.h prototypes/gpu/tile.comp
-    glslang -V --quiet --vn gpu_${name}_slopes_spirv -DMIXED=1 -DSLOPES=1 $options -o build/gpu_${name}_slopes.spirv.h prototypes/gpu/tile.comp
+    for variant in "plain 0 0 0" "mixed 1 0 0" "slopes 1 1 0" "simple_layers 0 0 1" "layers 1 0 2" "layers_slopes 1 1 2"; do
+        read -r variant mixed slopes layers <<< "$variant"
+        glslang -V --quiet --vn gpu_${name}_${variant}_spirv -DMIXED=$mixed -DSLOPES=$slopes -DLAYERS=$layers $options -o build/gpu_${name}_$variant.spirv.h prototypes/gpu/tile.comp
+    done
     glslang -V --quiet --vn gpu_${name}_vertices_spirv $options -o build/gpu_${name}_vertices.spirv.h prototypes/gpu/vertices.comp
 done
 
