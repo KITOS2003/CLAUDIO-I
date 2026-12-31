@@ -1986,10 +1986,11 @@ int main() {
             check(momentum_error < 0.03, "the waves don't lose the momentum that a shape gets");
         }
 
-        // The height of a wave changes as much as its frequency in a mirror that moves, like the one of light
+        // A mirror that moves changes the height of a wave as much as its frequency, like the one of light
         for (int test = 0; test < 4; test++) {
-            const double speed = test % 2 ? 0.24 : -0.24, exact = (1.0 - speed) / (1.0 + speed), width = 0.1;
-            double heights[2];
+            const double speed = test % 2 ? 0.24 : -0.24, ratio = (1.0 - speed) / (1.0 + speed), height = test < 2 ? ratio : -ratio, width = 0.1;
+            const double end_time = speed < 0.0 ? 1.0 : 1.3, meeting_time = 0.65 / (1.0 - speed), reflected_center = 0.25 + speed * meeting_time - (end_time - meeting_time);
+            double errors[2], heights[2];
             for (int i = 0; i < 2; i++) {
                 const int n = 128 << i;
                 arena.used = arena_start;
@@ -2000,24 +2001,31 @@ int main() {
                 sceneAddRectangle(scene, SHAPE_OBSTACLE, condition, {{0.4, 0.0}, 0.3, 2.5, 0.0});
                 scene->shapes[0].motion.velocity.x = speed;
                 if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
-                for (int cell = 0; cell < n * n; cell++) {
-                    const double position = -1.0 + (cell % n + 0.5) * simulation->cell_size + 0.4;
-                    const int grid_cell = simulationCell(simulation, cell % n, cell / n);
-                    if (!simulation->has_fluid[grid_cell] || position > 0.6) continue;
-                    simulation->fields.displacement[grid_cell] = 0.5 * sqrt(M_PI) * width * erfc(position / width);
-                    simulation->fields.velocity[grid_cell] = exp(-position * position / (width * width));
+                // Behind the pulse the displacement is not zero, also in the layer
+                for (int cell = 0; cell < simulation->stride * (simulation->rows + 2); cell++) {
+                    const double position = -1.0 + (cell % simulation->stride - simulation->first_column - 0.5) * simulation->cell_size + 0.4;
+                    if (!simulation->has_fluid[cell] || position > 0.6) continue;
+                    simulation->fields.displacement[cell] = 0.5 * sqrt(M_PI) * width * erfc(position / width);
+                    simulation->fields.velocity[cell] = exp(-position * position / (width * width));
                 }
-                const double end_time = speed < 0.0 ? 1.0 : 1.3;
                 const int step_count = (int)ceil(end_time / simulation->time_step);
                 simulationAdvance(simulation, pool, core_count, end_time / step_count, step_count, INFINITY);
+                double square_sum = 0.0;
+                int count = 0;
                 heights[i] = 0.0;
                 for (int column = 0; column < n; column++) {
-                    const double value = simulationWave(simulation)[simulationCell(simulation, column, n / 2)];
+                    const int cell = simulationCell(simulation, column, n / 2);
+                    const double x = -1.0 + (column + 0.5) * simulation->cell_size, position = (x - reflected_center) * ratio / width;
+                    if (!simulation->has_fluid[cell] || simulation->center_is_solid[cell] || x > 0.25 + speed * end_time) continue;
+                    const double value = simulationWave(simulation)[cell], difference = value - height * exp(-position * position);
+                    square_sum += difference * difference;
+                    count++;
                     if (fabs(value) > fabs(heights[i])) heights[i] = value;
                 }
+                errors[i] = sqrt(square_sum / count);
             }
-            printf("%s mirror at %5.2f: reflected height %.4f with 128 cells, %.4f with 256, exact %.4f\n", test < 2 ? "Neumann" : "Dirichlet", speed, heights[0], heights[1], test < 2 ? exact : -exact);
-            check(fabs(heights[1] - (test < 2 ? exact : -exact)) < 0.01 * exact, "a mirror that moves does not reflect the right height");
+            printf("%s mirror at %5.2f: reflected height %.4f, exact %.4f, rms error %.1e with 128 cells, %.1e with 256, order %.2f\n", test < 2 ? "Neumann" : "Dirichlet", speed, heights[1], height, errors[0], errors[1], log2(errors[0] / errors[1]));
+            check(errors[1] < 0.01 * ratio && log2(errors[0] / errors[1]) > 1.8, "a mirror that moves does not reflect the right wave");
         }
 
         createScene(BOUNDARY_NEUMANN, BOUNDARY_NEUMANN, 0.6);
