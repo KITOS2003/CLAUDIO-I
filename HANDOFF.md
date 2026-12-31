@@ -75,13 +75,19 @@ Lenses (stage 3):
 - What is conserved in each place when a lens moves is density * u_t (`changeDensityTask`): u and
   stiffness * du/dn + V_n * density * u_t are continuous in its boundary. The heights of what is reflected and
   transmitted are the ones of a still lens, and the lengths change. Order 1.9 against that exact solution
-- **For the user to decide: light drag.** This is a medium whose properties move, like a pattern that travels, and
-  nothing drags the waves inside. In a piece of glass that moves they would be dragged (Fizeau), an effect of the same
-  order as the speed. The Lagrangian with it, exact for light, is s/2 (u_t^2 - |grad u|^2) + (density - s)/2 *
-  gamma^2 (u_t + V . grad u)^2 with c = 1. It needs new terms in all the cells inside of moving lenses, also in the
-  fast loop of the regular ones
+- **Light drag, decided by the user on 2026-12-31**, in the branch `potential-prototype`. The waves inside of a moving lens go at
+  (1/n + V) / (1 + V/n), like light in glass (Fizeau). The Lagrangian is s/2 (u_t^2 - |grad u|^2) + k/2 (u_t + V . grad u)^2
+  with k = (density - s) / (1 - V^2) and c = 1. The usual equations are the case of V only in the shape, and `addDrag`
+  adds the rest in the rows that have moving lenses. When they move, density * u_t + k V . grad u is conserved
+  (`measureDragTask` before anything changes, `updateDragTask` after). Only lenses slower than what is outside drag
+- The surface of the lenses that can move is 4 cells wide (`blendMovingLensesTask`). A sharp one sends ripples each time that it
+  crosses a cell, that in the velocity (the wave that is shown) are 0.08 with any number of cells. Now they are 0.002 with 512.
+  Still lenses and walls are sharp. If the slope jumps, the width leaves a small error of first order: 7e-4 with 512
+- A free lens has part of the momentum of the waves that are inside (`lens_momenta`): the rest is s * u_t * grad u
+- Not done: the layers behind the absorbing edges have no drag, so a moving lens that touches one may reflect a bit.
+  It is stable, the reflection has not been measured
 - The speed limits are relative to the slowest lens of the scene, even if it does not move
-- In the program at 1024 the scene `scan` runs at 92% of the requested speed, 2.2 to 2.5 ms per step
+- At 1024 `scan` takes 3.5 ms per step with drag, 2.4 without it. `push` 1.3 and 1.2. In still scenes nothing changes
 
 Dragging in the simulation (stage 4), in 2D, with "Drag shapes":
 
@@ -151,9 +157,6 @@ ms per step with 8 threads and closed edges. The time step is also a bit smaller
      how links are created, shown and removed
 2. **Physics of moving shapes. The user has not decided yet**, ask before writing anything. Details in
    "Moving shapes, finished":
-   - Light drag: if a lens that moves should drag the waves inside (Fizeau). Now it doesn't, it is like a pattern
-     that travels. For light in glass the drag is the correct thing. It costs new terms in all the cells
-     inside of moving lenses, also in the fast loop
    - Shapes pushed by the waves: the rules now are no turning, no friction, and going through each other and through
      everything else. They were chosen without the user, who may want to change any of them
 3. **Port to Windows. For later.** Studied on 2026-12-30 by reading the code, nothing is written or compiled. It

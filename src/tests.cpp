@@ -1595,22 +1595,23 @@ int main() {
             check(errors[1] < 0.01 && (order > 1.6 || errors[1] < 2e-3), "a moving boundary does not reflect waves as it should");
         }
 
-        // A pulse that enters a lens that moves. The heights are the same as if it was still, and the lengths are not
+        // A pulse that enters a lens that moves. The heights are the same as if it was still, and the lengths are not. Slow lenses drag
+        // the waves: their speed inside is the relativistic sum of both
         for (int test = 0; test < 6; test++) {
             const double velocity = test % 2 == 0 ? 0.2 : -0.2, end_time = 1.0, lens_start = 0.2;
             const double lens_speed = test == 4 || test == 5 ? 1.8 : 1.0 / 1.5, slope_ratio = test == 2 || test == 3 ? 2.25 : 1.0;
-            const double impedance = 1.0 / (slope_ratio * lens_speed);
+            const double impedance = 1.0 / (slope_ratio * lens_speed), inner_speed = lens_speed < 1.0 ? (lens_speed + velocity) / (1.0 + lens_speed * velocity) : lens_speed;
             auto evaluate = [&](double x, double time) {
                 auto pulse = [](double position) { return exp(-(position + 0.35) * (position + 0.35) / 0.04); };
                 if (x < lens_start + velocity * time) {
                     const double contact_time = (x + time - lens_start) / (1.0 + velocity);
                     return pulse(x - time) + (1.0 - impedance) / (1.0 + impedance) * pulse(lens_start - (1.0 - velocity) * contact_time);
                 }
-                const double contact_time = (x - lens_speed * time - lens_start) / (velocity - lens_speed);
+                const double contact_time = (x - inner_speed * time - lens_start) / (velocity - inner_speed);
                 return 2.0 / (1.0 + impedance) * pulse(lens_start - (1.0 - velocity) * contact_time);
             };
-            double errors[2];
-            for (int i = 0; i < 2; i++) {
+            double errors[3], wave_errors[3];
+            for (int i = 0; i < 3; i++) {
                 const int n = 64 << i;
                 arena.used = arena_start;
                 scratch.used = 0;
@@ -1623,7 +1624,7 @@ int main() {
                 scene->shapes[0].motion.velocity.x = velocity;
                 if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
                 const int step_count = (int)ceil(end_time / simulation->time_step);
-                double square_sum = 0.0;
+                double square_sum = 0.0, wave_square_sum = 0.0;
                 for (int pass = 0; pass < 2; pass++) {
                     for (int row = 0; row < n; row++) {
                         for (int column = 0; column < n; column++) {
@@ -1635,16 +1636,76 @@ int main() {
                             } else {
                                 const double difference = simulation->fields.displacement[cell] - evaluate(x, end_time);
                                 square_sum += difference * difference;
+                                // The velocity is the wave, and it jumps in the surface of the lens
+                                if (fabs(x - lens_start - velocity * end_time) < LENS_SURFACE_CELLS * simulation->cell_size) continue;
+                                const double wave_difference = simulation->fields.velocity[cell] - (evaluate(x, end_time + epsilon) - evaluate(x, end_time - epsilon)) / (2.0 * epsilon);
+                                wave_square_sum += wave_difference * wave_difference;
                             }
                         }
                     }
                     if (pass == 0) simulationAdvance(simulation, pool, core_count, end_time / step_count, step_count, INFINITY);
                 }
                 errors[i] = sqrt(square_sum) / n;
+                wave_errors[i] = sqrt(wave_square_sum) / n;
             }
             const double order = log2(errors[0] / errors[1]);
-            printf("lens of speed %.2f and slope ratio %.2f at %5.2f: rms error %.2e with 64 cells, %.2e with 128, order %.2f\n", lens_speed, slope_ratio, velocity, errors[0], errors[1], order);
+            printf("lens of speed %.2f and slope ratio %.2f at %5.2f: rms error %.2e with 64 cells, %.2e with 128, order %.2f. Of the velocity %.2e, %.2e, %.2e with 256\n", lens_speed, slope_ratio, velocity, errors[0], errors[1], order, wave_errors[0], wave_errors[1], wave_errors[2]);
             check(errors[1] < 0.01 && (order > 1.6 || errors[1] < 2e-3), "waves don't enter a moving lens as they should");
+            // With a sharp surface the ripples would be 0.08 with any number of cells
+            check(wave_errors[2] < 0.03 && wave_errors[2] < 0.35 * wave_errors[1], "a moving lens makes ripples");
+        }
+
+        // The same in other direction, where the edges have not arrived yet
+        for (int test = 0; test < 2; test++) {
+            const double velocity = test == 0 ? 0.25 : -0.25, side_velocity = 0.15, end_time = 0.5, slope_ratio = test == 0 ? 1.0 : 1.7, index = 1.5, x_part = 0.8, y_part = 0.6;
+            // Being V the velocity across the surface, w the frequency and q the wave number inside: s (w^2 - q^2) + k (w - V q)^2 = 0
+            const double stiffness = 1.0 / slope_ratio, drag = stiffness * (index * index - 1.0) / (1.0 - velocity * velocity - side_velocity * side_velocity);
+            const double a = stiffness + drag, b = -2.0 * drag * velocity, c = drag * velocity * velocity - stiffness;
+            const double inner_speed = (-b + sqrt(b * b - 4.0 * a * c)) / (2.0 * a);
+            // In the surface u and its flux are continuous: the flux of a wave f(x - speed t), in units of f', less the momentum that the surface goes through
+            const double inner_flux = stiffness + drag * velocity * (inner_speed - velocity) - velocity * (stiffness * inner_speed + drag * (inner_speed - velocity));
+            const double inner_factor = 1.0 / (inner_speed - velocity), incident_factor = 1.0 / (1.0 - velocity), reflected_factor = 1.0 / (1.0 + velocity);
+            const double inner_ratio = inner_flux * inner_factor, outer_ratio = (1.0 - velocity) * incident_factor, reflected_ratio = (1.0 + velocity) * reflected_factor;
+            const double transmitted = (outer_ratio + reflected_ratio) / (inner_ratio + reflected_ratio), reflected = transmitted - 1.0;
+            auto evaluate = [&](double x, double time) {
+                auto pulse = [](double position) { return exp(-(position + 0.2) * (position + 0.2) / 0.0064); };
+                if (x < velocity * time) return pulse(x - time) + reflected * pulse(-(1.0 - velocity) * (x + time) / (1.0 + velocity));
+                return transmitted * pulse((1.0 - velocity) * (x - inner_speed * time) / (inner_speed - velocity));
+            };
+            double errors[2];
+            for (int i = 0; i < 2; i++) {
+                const int n = 128 << i;
+                arena.used = arena_start;
+                scratch.used = 0;
+                emptyScene(scene, {BOUNDARY_ABSORBING});
+                sceneAddRectangle(scene, SHAPE_LENS, 0, {{2.0 * x_part, 2.0 * y_part}, 4.0, 6.0, atan2(y_part, x_part) * 180.0 / M_PI});
+                scene->shapes[0].wave_speed = 1.0 / index;
+                scene->shapes[0].slope_ratio = slope_ratio;
+                scene->shapes[0].motion.velocity = {velocity * x_part - side_velocity * y_part, velocity * y_part + side_velocity * x_part};
+                if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+                const int step_count = (int)ceil(end_time / simulation->time_step);
+                double square_sum = 0.0;
+                int count = 0;
+                for (int pass = 0; pass < 2; pass++) {
+                    for (int cell_index = 0; cell_index < n * n; cell_index++) {
+                        const int cell = simulationCell(simulation, cell_index % n, cell_index / n);
+                        const double x = -1.0 + (cell_index % n + 0.5) * simulation->cell_size, y = -1.0 + (cell_index / n + 0.5) * simulation->cell_size, across = x * x_part + y * y_part, epsilon = 1e-4;
+                        if (pass == 0) {
+                            simulation->fields.displacement[cell] = evaluate(across, 0.0);
+                            simulation->fields.velocity[cell] = (evaluate(across, epsilon) - evaluate(across, -epsilon)) / (2.0 * epsilon);
+                        } else if (hypot(x, y) < 0.45) {
+                            const double difference = simulation->fields.displacement[cell] - evaluate(across, end_time);
+                            square_sum += difference * difference;
+                            count++;
+                        }
+                    }
+                    if (pass == 0) simulationAdvance(simulation, pool, core_count, end_time / step_count, step_count, INFINITY);
+                }
+                errors[i] = sqrt(square_sum / count);
+            }
+            const double order = log2(errors[0] / errors[1]);
+            printf("lens that moves at an angle, %5.2f across: rms error %.2e with 128 cells, %.2e with 256, order %.2f\n", velocity, errors[0], errors[1], order);
+            check(errors[1] < 0.01 && (order > 1.6 || errors[1] < 2e-3), "a moving lens does not drag waves the same in all directions");
         }
 
         // Everything that can move, around a lens and through the edges
@@ -1935,7 +1996,8 @@ int main() {
             }
             check(energy_errors[1] < 0.005 && (momentum_errors[1] < 0.01 || (momentum_errors[1] < 0.04 && momentum_errors[1] < 0.4 * momentum_errors[0])), "energy or momentum are lost when waves push something");
         }
-        // In any direction, also with the curves clockwise. The waves go up and to the right, and through the edges
+        // In any direction, also with the curves clockwise. The waves go up and to the right, and through the edges. Inside of a lens
+        // that drags them, only this part of the momentum is not of the lens: stiffness * u_t * grad u
         for (int test = 0; test < 5; test++) {
             const int n = 192;
             arena.used = arena_start;
@@ -1973,7 +2035,8 @@ int main() {
                             const double difference = simulation->has_fluid[neighbors[side]] ? simulation->fields.displacement[neighbors[side]] - simulation->fields.displacement[cell] : condition < 0 || scene->boundary_conditions[condition].type == BOUNDARY_NEUMANN ? 0.0 : -simulation->fields.displacement[cell];
                             slopes[side / 2] += (side % 2 ? 0.5 : -0.5) * difference;
                         }
-                        const double factor = -simulation->preparation->cells->mass[(row + 1) * (n + 2) + column + 1] * simulation->fields.velocity[cell] * simulation->cell_size;
+                        const CutCells* cells = simulation->preparation->cells;
+                        const double factor = -(cells->mass[(row + 1) * (n + 2) + column + 1] - (cells->drag_density ? cells->drag_density[(row + 1) * (n + 2) + column + 1] : 0.0f)) * simulation->fields.velocity[cell] * simulation->cell_size;
                         momenta[moment] = {momenta[moment].x + factor * slopes[0], momenta[moment].y + factor * slopes[1]};
                     }
                 }

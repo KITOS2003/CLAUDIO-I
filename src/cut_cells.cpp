@@ -73,7 +73,7 @@ static int intersectLine(const EdgeBuckets* buckets, int* windings, int fixed_ax
             const FlatEdge* edge = &buckets->edges[bucket_edges[i]];
             double start = edge->start[fixed_axis], end = edge->end[fixed_axis];
             if ((start <= fixed_position) == (end <= fixed_position)) continue;
-            if (edge->shape_type == SHAPE_LENS && !material_changes) continue;
+            if (edge->shape_type == SHAPE_LENS && (!material_changes || surfaceMovingShape(edge->surface) >= 0)) continue; // see blendMovingLenses
             if (crossing_count == MAX_LINE_TRANSITIONS) return -1;
             double t = (fixed_position - start) / (end - start);
             LineCrossing crossing;
@@ -191,6 +191,9 @@ struct TraceTask {
     double* line_changes; // the same, zero between lines
     double* line_masses;  // the same, null without lenses
     double* line_stiffnesses; // null if the slope is continuous
+    float* lens_distances;    // TILE_CELLS rows for each thread, null without moving lenses
+    int* lens_windings;       // the same, with one more in each row
+    int next_blended[2];
     int max_fragment_count;
     int* free_fragments; // of touched cells, to use them again. Null the first time
     int free_fragment_count;
@@ -433,6 +436,121 @@ static void traceTask(ThreadPool* pool, int thread_index, int, void* data) {
     }
 }
 
+// Puts the lenses that can move over the materials of the rest, see moving_lens
+static void blendMovingLensesTask(ThreadPool* pool, int thread_index, int, void* data) {
+    TraceTask* task = (TraceTask*)data;
+    CutCells* cells = task->cells;
+    const EdgeBuckets* buckets = task->buckets;
+    const int n = cells->cells_per_side, stride = cells->stride, tiles_per_side = (n + TILE_CELLS - 1) / TILE_CELLS;
+    float* distances = task->lens_distances + (size_t)thread_index * TILE_CELLS * (n + 1); // squares, in cells
+    int* windings = task->lens_windings + (size_t)thread_index * TILE_CELLS * (n + 1);
+    const double reach = 0.5 * LENS_SURFACE_CELLS;
+    int first_row, last_row, first, last;
+    while (threadPoolNextItems(&task->next_blended[0], n, TILE_CELLS, &first_row, &last_row)) {
+        const uint8_t* row_tiles = task->touched_tiles ? task->touched_tiles + first_row / TILE_CELLS * tiles_per_side : nullptr;
+        for (int tile = 0; nextTouchedCells(row_tiles, 1, n, &tile, &first, &last);) for (int row = first_row; row < last_row; row++) {
+            memset(cells->moving_lens + (size_t)(row + 1) * stride + first + 1, 0, last - first);
+            memset(cells->drag_density + (size_t)(row + 1) * stride + first + 1, 0, (last - first) * sizeof(float));
+        }
+        // The edges of each shape are together
+        for (int edge_index = buckets->fixed_edge_count; edge_index < buckets->edge_count;) {
+            const int shape_index = surfaceMovingShape(buckets->edges[edge_index].surface), first_edge = edge_index;
+            const bool is_lens = buckets->edges[edge_index].shape_type == SHAPE_LENS;
+            const Material material = is_lens ? buckets->lens_materials[buckets->edges[edge_index].contour] : Material{};
+            if (is_lens) {
+                for (int i = 0; i < TILE_CELLS * (n + 1); i++) distances[i] = INFINITY;
+                memset(windings, 0, TILE_CELLS * (n + 1) * sizeof(int));
+            }
+            bool is_near = false;
+            for (; edge_index < buckets->edge_count && surfaceMovingShape(buckets->edges[edge_index].surface) == shape_index; edge_index++) {
+                const FlatEdge* edge = &buckets->edges[edge_index];
+                const double x0 = edge->start[0], y0 = edge->start[1], x1 = edge->end[0], y1 = edge->end[1];
+                if (!is_lens || fmax(y0, y1) < first_row - reach || fmin(y0, y1) > last_row + reach) continue;
+                is_near = true;
+                const double square_length = (x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0);
+                for (int row = first_row; row < last_row; row++) {
+                    const double y = row + 0.5;
+                    if ((y0 <= y) != (y1 <= y)) {
+                        const double x = x0 + (x1 - x0) * (y - y0) / (y1 - y0);
+                        const int cell = x <= 0.5 ? 0 : x > n - 0.5 ? n : (int)ceil(x - 0.5); // the first one after it
+                        windings[(row - first_row) * (n + 1) + cell] += y1 > y0 ? 1 : -1;
+                    }
+                    if (y < fmin(y0, y1) - reach || y > fmax(y0, y1) + reach) continue;
+                    // Only the part of the edge that is near this row
+                    double low = fmin(x0, x1), high = fmax(x0, x1);
+                    if (fabs(y1 - y0) > 1.0) {
+                        const double t0 = fmin(fmax((y - reach - y0) / (y1 - y0), 0.0), 1.0), t1 = fmin(fmax((y + reach - y0) / (y1 - y0), 0.0), 1.0);
+                        low = fmin(x0 + t0 * (x1 - x0), x0 + t1 * (x1 - x0));
+                        high = fmax(x0 + t0 * (x1 - x0), x0 + t1 * (x1 - x0));
+                    }
+                    const int start = (int)fmax(ceil(low - reach - 0.5), 0.0), end = (int)fmin(floor(high + reach - 0.5), n - 1.0);
+                    for (int column = start; column <= end; column++) {
+                        const double dx = column + 0.5 - x0, dy = y - y0;
+                        const double t = square_length > 0.0 ? fmin(fmax((dx * (x1 - x0) + dy * (y1 - y0)) / square_length, 0.0), 1.0) : 0.0;
+                        const double along = dx - t * (x1 - x0), across = dy - t * (y1 - y0);
+                        float* distance = &distances[(row - first_row) * (n + 1) + column];
+                        *distance = fminf(*distance, (float)(along * along + across * across));
+                    }
+                }
+            }
+            if (first_edge == edge_index) break;
+            if (!is_near) continue;
+            const double lens_excess = fmax(material.density - material.stiffness, 0.0);
+            for (int row = first_row; row < last_row; row++) {
+                int winding = 0, column = 0;
+                for (int tile = 0; nextTouchedCells(row_tiles, 1, n, &tile, &first, &last);) {
+                    for (; column < first; column++) winding += windings[(row - first_row) * (n + 1) + column];
+                    for (; column < last; column++) {
+                        winding += windings[(row - first_row) * (n + 1) + column];
+                        const double square = distances[(row - first_row) * (n + 1) + column];
+                        const bool is_surface = square < reach * reach;
+                        if (!is_surface && winding == 0) continue;
+                        const size_t cell = (size_t)(row + 1) * stride + column + 1;
+                        const double volume = cells->volume[cell];
+                        double share = 1.0;
+                        if (is_surface) {
+                            const double position = (winding != 0 ? 1.0 : -1.0) * sqrt(square) / LENS_SURFACE_CELLS;
+                            share = 0.5 + position + sin(2.0 * M_PI * position) / (2.0 * M_PI);
+                        }
+                        cells->moving_lens[cell] = (uint8_t)(shape_index + 1);
+                        cells->drag_density[cell] = (float)((1.0 - share) * cells->drag_density[cell] + share * volume * lens_excess);
+                        cells->mass[cell] = share == 1.0 ? volume * material.density : (1.0 - share) * cells->mass[cell] + share * volume * material.density;
+                        if (!cells->stiffness || volume <= 0.0) continue;
+                        cells->stiffness[cell] = share == 1.0 ? volume * material.stiffness : volume / ((1.0 - share) * volume / cells->stiffness[cell] + share / material.stiffness);
+                    }
+                }
+            }
+        }
+        for (int tile = 0; nextTouchedCells(row_tiles, 1, n, &tile, &first, &last);) for (int column = first; column < last; column += TILE_CELLS) {
+            bool has_lens = false;
+            for (int row = first_row; row < last_row; row++) {
+                for (int i = column; i < column + TILE_CELLS && i < n; i++) has_lens = has_lens || cells->moving_lens[(size_t)(row + 1) * stride + i + 1];
+            }
+            cells->lens_tiles[first_row / TILE_CELLS * tiles_per_side + column / TILE_CELLS] = has_lens;
+        }
+    }
+    threadPoolBarrier(pool);
+    // Between the centers it is the mean of 1 / stiffness, also through the edges of the domain
+    while (cells->stiffness && threadPoolNextItems(&task->next_blended[1], n, TILE_CELLS, &first_row, &last_row)) {
+        const uint8_t* row_tiles = task->touched_tiles ? task->touched_tiles + first_row / TILE_CELLS * tiles_per_side : nullptr;
+        for (int tile = 0; nextTouchedCells(row_tiles, 1, n, &tile, &first, &last);) {
+            for (int row = first_row; row < (last_row == n ? n + 1 : last_row); row++) {
+                for (int column = first; column < (last == n ? n + 1 : last); column++) {
+                    const size_t cell = (size_t)(row % n + 1) * stride + column % n + 1, segment_cell = (size_t)(row + 1) * stride + column + 1;
+                    for (int axis = 0; axis < 2; axis++) {
+                        if (axis == 0 ? row == n : column == n) continue;
+                        const size_t lower = axis == 0 ? (size_t)(row + 1) * stride + (column + n - 1) % n + 1 : (size_t)((row + n - 1) % n + 1) * stride + column + 1;
+                        if (!cells->moving_lens[cell] && !cells->moving_lens[lower]) continue;
+                        if (cells->volume[cell] <= 0.0 || cells->volume[lower] <= 0.0) continue;
+                        const double inverse_mean = 0.5 * (cells->volume[cell] / cells->stiffness[cell] + cells->volume[lower] / cells->stiffness[lower]);
+                        cells->segment_stiffness[axis][segment_cell] = {1.0 / inverse_mean, inverse_mean, -1.0};
+                    }
+                }
+            }
+        }
+    }
+}
+
 // Distributes edges in buckets: count, accumulate, fill. Fixed ones (group 0) need the arena, moving ones have space already
 static bool fillBuckets(EdgeBuckets* buckets, int group, MemoryArena* arena) {
     const int n = buckets->cells_per_side;
@@ -578,7 +696,7 @@ bool cutCellsCompute(CutCells* cells, MemoryArena* arena, ThreadPool* pool, int 
     // Flatten the curves. First the shapes that don't move
     FlatEdge* edges = memoryArenaPushArray<FlatEdge>(arena, 0);
     int edge_count = 0;
-    bool has_motion = false;
+    bool has_motion = false, has_moving_lenses = false;
     for (int turn = 0; turn < 2 * scene->shape_count; turn++) {
         const int shape_index = turn % scene->shape_count;
         const Shape* shape = &scene->shapes[shape_index];
@@ -672,6 +790,7 @@ bool cutCellsCompute(CutCells* cells, MemoryArena* arena, ThreadPool* pool, int 
             }
             edge_count += contour_edge_count;
         }
+        has_moving_lenses = has_moving_lenses || (is_moving && shape->type == SHAPE_LENS);
         for (int copy = 0; copy < copy_count && shape->type == SHAPE_LENS; copy++) {
             const double stiffness = 1.0 / shape->slope_ratio;
             buckets.lens_materials[first_contour + copy] = {stiffness * sceneLensDensity(scene, shape_index), stiffness};
@@ -732,6 +851,16 @@ bool cutCellsCompute(CutCells* cells, MemoryArena* arena, ThreadPool* pool, int 
     if (buckets.lens_materials) task.line_masses = memoryArenaPushArray<double>(arena, (size_t)max_thread_count * n);
     if (cells->stiffness) task.line_stiffnesses = memoryArenaPushArray<double>(arena, (size_t)max_thread_count * n);
 
+    if (has_moving_lenses) {
+        const size_t row_values = (size_t)max_thread_count * TILE_CELLS * (n + 1), tile_count = (size_t)moving->tiles_per_side * moving->tiles_per_side;
+        if (memoryArenaAvailable(arena) < cell_count * (sizeof(float) + 1) + row_values * (sizeof(float) + sizeof(int)) + tile_count + 320) return false;
+        cells->moving_lens = memoryArenaPushArray<uint8_t>(arena, cell_count);
+        cells->drag_density = memoryArenaPushArray<float>(arena, cell_count);
+        cells->lens_tiles = memoryArenaPushArray<uint8_t>(arena, tile_count);
+        task.lens_distances = memoryArenaPushArrayUncleared<float>(arena, row_values);
+        task.lens_windings = memoryArenaPushArrayUncleared<int>(arena, row_values);
+    }
+
     // It is not known how many fragments there will be: use the rest of the arena
     // and return what is left
     memoryArenaPush(arena, 0, alignof(BoundaryFragment));
@@ -740,6 +869,7 @@ bool cutCellsCompute(CutCells* cells, MemoryArena* arena, ThreadPool* pool, int 
     task.max_fragment_count = capacity < 0x40000000 ? (int)capacity : 0x40000000;
     threadPoolRun(pool, thread_count, traceTask, &task);
     if (task.has_failed) return false;
+    if (has_moving_lenses) threadPoolRun(pool, thread_count, blendMovingLensesTask, &task);
     if (moving) {
         // In any direction, a line crosses less than sqrt(2) cells for each unit of length
         const size_t max_count = cells->fragment_count + (size_t)(4.0 * moving_length) + 1024;
@@ -767,9 +897,10 @@ bool cutCellsMove(CutCells* cells, ThreadPool* pool, int thread_count, const Sce
     task->touched_tiles = moving->tiles[0];
     task->free_fragments = moving->free_fragments;
     if (task->free_fragment_count < 0) task->free_fragment_count = 0; // when all of them were used
-    task->next_row = task->next_line[0] = task->next_line[1] = 0;
+    task->next_row = task->next_line[0] = task->next_line[1] = task->next_blended[0] = task->next_blended[1] = 0;
     task->has_failed = false;
     threadPoolRun(pool, thread_count, traceTask, task);
+    if (cells->moving_lens) threadPoolRun(pool, thread_count, blendMovingLensesTask, task);
     if (cells->fragment_count > task->max_fragment_count) cells->fragment_count = task->max_fragment_count;
     return !task->has_failed;
 }

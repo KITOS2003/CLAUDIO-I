@@ -108,13 +108,13 @@ size_t simulationArenaSize(int cells_per_side, int max_thread_count) {
     row_buffers += (size_t)max_thread_count * 2 * 2 * 2 * BAND_EDGE_ROWS * (side + 30) * sizeof(Real);
     row_buffers += 2 * LAYER_FIELDS * (2 * LAYER_CELLS + PACKED_LAYER_COLUMNS) * side * sizeof(Real) + 4 * side * (6 * sizeof(Real) + 16 * sizeof(LayerSource));
     row_buffers += (size_t)max_thread_count * ((CHARGE_VALUES_PER_SIDE + CHARGE_ROWS) * (side + 30) * sizeof(Real) + MAX_CHARGES * CHARGE_MOMENTS * 64);
-    return row_buffers + cells * (4 * sizeof(Real) + sizeof(double) + 2 + sizeof(IrregularCell) + sizeof(RegularRun) + sizeof(CellRun) + sizeof(BoundarySource) + sizeof(BoundaryPoint) + sizeof(Vector2)
+    return row_buffers + cells * (4 * sizeof(Real) + sizeof(double) + 2 + sizeof(IrregularCell) + sizeof(RegularRun) + sizeof(CellRun) + sizeof(BoundarySource) + sizeof(BoundaryPoint) + sizeof(Vector2) + 7 * sizeof(Real)
         + BEAM_VALUES_PER_CELL * sizeof(Real)) + cells / CELLS_PER_BEAM_RUN * sizeof(BeamRun) + 1024 * 1024;
 }
 
 size_t simulationScratchSize(int cells_per_side) {
     size_t cells = (size_t)(cells_per_side + 2) * (cells_per_side + 2);
-    return cells * 240 + 256 * 1024 * 1024; // the second part is for the curves, that can have many copies
+    return cells * 290 + 256 * 1024 * 1024; // the second part is for the curves, that can have many copies
 }
 
 // Forces between the centers of four neighboring cells where the boundary of a lens
@@ -243,10 +243,11 @@ static void computeCellFluxes(CellFluxes* fluxes, const Scene* scene, const CutC
                                                &cells->segment_stiffness[1][square[2]], &cells->segment_stiffness[1][square[3]]};
         bool is_uniform = true;
         for (const SegmentStiffness* segment : segments) {
+            is_inside = is_inside && segment->upper_share >= 0.0;
             is_uniform = is_uniform && fabs(segment->mean * segment->inverse_mean - 1.0) < 1e-9 && fabs(segment->mean / segments[0]->mean - 1.0) < 1e-9;
         }
         double square_stiffness[4][4];
-        if (is_uniform || !computeKinkedSquare(square_stiffness, segments[0], segments[1], segments[2], segments[3])) continue;
+        if (is_uniform || !is_inside || !computeKinkedSquare(square_stiffness, segments[0], segments[1], segments[2], segments[3])) continue;
         is_kinked[corner] = true;
         const int own = 3 - corner;
         fluxes->neighbors[corner % 2] -= square_stiffness[own][own ^ 1];
@@ -433,6 +434,14 @@ struct PrepareTask {
     double min_density;
     double *mass, *spare_mass; // only in cells with fluid. The second one is before sharing it
     double* density; // inside of each cell of the domain, the last time it was computed. Only when a lens moves
+    // Of updateDragTask
+    double inverse_square_speed;
+    Real *drag_momenta, *previous_drag_ratios;
+    double* drag_rows; // 6 (cells_per_side + 2) for each thread
+    int *drag_next_starts, *drag_next_ends;
+    // What the free lenses had of the momentum of the waves in the last movement
+    Vector2 lens_momenta[MAX_SHAPES];
+    uint64_t measured_shapes;
     double* taken_mass; // what cells without enough mass take from each neighbor, divided by the flux between both and by its spare mass
     int* row_first_source;
     // Only when something moves
@@ -1095,6 +1104,152 @@ void simulationUpdateBoundaryPoints(Simulation* simulation) {
     if (simulation->preparation) simulation->boundary_point_count = findBoundaryPoints(simulation->preparation, simulation->boundary_points);
 }
 
+// The part of the momentum of a cell that comes from the slope of u, see drag_fluxes
+static Real slopeMomentum(const Simulation* simulation, int row, int column) {
+    const size_t stride = simulation->stride, cell = row * stride + column;
+    const Real *left = simulation->drag_fluxes[0], *bottom = simulation->drag_fluxes[1], *u = simulation->fields.displacement;
+    const size_t before = simulation->is_periodic[0] && column == 1 ? cell + simulation->columns - 1 : cell - 1;
+    const size_t after = simulation->is_periodic[0] && column == simulation->columns ? cell - simulation->columns + 1 : cell + 1;
+    const size_t below = simulation->is_periodic[1] && row == 1 ? cell + (simulation->rows - 1) * stride : cell - stride;
+    const size_t above = simulation->is_periodic[1] && row == simulation->rows ? cell - (simulation->rows - 1) * stride : cell + stride;
+    return (Real)0.5 * (left[cell + 1] * (u[after] - u[cell]) + left[cell] * (u[cell] - u[before]) + bottom[cell + stride] * (u[above] - u[cell]) + bottom[cell] * (u[cell] - u[below]));
+}
+
+struct DragTask {
+    PrepareTask* preparation;
+    bool keeps_momentum;
+    int next_row[2];
+};
+
+// Before anything changes
+static void measureDragTask(ThreadPool*, int, int, void* data) {
+    DragTask* task = (DragTask*)data;
+    PrepareTask* preparation = task->preparation;
+    const Simulation* simulation = preparation->simulation;
+    int first_row, last_row;
+    while (threadPoolNextItems(&task->next_row[0], simulation->rows, TILE_CELLS, &first_row, &last_row)) {
+        for (int row = first_row + 1; row <= last_row; row++) {
+            if (simulation->drag_row_ends[row] == 0) continue;
+            for (int column = simulation->drag_row_starts[row]; column <= simulation->drag_row_ends[row]; column++) {
+                const size_t cell = (size_t)row * simulation->stride + column;
+                preparation->previous_drag_ratios[cell] = simulation->drag_ratios[cell];
+                preparation->drag_momenta[cell] = slopeMomentum(simulation, row, column);
+            }
+        }
+    }
+}
+
+// Computes again what moving lenses drag, where they are now. In each place density * u_t + k (V . grad u) does not change, see
+// drag_fluxes, so when a lens arrives the velocity does
+static void updateDragTask(ThreadPool* pool, int thread_index, int, void* data) {
+    DragTask* task = (DragTask*)data;
+    PrepareTask* preparation = task->preparation;
+    Simulation* simulation = preparation->simulation;
+    const CutCells* cells = preparation->cells;
+    const int n = simulation->cells_per_side, stride = simulation->stride, tiles_per_side = (n + TILE_CELLS - 1) / TILE_CELLS;
+    Real* v = simulation->fields.velocity;
+    int first_row, last_row;
+    double* row_values = preparation->drag_rows + (size_t)thread_index * 6 * (n + 2);
+    while (threadPoolNextItems(&task->next_row[0], n, TILE_CELLS, &first_row, &last_row)) {
+        const int tile_row = first_row / TILE_CELLS;
+        int start = n, end = -1; // one tile more at each side
+        for (int i = -1; i <= 1; i++) {
+            const int other_row = simulation->is_periodic[1] ? (tile_row + i + tiles_per_side) % tiles_per_side : tile_row + i;
+            if (other_row < 0 || other_row >= tiles_per_side) continue;
+            for (int tile = 0; tile < tiles_per_side; tile++) {
+                if (!cells->lens_tiles[other_row * tiles_per_side + tile]) continue;
+                start = start < (tile - 1) * TILE_CELLS ? start : (tile - 1) * TILE_CELLS;
+                end = end > (tile + 2) * TILE_CELLS - 1 ? end : (tile + 2) * TILE_CELLS - 1;
+            }
+        }
+        if (simulation->is_periodic[0] && end >= 0 && (start < 0 || end >= n)) start = 0, end = n - 1;
+        start = start > 0 ? start : 0;
+        end = end < n - 1 ? end : n - 1;
+        // Where there were some and now there are not, zeros
+        int low = start, high = end;
+        for (int row = first_row; row < last_row; row++) {
+            const int grid_row = row + simulation->first_row + 1;
+            preparation->drag_next_starts[grid_row] = start + simulation->first_column + 1;
+            preparation->drag_next_ends[grid_row] = end >= 0 ? end + simulation->first_column + 1 : 0;
+            if (simulation->drag_row_ends[grid_row] == 0) continue;
+            const int previous_start = simulation->drag_row_starts[grid_row] - simulation->first_column - 1, previous_end = simulation->drag_row_ends[grid_row] - simulation->first_column - 1;
+            low = low < previous_start ? low : previous_start;
+            high = high > previous_end ? high : previous_end;
+        }
+        // k, k Vx and k Vy of the cells of two rows, from one before the first
+        double* values[2][3];
+        for (int i = 0; i < 6; i++) values[i / 3][i % 3] = row_values + i * (n + 2) + 1;
+        // Each row needs the faces of the next one, and all of them need the row before
+        for (int row = first_row - 1; row <= last_row; row++) {
+            const int grid_row = row + simulation->first_row + 1;
+            for (int i = 0; i < 3; i++) {
+                double* swapped = values[0][i];
+                values[0][i] = values[1][i];
+                values[1][i] = swapped;
+            }
+            if (row == last_row && row != n) break;
+            const int wrapped_row = simulation->is_periodic[1] ? (row + n) % n : row;
+            for (int column = low - 1; column <= high + 1; column++) {
+                for (int i = 0; i < 3; i++) values[1][i][column] = NAN; // without fluid
+                const int wrapped_column = simulation->is_periodic[0] ? (column + n) % n : column;
+                if (wrapped_row < 0 || wrapped_row >= n || wrapped_column < 0 || wrapped_column >= n) continue;
+                if (!simulation->has_fluid[simulationCell(simulation, wrapped_column, wrapped_row)]) continue;
+                const size_t cell = (size_t)(wrapped_row + 1) * cells->stride + wrapped_column + 1;
+                for (int i = 0; i < 3; i++) values[1][i][column] = 0.0;
+                if (cells->drag_density[cell] == 0.0f) continue;
+                const Placement* placement = &cells->moving->placements[cells->moving_lens[cell] - 1];
+                const double x = -1.0 + (wrapped_column + 0.5) * simulation->cell_size - placement->center.x - placement->offset.x, y = -1.0 + (wrapped_row + 0.5) * simulation->cell_size - placement->center.y - placement->offset.y;
+                const double velocity_x = placement->velocity.x - placement->angular_velocity * y, velocity_y = placement->velocity.y + placement->angular_velocity * x;
+                const double k = cells->drag_density[cell] / (1.0 - (velocity_x * velocity_x + velocity_y * velocity_y) * preparation->inverse_square_speed);
+                values[1][0][column] = k;
+                values[1][1][column] = k * velocity_x;
+                values[1][2][column] = k * velocity_y;
+            }
+            if (row < first_row) continue;
+            for (int column = low; column <= high + 1; column++) {
+                const size_t cell = (size_t)grid_row * stride + column + simulation->first_column + 1;
+                const double *k = values[1][0] + column, *kx = values[1][1] + column, *ky = values[1][2] + column;
+                const double *lower_k = values[0][0] + column, *lower_kx = values[0][1] + column, *lower_ky = values[0][2] + column;
+                const double face = 0.5 * (kx[0] + kx[-1]) / simulation->cell_size, lower_face = 0.5 * (ky[0] + lower_ky[0]) / simulation->cell_size;
+                simulation->drag_fluxes[0][cell] = row == n || isnan(face) ? (Real)0 : (Real)face;
+                if (column <= high) simulation->drag_fluxes[1][cell] = isnan(lower_face) ? (Real)0 : (Real)lower_face;
+                const double sum = k[0] + k[-1] + lower_k[0] + lower_k[-1], x = kx[0] + kx[-1] + lower_kx[0] + lower_kx[-1], y = ky[0] + ky[-1] + lower_ky[0] + lower_ky[-1];
+                const double factor = sum > 0.0 ? 1.0 / (16.0 * sum * simulation->cell_size * simulation->cell_size) : 0.0; // also if it is not a number
+                simulation->drag_corners[0][cell] = sum > 0.0 ? (Real)(factor * x * x) : (Real)0;
+                simulation->drag_corners[1][cell] = sum > 0.0 ? (Real)(factor * x * y) : (Real)0;
+                simulation->drag_corners[2][cell] = sum > 0.0 ? (Real)(factor * y * y) : (Real)0;
+                if (row == n || column > high) continue;
+                const double mass = cells->mass[(size_t)(row + 1) * cells->stride + column + 1], extra_mass = k[0] - cells->drag_density[(size_t)(row + 1) * cells->stride + column + 1];
+                const double ratio = isnan(k[0]) || mass <= 0.0 ? 0.0 : mass / (mass + extra_mass);
+                simulation->drag_ratios[cell] = (Real)ratio;
+                simulation->drag_inverse_masses[cell] = simulation->mass[cell] > 0.0 ? (Real)(ratio / simulation->mass[cell]) : (Real)0;
+            }
+        }
+    }
+    threadPoolBarrier(pool);
+    while (threadPoolNextItems(&task->next_row[1], n, TILE_CELLS, &first_row, &last_row)) {
+        for (int row = first_row; row < last_row; row++) {
+            const int grid_row = row + simulation->first_row + 1;
+            const int next_start = preparation->drag_next_starts[grid_row], next_end = preparation->drag_next_ends[grid_row];
+            const bool had_some = simulation->drag_row_ends[grid_row] > 0;
+            const int first = had_some && simulation->drag_row_starts[grid_row] < next_start ? simulation->drag_row_starts[grid_row] : next_start;
+            const int last = had_some && simulation->drag_row_ends[grid_row] > next_end ? simulation->drag_row_ends[grid_row] : next_end;
+            for (int i = first; i <= last && task->keeps_momentum; i++) {
+                const size_t cell = (size_t)grid_row * stride + i;
+                const Real ratio = simulation->drag_ratios[cell];
+                if (ratio == 0) continue;
+                // Until now there was no drag in the cells that were out of the row
+                const bool was_in_row = had_some && i >= simulation->drag_row_starts[grid_row] && i <= simulation->drag_row_ends[grid_row];
+                const Real previous_ratio = was_in_row ? preparation->previous_drag_ratios[cell] : (Real)1, previous = was_in_row ? preparation->drag_momenta[cell] : (Real)0;
+                if (previous_ratio == 0) continue; // without fluid until now
+                v[cell] = ratio / previous_ratio * v[cell] + simulation->drag_inverse_masses[cell] * (previous - slopeMomentum(simulation, grid_row, i));
+            }
+            simulation->drag_row_starts[grid_row] = next_start;
+            simulation->drag_row_ends[grid_row] = next_end;
+        }
+    }
+}
+
 bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryArena* scratch, ThreadPool* pool, int thread_count,
                           const Scene* scene, int cells_per_side, int max_thread_count, char* error, size_t error_size, const GeometryStart* start) {
     if (cells_per_side < MIN_CELLS_PER_SIDE) fatalError("the simulation needs at least %d cells per side", MIN_CELLS_PER_SIDE);
@@ -1238,6 +1393,25 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
     bool has_moving_lens = false;
     for (int i = 0; i < scene->shape_count; i++) has_moving_lens = has_moving_lens || (scene->shapes[i].type == SHAPE_LENS && cells->moving && (cells->moving->movable_shapes >> i & 1));
     if (has_moving_lens) task->density = memoryArenaPushArrayUncleared<double>(scratch, domain_cell_count);
+    bool has_drag = false;
+    for (int i = 0; i < scene->shape_count; i++) {
+        const bool is_movable = cells->moving && (cells->moving->movable_shapes >> i & 1);
+        has_drag = has_drag || (is_movable && scene->shapes[i].type == SHAPE_LENS && sceneLensDensity(scene, i) > 1.0);
+    }
+    task->inverse_square_speed = 1.0 / (scene->wave_speed * scene->wave_speed);
+    if (has_drag) {
+        for (Real*& fluxes : simulation->drag_fluxes) fluxes = memoryArenaPushArray<Real>(arena, cell_count);
+        for (Real*& corners : simulation->drag_corners) corners = memoryArenaPushArray<Real>(arena, cell_count);
+        simulation->drag_ratios = memoryArenaPushArray<Real>(arena, cell_count);
+        simulation->drag_inverse_masses = memoryArenaPushArray<Real>(arena, cell_count);
+        simulation->drag_row_starts = memoryArenaPushArray<int>(arena, simulation->rows + 2);
+        simulation->drag_row_ends = memoryArenaPushArray<int>(arena, simulation->rows + 2);
+        task->drag_momenta = memoryArenaPushArrayUncleared<Real>(scratch, cell_count);
+        task->previous_drag_ratios = memoryArenaPushArrayUncleared<Real>(scratch, cell_count);
+        task->drag_rows = memoryArenaPushArrayUncleared<double>(scratch, (size_t)max_thread_count * 6 * (n + 2));
+        task->drag_next_starts = memoryArenaPushArrayUncleared<int>(scratch, simulation->rows + 2);
+        task->drag_next_ends = memoryArenaPushArrayUncleared<int>(scratch, simulation->rows + 2);
+    }
     task->row_first_source = memoryArenaPushArray<int>(scratch, simulation->rows + 2);
     for (int i = 0; i < scene->pulse_count; i++) task->pulse_copy_count += repeaterPlaceCount(&scene->pulses[i].repeater);
     task->near_pulses = memoryArenaPushArray<PulseCopy>(scratch, (size_t)thread_count * task->pulse_copy_count);
@@ -1274,6 +1448,10 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
         simulation->updates_in_place = simulation->updates_in_place && (double)(fluid_cell_count * 2 * sizeof(Real)) <= 0.98 * (double)cache_size;
     }
     for (size_t i = 0; i < domain_cell_count && task->density; i++) task->density[i] = cells->volume[i] > 0.0 ? cells->mass[i] / cells->volume[i] : 0.0;
+    if (simulation->drag_ratios) {
+        DragTask drag_task = {task, false, {}};
+        threadPoolRun(pool, thread_count, updateDragTask, &drag_task);
+    }
     double max_layer_stiffness = 0.0;
     if (simulation->has_layers) {
         computeLayers(task, nullptr);
@@ -1992,6 +2170,38 @@ static void storeTrail(const StepContext* context, double time_step) {
     }
 }
 
+// Adds what moving lenses drag to some cells of a row, that have the rest already
+static inline __attribute__((always_inline)) void addDrag(const StepContext* context, int stage, int row, int first_column, int last_column, const Real* __restrict start_v, Real* __restrict next_v) {
+    const Simulation* simulation = context->simulation;
+    const int rows = simulation->rows, grid_row = row < 1 ? row + rows : row > rows ? row - rows : row;
+    if (simulation->drag_row_ends[grid_row] == 0) return;
+    const int first = first_column > simulation->drag_row_starts[grid_row] ? first_column : simulation->drag_row_starts[grid_row];
+    const int last = last_column < simulation->drag_row_ends[grid_row] ? last_column : simulation->drag_row_ends[grid_row];
+    const Real *u = stageInputRow(context, stage, 0, row), *below = stageInputRow(context, stage, 0, row - 1), *above = stageInputRow(context, stage, 0, row + 1);
+    const Real *v = stageInputRow(context, stage, 1, row), *v_below = stageInputRow(context, stage, 1, row - 1), *v_above = stageInputRow(context, stage, 1, row + 1);
+    const size_t row_start = (size_t)grid_row * simulation->stride, stride = simulation->stride;
+    const Real *left = simulation->drag_fluxes[0] + row_start, *bottom = simulation->drag_fluxes[1] + row_start, *top = bottom + stride;
+    const Real *xx = simulation->drag_corners[0] + row_start, *xy = simulation->drag_corners[1] + row_start, *yy = simulation->drag_corners[2] + row_start;
+    const Real *xx_above = xx + stride, *xy_above = xy + stride, *yy_above = yy + stride;
+    const Real *ratios = simulation->drag_ratios + row_start, *inverse_masses = simulation->drag_inverse_masses + row_start;
+    const Real step = context->steps[stage];
+#pragma GCC ivdep
+    for (int i = first; i <= last; i++) {
+        // Slopes in the four corners, of the two pairs of cells in each direction
+        const Real right = u[i + 1] - u[i], left_side = u[i] - u[i - 1], up = above[i] - u[i], down = u[i] - below[i];
+        const Real x0 = left_side + (below[i] - below[i - 1]), y0 = down + (u[i - 1] - below[i - 1]);
+        const Real x1 = right + (below[i + 1] - below[i]), y1 = down + (u[i + 1] - below[i + 1]);
+        const Real x2 = left_side + (above[i] - above[i - 1]), y2 = up + (above[i - 1] - u[i - 1]);
+        const Real x3 = right + (above[i + 1] - above[i]), y3 = up + (above[i + 1] - u[i + 1]);
+        Real force = (xx[i] + xy[i]) * x0 + (xy[i] + yy[i]) * y0;
+        force += (xy[i + 1] - xx[i + 1]) * x1 + (yy[i + 1] - xy[i + 1]) * y1;
+        force += (xx_above[i] - xy_above[i]) * x2 + (xy_above[i] - yy_above[i]) * y2;
+        force -= (xx_above[i + 1] + xy_above[i + 1]) * x3 + (xy_above[i + 1] + yy_above[i + 1]) * y3;
+        force += (left[i] * v[i - 1] - left[i + 1] * v[i + 1]) + (bottom[i] * v_below[i] - top[i] * v_above[i]);
+        next_v[i] = start_v[i] + (ratios[i] * (next_v[i] - start_v[i]) + step * inverse_masses[i] * force);
+    }
+}
+
 static inline __attribute__((always_inline)) void computeStageRow(const StepContext* context, int stage, int row, int first_column, int last_column) {
     const Simulation* simulation = context->simulation;
     const int columns = simulation->columns, rows = simulation->rows;
@@ -2115,10 +2325,15 @@ static inline __attribute__((always_inline)) void computeStageRow(const StepCont
     }
 
     if (simulation->charge_count > 0) addCharges(context, stage, row, first_column, last_column, next_v);
+    if (simulation->drag_ratios) addDrag(context, stage, row, first_column, last_column, start_v, next_v);
 
     if (simulation->is_periodic[0]) {
         next_u[0] = next_u[columns];
         next_u[columns + 1] = next_u[1];
+        if (simulation->drag_ratios) {
+            next_v[0] = next_v[columns];
+            next_v[columns + 1] = next_v[1];
+        }
     }
     if (stage < last_stage) {
         for (int i = 0; has_next_block && i < BLOCK_EDGE_INPUTS; i++) {
@@ -2134,6 +2349,10 @@ static inline __attribute__((always_inline)) void computeStageRow(const StepCont
     if (simulation->is_periodic[0]) {
         result_u[0] = next_u[0];
         result_u[columns + 1] = next_u[columns + 1];
+        if (simulation->drag_ratios) {
+            result_v[0] = next_v[0];
+            result_v[columns + 1] = next_v[columns + 1];
+        }
     }
     for (int run = simulation->row_first_fluid_run[grid_row]; run < simulation->row_end_fluid_run[grid_row]; run++) {
         const int run_start = simulation->fluid_runs[run].first_cell - first_cell;
@@ -2404,8 +2623,7 @@ struct ChangeDensityTask {
 };
 
 // When a lens moves, what does not change in each place is density * u_t: with it u and its flux across the boundary
-// of the lens, stiffness * du/dn + density * u_t * (its velocity), are continuous. This is a medium whose properties move, and nothing
-// drags the waves.
+// of the lens, stiffness * du/dn + density * u_t * (its velocity), are continuous. What it drags comes later, see updateDragTask
 static void changeDensityTask(ThreadPool*, int, int, void* data) {
     ChangeDensityTask* task = (ChangeDensityTask*)data;
     PrepareTask* preparation = task->preparation;
@@ -2501,9 +2719,9 @@ static double fieldAt(const Simulation* simulation, const Real* field, Vector2 p
 //     n L + (stiffness * du/dn + density * u_t * (V . n)) grad u
 //
 // It is measured in a contour a bit out of the wall, that moves with it: in the corners of the wall the slope is infinite. The momentum
-// between both does not grow. In a lens it is how much L changes when its boundary moves.
-static void computeFreeAccelerations(const Simulation* simulation, uint64_t shapes, Vector2* accelerations) {
-    const PrepareTask* task = simulation->preparation;
+// between both does not grow.
+static void computeFreeAccelerations(Simulation* simulation, uint64_t shapes, Vector2* accelerations) {
+    PrepareTask* task = simulation->preparation;
     const CutCells* cells = task->cells;
     const EdgeBuckets* buckets = cells->moving->buckets;
     const Scene* scene = task->scene;
@@ -2527,21 +2745,18 @@ static void computeFreeAccelerations(const Simulation* simulation, uint64_t shap
         const Vector2 side = {edge->end[0] - edge->start[0], edge->end[1] - edge->start[1]};
         const double length = hypot(side.x, side.y);
         if (length == 0.0) continue;
-        const bool is_lens = edge->shape_type == SHAPE_LENS;
+        if (edge->shape_type == SHAPE_LENS) continue; // see below
         const double sign = (areas[shape_index] > 0.0 ? 1.0 : -1.0) * (edge->shape_type == SHAPE_CONTAINER ? -1.0 : 1.0);
-        // Towards the fluid, or out of the lens
-        const Vector2 normal = {sign * side.y / length, -sign * side.x / length}, tangent = {side.x / length, side.y / length};
+        // Towards the fluid
+        const Vector2 normal = {sign * side.y / length, -sign * side.x / length};
         const Vector2 velocity = cells->moving->placements[shape_index].velocity;
         // The edges are where they were at wall_time
         const double cells_moved = (simulation->time - simulation->wall_time) / cell_size;
         const Vector2 start = {edge->start[0] + cells_moved * velocity.x, edge->start[1] + cells_moved * velocity.y};
         // The turn to the next edge is an arc in the contour. Where the wall is concave it takes away what both edges have twice
-        double turn = 0.0;
-        if (!is_lens) {
-            const FlatEdge* next = is_last ? &buckets->edges[first_edge] : edge + 1;
-            const Vector2 next_side = {next->end[0] - next->start[0], next->end[1] - next->start[1]};
-            turn = atan2(side.x * next_side.y - side.y * next_side.x, side.x * next_side.x + side.y * next_side.y);
-        }
+        const FlatEdge* next = is_last ? &buckets->edges[first_edge] : edge + 1;
+        const Vector2 next_side = {next->end[0] - next->start[0], next->end[1] - next->start[1]};
+        const double turn = atan2(side.x * next_side.y - side.y * next_side.x, side.x * next_side.x + side.y * next_side.y);
         const int part_count = (int)ceil(length), arc_part_count = (int)ceil(wall_distance * fabs(turn));
         Vector2 force = {}; // the lengths are in cells
         for (int part = 0; part < part_count + arc_part_count; part++) {
@@ -2551,39 +2766,84 @@ static void computeFreeAccelerations(const Simulation* simulation, uint64_t shap
             const Vector2 center = {start.x + t * side.x, start.y + t * side.y};
             if (center.x < 1e-6 || center.x > n - 1e-6 || center.y < 1e-6 || center.y > n - 1e-6) continue; // there is nothing there
             const Vector2 out = is_arc ? Vector2{cos(angle) * normal.x - sin(angle) * normal.y, sin(angle) * normal.x + cos(angle) * normal.y} : normal;
-            // Both sides of a lens
-            double rates[2], densities[2], stiffnesses[2];
-            Vector2 slopes[2];
-            bool is_valid = true;
-            for (int j = 0; j < (is_lens ? 2 : 1) && is_valid; j++) {
-                const double distance = is_lens ? (j == 0 ? -1.5 : 1.5) : wall_distance;
-                const Vector2 point = {center.x + distance * out.x, center.y + distance * out.y};
-                rates[j] = fieldAt(simulation, v, point);
-                slopes[j] = {(fieldAt(simulation, u, {point.x + 0.5, point.y}) - fieldAt(simulation, u, {point.x - 0.5, point.y})) / cell_size,
-                             (fieldAt(simulation, u, {point.x, point.y + 0.5}) - fieldAt(simulation, u, {point.x, point.y - 0.5})) / cell_size};
-                int position[2] = {(int)floor(point.x), (int)floor(point.y)};
-                for (int axis = 0; axis < 2; axis++) position[axis] = simulation->is_periodic[axis] ? (position[axis] % n + n) % n : position[axis] < 0 ? 0 : position[axis] >= n ? n - 1 : position[axis];
-                const int cell = (position[1] + 1) * cells->stride + position[0] + 1;
-                is_valid = !isnan(rates[j] + slopes[j].x + slopes[j].y) && cells->volume[cell] > 0.0;
-                if (!is_valid) break;
-                densities[j] = cells->mass[cell] / cells->volume[cell];
-                stiffnesses[j] = square_speed * (cells->stiffness ? cells->stiffness[cell] / cells->volume[cell] : 1.0);
-            }
-            if (!is_valid) continue; // next to another shape
-            if (is_lens) {
-                const double rate = 0.5 * (rates[0] + rates[1]), slope = 0.5 * ((slopes[0].x + slopes[1].x) * tangent.x + (slopes[0].y + slopes[1].y) * tangent.y);
-                const double flux = 0.5 * (stiffnesses[0] * (slopes[0].x * out.x + slopes[0].y * out.y) + stiffnesses[1] * (slopes[1].x * out.x + slopes[1].y * out.y));
-                const double pressure = 0.5 * (densities[0] - densities[1]) * rate * rate - 0.5 * (stiffnesses[0] - stiffnesses[1]) * slope * slope + 0.5 * (1.0 / stiffnesses[0] - 1.0 / stiffnesses[1]) * flux * flux;
-                force = {force.x + part_length * pressure * out.x, force.y + part_length * pressure * out.y};
-                continue;
-            }
-            const Vector2 slope = slopes[0];
-            const double lagrangian = 0.5 * densities[0] * rates[0] * rates[0] - 0.5 * stiffnesses[0] * (slope.x * slope.x + slope.y * slope.y);
-            const double flux = stiffnesses[0] * (slope.x * out.x + slope.y * out.y) + densities[0] * rates[0] * (velocity.x * out.x + velocity.y * out.y);
+            const Vector2 point = {center.x + wall_distance * out.x, center.y + wall_distance * out.y};
+            const double rate = fieldAt(simulation, v, point);
+            const Vector2 slope = {(fieldAt(simulation, u, {point.x + 0.5, point.y}) - fieldAt(simulation, u, {point.x - 0.5, point.y})) / cell_size,
+                                   (fieldAt(simulation, u, {point.x, point.y + 0.5}) - fieldAt(simulation, u, {point.x, point.y - 0.5})) / cell_size};
+            int position[2] = {(int)floor(point.x), (int)floor(point.y)};
+            for (int axis = 0; axis < 2; axis++) position[axis] = simulation->is_periodic[axis] ? (position[axis] % n + n) % n : position[axis] < 0 ? 0 : position[axis] >= n ? n - 1 : position[axis];
+            const int cell = (position[1] + 1) * cells->stride + position[0] + 1;
+            if (isnan(rate + slope.x + slope.y) || cells->volume[cell] <= 0.0) continue; // next to another shape
+            const double density = cells->mass[cell] / cells->volume[cell], stiffness = square_speed * (cells->stiffness ? cells->stiffness[cell] / cells->volume[cell] : 1.0);
+            const double lagrangian = 0.5 * density * rate * rate - 0.5 * stiffness * (slope.x * slope.x + slope.y * slope.y);
+            const double flux = stiffness * (slope.x * out.x + slope.y * out.y) + density * rate * (velocity.x * out.x + velocity.y * out.y);
             force = {force.x - part_length * (lagrangian * out.x + flux * slope.x), force.y - part_length * (lagrangian * out.y + flux * slope.y)};
         }
         const double inverse_mass = 1.0 / (fabs(areas[shape_index]) * cell_size * scene->shapes[shape_index].motion.free_density);
         accelerations[shape_index] = {accelerations[shape_index].x + inverse_mass * force.x, accelerations[shape_index].y + inverse_mass * force.y};
+    }
+    // A lens has a surface with some width, see moving_lens. The force is what the Lagrangian of the waves changes there when it moves.
+    // With what it drags the waves depend on its velocity too: they have a part of the momentum of the lens, that has to change with it
+    const uint64_t measured_shapes = task->measured_shapes;
+    task->measured_shapes = 0;
+    for (int shape_index = 0; shape_index < scene->shape_count; shape_index++) {
+        if (!(shapes >> shape_index & 1) || scene->shapes[shape_index].type != SHAPE_LENS || areas[shape_index] == 0.0) continue;
+        const Placement* placement = &cells->moving->placements[shape_index];
+        const int tiles_per_side = cells->moving->tiles_per_side, cells_stride = cells->stride;
+        const double square_velocity = (placement->velocity.x * placement->velocity.x + placement->velocity.y * placement->velocity.y) / square_speed, square_gamma = 1.0 / (1.0 - square_velocity);
+        Vector2 force = {}, momentum = {};
+        for (int tile = 0; tile < tiles_per_side * tiles_per_side; tile++) {
+            if (!cells->lens_tiles[tile]) continue;
+            const int first_row = tile / tiles_per_side * TILE_CELLS, first_column = tile % tiles_per_side * TILE_CELLS;
+            for (int row = first_row; row < first_row + TILE_CELLS && row < n; row++) for (int column = first_column; column < first_column + TILE_CELLS && column < n; column++) {
+                const int cell = (row + 1) * cells_stride + column + 1, own = simulationCell(simulation, column, row);
+                if (cells->moving_lens[cell] != shape_index + 1 || cells->volume[cell] <= 0.0) continue;
+                // Left, right, below and above
+                const int offsets[4] = {-1, 1, -cells_stride, cells_stride}, grid_offsets[4] = {-1, 1, -simulation->stride, simulation->stride};
+                const bool is_edge[4] = {column == 0, column == n - 1, row == 0, row == n - 1};
+                double slopes[2] = {}, density_slopes[2] = {}, drag_slopes[2] = {}, inverse_slopes[2] = {}, squares[2] = {};
+                const double volume = cells->volume[cell], inverse_stiffness = cells->stiffness ? volume / cells->stiffness[cell] : 1.0;
+                bool is_valid = true;
+                for (int side = 0; side < 4; side++) {
+                    const int wrap = is_edge[side] ? (n - 1) * (side % 2 ? -1 : 1) : 0;
+                    if (is_edge[side] && !simulation->is_periodic[side / 2]) {
+                        is_valid = false;
+                        break;
+                    }
+                    const int neighbor = is_edge[side] ? cell + wrap * (side < 2 ? 1 : cells_stride) : cell + offsets[side];
+                    const int other = is_edge[side] ? own + wrap * (side < 2 ? 1 : simulation->stride) : own + grid_offsets[side];
+                    if (!simulation->has_fluid[other] || cells->volume[neighbor] <= 0.0) {
+                        is_valid = false;
+                        break;
+                    }
+                    const double sign = side % 2 ? 0.5 : -0.5, other_volume = cells->volume[neighbor], difference = (double)(u[other] - u[own]) / cell_size;
+                    const double other_inverse = cells->stiffness ? other_volume / cells->stiffness[neighbor] : 1.0, face_stiffness = 2.0 / (inverse_stiffness + other_inverse);
+                    slopes[side / 2] += sign * difference;
+                    density_slopes[side / 2] += sign * (cells->mass[neighbor] / other_volume - cells->mass[cell] / volume) / cell_size;
+                    drag_slopes[side / 2] += sign * (cells->drag_density[neighbor] / other_volume - cells->drag_density[cell] / volume) / cell_size;
+                    inverse_slopes[side / 2] += sign * (other_inverse - inverse_stiffness) / cell_size;
+                    squares[side / 2] += 0.5 * face_stiffness * face_stiffness * difference * difference;
+                }
+                if (!is_valid) continue;
+                const double rate = v[own], dragged_rate = rate + placement->velocity.x * slopes[0] + placement->velocity.y * slopes[1], excess = cells->drag_density[cell] / volume;
+                double parts[2];
+                for (int axis = 0; axis < 2; axis++) {
+                    parts[axis] = -0.5 * density_slopes[axis] * rate * rate - 0.5 * square_speed * inverse_slopes[axis] * (squares[0] + squares[1])
+                        + 0.5 * drag_slopes[axis] * (rate * rate - square_gamma * dragged_rate * dragged_rate);
+                }
+                force = {force.x + parts[0], force.y + parts[1]};
+                const double along = excess * square_gamma * dragged_rate, extra = excess * square_gamma * square_gamma * dragged_rate * dragged_rate / square_speed;
+                momentum = {momentum.x + along * slopes[0] + extra * placement->velocity.x, momentum.y + along * slopes[1] + extra * placement->velocity.y};
+            }
+        }
+        const double inverse_mass = 1.0 / (fabs(areas[shape_index]) * scene->shapes[shape_index].motion.free_density); // without the area of a cell, that is in both
+        if (measured_shapes >> shape_index & 1 && task->previous_duration > 0.0) {
+            const Vector2 previous = task->lens_momenta[shape_index];
+            force = {force.x - (momentum.x - previous.x) / task->previous_duration, force.y - (momentum.y - previous.y) / task->previous_duration};
+        }
+        task->lens_momenta[shape_index] = momentum;
+        task->measured_shapes |= (uint64_t)1 << shape_index;
+        accelerations[shape_index] = {inverse_mass * force.x, inverse_mass * force.y};
     }
 }
 
@@ -2655,6 +2915,10 @@ static void moveShapes(Simulation* simulation, ThreadPool* pool, int thread_coun
         return;
     }
     simulation->movement_count++;
+    if (simulation->drag_ratios) {
+        DragTask drag_task = {task, true, {}};
+        threadPoolRun(pool, thread_count, measureDragTask, &drag_task);
+    }
     task->changed_cell_count = task->next_cleaned[0] = task->next_cleaned[1] = task->next_kind = task->next_group = task->next_classified = task->next_weighed = task->next_taking = task->next_giving = task->next_written = 0;
     threadPoolRun(pool, thread_count, prepareTask, task);
     if (task->density) {
@@ -2755,6 +3019,10 @@ static void moveShapes(Simulation* simulation, ThreadPool* pool, int thread_coun
             v[uncovered->cell] = (Real)uncovered->velocity;
         }
     }
+    if (simulation->drag_ratios) {
+        DragTask drag_task = {task, true, {}};
+        threadPoolRun(pool, thread_count, updateDragTask, &drag_task);
+    }
     if (simulation->has_layers) {
         const uint8_t* tiles = task->touched_tiles;
         const int tiles_per_side = cells->moving->tiles_per_side;
@@ -2821,6 +3089,10 @@ static int advanceSteps(Simulation* simulation, ThreadPool* pool, int thread_cou
             Real* u = simulation->fields.displacement + (size_t)row * simulation->stride;
             u[0] = u[columns];
             u[columns + 1] = u[1];
+            Real* v = simulation->fields.velocity + (size_t)row * simulation->stride;
+            if (!simulation->drag_ratios) continue;
+            v[0] = v[columns];
+            v[columns + 1] = v[1];
         }
     }
     threadPoolRun(pool, thread_count, advanceTask, &task);

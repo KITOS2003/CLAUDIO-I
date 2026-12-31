@@ -215,6 +215,16 @@ struct Simulation {
     int* row_end_run;
     int* row_end_irregular;
 
+    // A lens that moves drags the waves inside, like glass does with light (Fizeau). Being s its stiffness, V its velocity and the
+    // waves outside of speed 1, the Lagrangian of the waves is exact for that:
+    //     s / 2 * (u_t^2 - |grad u|^2) + k / 2 * (u_t + V . grad u)^2     with k = (density - s) / (1 - V^2)
+    // The rest of the equations have the case where V only is in the shape. What is left is added in the rows that have some, see
+    // addDrag. Only for lenses that are slower than what is outside. All null without them
+    Real* drag_fluxes[2];  // k V across the left and the lower face, divided by the size of a cell
+    Real* drag_corners[3]; // k V V in the lower left corner: xx, xy and yy, divided by the square of two cells
+    Real *drag_ratios, *drag_inverse_masses; // the mass without it divided by the one with it, that is the inverse of the second one. 0 without fluid
+    int *drag_row_starts, *drag_row_ends;    // columns. The end is 0 without them
+
     struct PrepareTask* preparation; // null if nothing moves
     int movement_count; // of the ones that have changed something
     double wall_time; // when the moving shapes are where the equations have them

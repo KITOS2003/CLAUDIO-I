@@ -36,7 +36,7 @@ struct SegmentStiffness {
     double mean, inverse_mean;
     // The potential of a flux that crosses the lenses goes from 0 to 1 along the segment
     // with a slope proportional to 1 / stiffness. This is the integral of it by the stiffness
-    double upper_share;
+    double upper_share; // -1 where the stiffness changes little by little, next to a lens that moves
 };
 
 // Geometry of the fluid inside of every cell. Arrays have one extra cell in
@@ -53,6 +53,11 @@ struct CutCells {
     // Both are null if the slope is continuous in the boundary of all the lenses
     double* stiffness;             // integral in the fluid
     SegmentStiffness* segment_stiffness[2]; // towards the left [0] and bottom [1] neighbors, also through the edges of the domain as if they were periodic
+    // The surface of the lenses that can move is LENS_SURFACE_CELLS wide: a sharp one sends ripples each time that it crosses a
+    // cell, and in the velocity they don't get smaller with more cells. They are over the ones that don't move. Null without them
+    uint8_t* moving_lens;          // one more than the index of the shape, 0 without any
+    float* drag_density;           // how much the density is over the stiffness, only the part of moving lenses. Never negative
+    uint8_t* lens_tiles;           // the ones where some cell has moving_lens
     int* first_fragment;           // -1 if the cell has none
     BoundaryFragment* fragments;
     int fragment_count;
@@ -62,6 +67,7 @@ struct CutCells {
 // cells. The geometry can only change up to TRACED_MARGIN cells away from a moving boundary, and
 // the equations up to TOUCHED_MARGIN: they depend on the neighbors, and the mass on the neighbors of those.
 const int TILE_CELLS = 8;
+const double LENS_SURFACE_CELLS = 4.0;
 const int TRACED_MARGIN = 2;
 const int TOUCHED_MARGIN = 6;
 
