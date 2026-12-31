@@ -1,0 +1,14 @@
+# A beam shakes a free charge, that sends waves in all directions but the most along the beam: Thomson
+# scattering. The charge also drifts, pushed by the waves.
+wave_speed 1
+damping 0
+
+boundary absorbing absorbing
+
+edges absorbing absorbing absorbing absorbing
+
+# beam <x> <y> <radius> <height> <direction> <angular_frequency>
+beam -0.7 0 0.25 1 0 25
+# charge <x> <y> <radius> <charge>
+charge 0.1 0 0.04 0.5
+dynamic 0.1

@@ -20,6 +20,7 @@
 //   slope <ratio>                                        inside divided by outside, in the boundary of the previous lens
 //   moves <velocity_x> <velocity_y> [angular_frequency]  the previous shape or charge. With a frequency it goes back and forth, and this is its velocity at the start
 //   floats <density>                                     the previous shape is pushed by the waves. Its velocity is the first one, and it can't turn
+//   dynamic <mass>                                       the previous charge is pushed by the electric and magnetic fields. Its velocity is the first one, and it can't turn
 //   turns <degrees_per_time> [<offset_x> <offset_y>]     the previous shape or charge, counterclockwise. The offset is from its center to the point it turns around
 //   shape obstacle|container|lens [rectangle|circle|mirror|biconvex]   followed by its curves:
 //     line      <boundary> <x0> <y0> <x1> <y1>

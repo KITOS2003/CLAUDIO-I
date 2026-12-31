@@ -87,6 +87,8 @@ struct Motion {
     // If it is not 0 the waves push it: it is its mass for each unit of area, relative to the medium outside of
     // the lenses. Then the velocity is only the first one, and the rest are zeros
     double free_density;
+    // The same for a charge: if it is not 0 the electric and the magnetic field push it, with the Lorentz force, and this is all its mass
+    double free_mass;
 };
 
 // Where a motion has taken something at some time, and how fast it goes there
@@ -166,6 +168,7 @@ const int MAX_SHAPES = 64;
 const int MAX_CURVES = 512;
 const int MAX_PULSES = 16;
 const double MAX_CHARGE_SPEED = 10.0; // relative to the waves outside of the lenses
+const double MIN_FREE_MASS = 1e-6, MAX_FREE_MASS = 1e12;
 const int MAX_SLITS = 60;
 const int MAX_COPIES = 2500;        // of a repeater, with the places that its pattern leaves empty
 const int MAX_TOTAL_COPIES = 10000; // of all of them

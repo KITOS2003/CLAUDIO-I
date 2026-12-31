@@ -88,12 +88,12 @@ Vector2 curveDerivative(const Curve* curve, double t) {
 }
 
 bool motionIsStill(const Motion* motion) {
-    return motion->velocity.x == 0.0 && motion->velocity.y == 0.0 && motion->angular_velocity == 0.0 && motion->free_density == 0.0;
+    return motion->velocity.x == 0.0 && motion->velocity.y == 0.0 && motion->angular_velocity == 0.0 && motion->free_density == 0.0 && motion->free_mass == 0.0;
 }
 
 Placement motionPlacement(const Motion* motion, Vector2 shape_center, double time) {
     const double frequency = motion->angular_frequency, angular_velocity = motion->angular_velocity * RADIANS_PER_DEGREE, angle = angular_velocity * time;
-    const bool is_free = motion->free_density > 0.0;
+    const bool is_free = motion->free_density > 0.0 || motion->free_mass > 0.0;
     const double duration = is_free ? 0.0 : frequency > 0.0 ? sin(frequency * time) / frequency : time, speed = is_free ? 0.0 : frequency > 0.0 ? cos(frequency * time) : 1.0;
     Placement placement;
     placement.center = {shape_center.x + motion->center_offset.x, shape_center.y + motion->center_offset.y};
@@ -268,6 +268,10 @@ bool sceneValidate(const Scene* scene, char* error, size_t error_size) {
                 snprintf(error, error_size, "the motion of pulse %d has invalid values, or it is not a charge", i + 1);
                 return false;
             }
+            if (motion->free_mass != 0.0 && (!(motion->free_mass >= MIN_FREE_MASS && motion->free_mass <= MAX_FREE_MASS) || motion->angular_frequency != 0.0 || motion->angular_velocity != 0.0)) {
+                snprintf(error, error_size, "charge %d is dynamic: it needs a mass between %g and %g, and it can't turn or go back and forth", i + 1, MIN_FREE_MASS, MAX_FREE_MASS);
+                return false;
+            }
             if (speed > MAX_CHARGE_SPEED * scene->wave_speed * (1.0 + 1e-9)) {
                 snprintf(error, error_size, "charge %d moves at %.3g times the speed of light, the maximum is %.3g", i + 1, speed / scene->wave_speed, MAX_CHARGE_SPEED);
                 return false;
@@ -290,7 +294,7 @@ bool sceneValidate(const Scene* scene, char* error, size_t error_size) {
         }
         if (!repeaterValidate(&shape->repeater, "shape", i + 1, error, error_size)) return false;
         const Motion* motion = &shape->motion;
-        if (!isfinite(motion->velocity.x) || !isfinite(motion->velocity.y) || !isfinite(motion->center_offset.x) || !isfinite(motion->center_offset.y) || !isfinite(motion->angular_velocity) || !(motion->angular_frequency >= 0.0 && isfinite(motion->angular_frequency))) {
+        if (!isfinite(motion->velocity.x) || !isfinite(motion->velocity.y) || !isfinite(motion->center_offset.x) || !isfinite(motion->center_offset.y) || !isfinite(motion->angular_velocity) || !(motion->angular_frequency >= 0.0 && isfinite(motion->angular_frequency)) || motion->free_mass != 0.0) {
             snprintf(error, error_size, "the motion of shape %d has invalid values", i + 1);
             return false;
         }
@@ -890,7 +894,7 @@ Vector2 scenePulseCenter(const Pulse* pulse) {
 }
 
 void sceneSetMotion(Scene* scene, SceneItems items, Motion motion, Vector2 turning_point) {
-    if (motion.free_density > 0.0) motion.angular_frequency = motion.angular_velocity = 0.0;
+    if (motion.free_density > 0.0 || motion.free_mass > 0.0) motion.angular_frequency = motion.angular_velocity = 0.0;
     if (motion.velocity.x == 0.0 && motion.velocity.y == 0.0) motion.angular_frequency = 0.0;
     for (int i = 0; i < scene->shape_count + scene->pulse_count; i++) {
         const int pulse = i - scene->shape_count;
@@ -900,7 +904,9 @@ void sceneSetMotion(Scene* scene, SceneItems items, Motion motion, Vector2 turni
         // Without rounding errors, around its center it is zero
         if (motion.angular_velocity == 0.0 || hypot(motion.center_offset.x, motion.center_offset.y) < 1e-9) motion.center_offset = {};
         (pulse < 0 ? scene->shapes[i].motion : scene->pulses[pulse].motion) = motion;
-        if (pulse >= 0) scene->pulses[pulse].motion.free_density = 0.0; // nothing pushes them
+        // Each kind has its own way of being pushed
+        if (pulse >= 0) scene->pulses[pulse].motion.free_density = 0.0;
+        else scene->shapes[i].motion.free_mass = 0.0;
     }
 }
 

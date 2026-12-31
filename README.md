@@ -126,7 +126,8 @@ type them.
 To make a shape or a group move, use "Motion" at the end of its panel: at a constant speed, back and forth,
 turning, or pushed by the waves. Drag the red circle to change its speed and direction, or how far it goes, and
 the red square to change the point it turns around. "+ Charge" places an electric charge: drag towards where it
-goes. It moves in the same ways, but the waves don't push it.
+goes. It moves in the same ways, or it can be "Dynamic": with a mass and an initial speed, the electric and magnetic
+fields push it with the Lorentz force.
 
 Undo, copy, paste and save have the usual shortcuts. The Help menu has the complete list,
 including how to align things with each other.

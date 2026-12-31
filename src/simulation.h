@@ -91,6 +91,17 @@ struct Charge {
     Vector2 position, center; // at the start, its own and the one of all its copies
     Motion motion;
     double radius, charge;
+    int pulse, copy; // of the scene
+    // Only of the ones that the fields push. Their position is the one of now, at the instant of the slopes, and the velocity is at the one of the wave
+    Vector2 velocity;
+    Vector2 force; // of the electric field, multiplied by the charge like the next one
+    double magnetic_field;
+    // In scenes that have some, how much of it an absorbing edge leaves, see chargePresence, and the one of faded_charges that is still open
+    double previous_magnetic_field; // of the previous push. Only with CHARGES_CONSTANT_VELOCITY
+    size_t first_value; // in charge_values, for each instant
+    double presence, static_presence; // the second one is what static_slopes has
+    int faded_charge;
+    Vector2 fade_start;
 };
 
 // Of the layers behind the absorbing edges, see simulation.cpp. What they add to the flux
@@ -126,6 +137,12 @@ struct AbsorbingLayer {
     LayerSource* sources;
     int source_count;
     double max_stiffness;
+};
+
+// How the charges that the fields push advance
+enum ChargeMethod {
+    CHARGES_CONSTANT_VELOCITY, // they are pushed each push_interval steps, and between them their velocity doesn't change
+    CHARGES_SINGLE_STEPS,      // pushed in each step. The grid is read once for each one, much slower in big grids. For tests
 };
 
 struct Simulation {
@@ -186,6 +203,13 @@ struct Simulation {
     int* row_first_beam_run; // null without beams
     Charge* charges;
     int charge_count;
+    int free_charge_count; // that the fields push, see advanceChargesAtConstantVelocity
+    ChargeMethod charge_method;
+    int push_interval, steps_since_push; // of CHARGES_CONSTANT_VELOCITY
+    bool has_pushed;
+    double velocity_age; // from the time of the velocities to the one of the slopes at the next push
+    struct StillCharge* faded_charges; // what has appeared or disappeared at the absorbing edges and is not yet in static_slopes. Only in scenes with some of them
+    int faded_charge_count;
     size_t charge_value_count; // numbers in charge_values for each instant
     Real* charge_values;       // see computeChargeMoments
     struct ChargeMoment* charge_moments; // of all the charges, for each step of a pass
@@ -306,6 +330,9 @@ int simulationAdvance(Simulation* simulation, ThreadPool* pool, int thread_count
 // Averages the cells of every vertex. Vertices in the solid get solid_value.
 // Returns the maximum absolute value of the others.
 float simulationWriteVertices(const Simulation* simulation, ThreadPool* pool, int thread_count, float* vertices, int vertices_per_side, float solid_value);
+
+// Where a copy of a charge that the fields push is at the instant of the wave. false if there is none
+bool simulationFreeCharge(const Simulation* simulation, int pulse, int copy, Vector2* position, Vector2* velocity);
 
 // Finds the boundary points where moving shapes are now. Without them it does nothing.
 void simulationUpdateBoundaryPoints(Simulation* simulation);

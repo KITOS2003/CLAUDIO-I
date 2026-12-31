@@ -114,7 +114,7 @@ bool sceneFileLoad(Scene* scene, const char* path, MemoryArena* scratch, char* e
             first_number = 1;
             min_numbers = 1;
             max_numbers = 3;
-        } else if (strcmp(keyword, "floats") == 0) {
+        } else if (strcmp(keyword, "floats") == 0 || strcmp(keyword, "dynamic") == 0) {
             first_number = 1;
             min_numbers = max_numbers = 1;
         } else if (strcmp(keyword, "rows") == 0) {
@@ -199,13 +199,16 @@ bool sceneFileLoad(Scene* scene, const char* path, MemoryArena* scratch, char* e
         } else if (strcmp(keyword, "rotated") == 0) {
             if (loaded->shape_count == 0) snprintf(message, sizeof(message), "'rotated' must come after a shape");
             else loaded->shapes[loaded->shape_count - 1].rotation = numbers[0];
-        } else if (strcmp(keyword, "moves") == 0 || strcmp(keyword, "turns") == 0 || strcmp(keyword, "floats") == 0) {
+        } else if (strcmp(keyword, "moves") == 0 || strcmp(keyword, "turns") == 0 || strcmp(keyword, "floats") == 0 || strcmp(keyword, "dynamic") == 0) {
             if (!motion) snprintf(message, sizeof(message), "'%s' must come after a shape or a charge", keyword);
             else if (strcmp(keyword, "moves") == 0) {
                 motion->velocity = {numbers[0], numbers[1]};
                 motion->angular_frequency = numbers[2];
             } else if (strcmp(keyword, "floats") == 0) {
                 motion->free_density = numbers[0];
+            } else if (strcmp(keyword, "dynamic") == 0) {
+                if (loaded->pulse_count == 0 || motion != &loaded->pulses[loaded->pulse_count - 1].motion) snprintf(message, sizeof(message), "'dynamic' must come after a charge");
+                else motion->free_mass = numbers[0];
             } else {
                 motion->angular_velocity = numbers[0];
                 motion->center_offset = {numbers[1], numbers[2]};
@@ -348,6 +351,11 @@ static void writeMotion(FILE* file, const char* indentation, const Motion* motio
     if (motion->free_density > 0.0) {
         fprintf(file, "%sfloats", indentation);
         writeNumber(file, motion->free_density);
+        fputc('\n', file);
+    }
+    if (motion->free_mass > 0.0) {
+        fprintf(file, "%sdynamic", indentation);
+        writeNumber(file, motion->free_mass);
         fputc('\n', file);
     }
     if (motion->angular_velocity != 0.0) {

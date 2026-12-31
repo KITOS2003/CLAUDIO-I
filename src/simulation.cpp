@@ -31,9 +31,11 @@ static const int BEAM_VALUES_PER_CELL = 4; // of the grid, for all the beams. On
 static const int CELLS_PER_BEAM_RUN = 4;
 
 static const double CHARGE_REACH = 4.5;     // in radii. There it is 2e-9 of the center
-static const int CHARGE_VALUES_PER_SIDE = 11; // of the grid, for all the charges at each instant
+static const int CHARGE_VALUES_PER_SIDE = 140; // of the grid, for all the charges at each instant
 static const double CHARGE_FADE_DISTANCE = 0.25; // from the absorbing edges, see chargePresence
 static const int MAX_CHARGES = 256;         // with their copies
+static const int MAX_FADED_CHARGES = 512;   // see writeFadedCharges
+static const double MAX_FADED_PART = 1.0 / 16.0; // of a charge, before the field that it leaves at an absorbing edge is taken away
 
 // Waves that arrive at an absorbing edge go on in a layer of hidden cells, a perfectly matched
 // layer. There the direction x across the edge is stretched by s = 1 + absorption / (i w):
@@ -80,6 +82,8 @@ struct CellFluxes {
 
 static const int MAX_STEPS_PER_PASS = 16; // each time that the grid is read, see leapfrogTask
 static const int THREAD_ROWS = 6; // of the grid, that each thread has apart. Its stack is small
+static const int FORCE_MOMENTS = MAX_STEPS_PER_PASS + 1; // where the charges are when they are pushed
+static const int MOMENT_SLOTS = MAX_STEPS_PER_PASS + 2;
 static const int SHOWN_MOMENTS = MAX_STEPS_PER_PASS; // the currents between the wave and the slopes, that simulationAdvance leaves for what is shown
 static_assert(PACKED_LAYER_COLUMNS >= 2 * (LAYER_CELLS + 2));
 
@@ -92,7 +96,7 @@ size_t simulationArenaSize(int cells_per_side) {
     const size_t side = cells_per_side + 2 * LAYER_CELLS + 2, cells = side * side;
     // Of the layers, and of the charges at each step of a pass and when they are shown
     const size_t row_buffers = LAYER_FIELDS * (2 * LAYER_CELLS + PACKED_LAYER_COLUMNS) * side * sizeof(Real) + 4 * side * (6 * sizeof(Real) + 16 * sizeof(LayerSource))
-        + (size_t)MAX_THREADS * THREAD_ROWS * (side + 16) * sizeof(Real) + (MAX_STEPS_PER_PASS + 1) * ((size_t)CHARGE_VALUES_PER_SIDE * side * sizeof(Real) + MAX_CHARGES * 64);
+        + (size_t)MAX_THREADS * THREAD_ROWS * (side + 16) * sizeof(Real) + MOMENT_SLOTS * ((size_t)CHARGE_VALUES_PER_SIDE * side * sizeof(Real) + MAX_CHARGES * 96);
     return row_buffers + cells * (2 * sizeof(Real) + sizeof(double) + 2 + sizeof(IrregularCell) + sizeof(RegularRun) + sizeof(CellRun) + sizeof(BoundarySource) + sizeof(BoundaryPoint) + sizeof(Vector2) + 12 * sizeof(Real) + 1
         + BEAM_VALUES_PER_CELL * sizeof(Real)) + cells / CELLS_PER_BEAM_RUN * sizeof(BeamRun) + 1024 * 1024;
 }
@@ -371,6 +375,7 @@ static void computeCellFluxes(CellFluxes* fluxes, const Scene* scene, const CutC
 struct ChargeMoment {
     int first_column, first_row, count; // of the values
     struct { Real x, y; } push;         // p in its center, multiplied by the size of a cell. See Charge
+    double strength;                    // density in its center
     const Real *column_centers, *column_faces, *row_centers, *row_faces; // the faces before the ones of the centers
 };
 
@@ -1813,6 +1818,7 @@ static void includeStaticField(Simulation* simulation) {
 // The equations keep the charge that fades at an absorbing edge where it was, or its opposite one, and its field stays there. The
 // static field of what has appeared or disappeared along the way solves it. As it is static the waves don't notice
 static void updateStaticField(Simulation* simulation, ThreadPool* pool, int thread_count) {
+    if (simulation->free_charge_count > 0) return; // the steps do it, see writeFadedCharges
     if (!simulation->static_slopes[0] || !simulation->has_layers || simulation->time <= simulation->static_time) return;
     const double start_time = simulation->static_time, end_time = simulation->time;
     StillCharge charges[256];
@@ -2080,6 +2086,7 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
     }
 
     // Charges
+    double plasma_stiffness = 0.0;
     for (int i = 0; i < scene->pulse_count; i++) {
         const Pulse* pulse = &scene->pulses[i];
         if (!pulse->is_charge || pulse->height == 0.0 || motionIsStill(&pulse->motion)) continue;
@@ -2091,24 +2098,50 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
             if (!repeaterOffset(&pulse->repeater, copy, &offset)) continue;
             const Vector2 position = {pulse->center.x + offset.x, pulse->center.y + offset.y};
             // Column centers, column faces, row centers and row faces, see computeChargeMoments
+            const size_t first_value = simulation->charge_value_count;
             simulation->charge_value_count += 4 * (2 * (size_t)ceil(CHARGE_REACH * pulse->radius / simulation->cell_size) + 3);
             if (simulation->charge_count == MAX_CHARGES || simulation->charge_value_count > (size_t)CHARGE_VALUES_PER_SIDE * simulation->stride) {
                 snprintf(error, error_size, "there are too many charges, or they are too wide");
                 scratch->used = scratch_start;
                 return false;
             }
-            simulation->charges[simulation->charge_count++] = {position, center, pulse->motion, pulse->radius, pulse->height};
+            Charge* charge = &simulation->charges[simulation->charge_count++];
+            *charge = {position, center, pulse->motion, pulse->radius, pulse->height, i, copy};
+            charge->velocity = pulse->motion.velocity;
+            charge->presence = charge->static_presence = chargePresence(simulation, placementPoint(&placement, position));
+            charge->faded_charge = -1;
+            charge->first_value = first_value;
             // They can go through many cells in a step, but not through all their width
-            const double max_speed = hypot(pulse->motion.velocity.x, pulse->motion.velocity.y) + fabs(placement.angular_velocity) * hypot(position.x - placement.center.x, position.y - placement.center.y);
+            double max_speed = hypot(pulse->motion.velocity.x, pulse->motion.velocity.y) + fabs(placement.angular_velocity) * hypot(position.x - placement.center.x, position.y - placement.center.y);
+            if (pulse->motion.free_mass > 0.0) {
+                max_speed = fmax(1.5 * max_speed, 2.0 * scene->wave_speed); // later they can be faster
+                simulation->free_charge_count++;
+                // With its own field it oscillates at the frequency of a plasma. The square of its density has this integral
+                plasma_stiffness += pulse->height * pulse->height / (2.0 * M_PI * pulse->radius * pulse->radius * pulse->motion.free_mass);
+            }
             if (max_speed > 0.0) simulation->time_step = fmin(simulation->time_step, 0.5 * pulse->radius / max_speed);
         }
+    }
+    if (simulation->free_charge_count > 0) {
+        // At most they add up to the eigenvalues of the waves
+        simulation->time_step /= sqrt(1.0 + plasma_stiffness * simulation->time_step * simulation->time_step / (1.8 * 1.8));
+        simulation->faded_charges = memoryArenaPushArray<StillCharge>(arena, MAX_FADED_CHARGES);
+        simulation->charge_method = CHARGES_CONSTANT_VELOCITY;
+        // As with the steps of the waves, an interval has a limit to be stable. With some margin, it is also what makes it precise
+        double max_interval = plasma_stiffness > 0.0 ? 0.5 / (sqrt(plasma_stiffness) * simulation->time_step) : MAX_STEPS_PER_PASS;
+        // Measured: when they or the waves go through more of their radius, the error is over the one of the grid
+        for (int i = 0; i < simulation->charge_count; i++) {
+            const Charge* charge = &simulation->charges[i];
+            if (charge->motion.free_mass > 0.0) max_interval = fmin(max_interval, 0.25 * charge->radius / (simulation->time_step * fmax(scene->wave_speed, hypot(charge->velocity.x, charge->velocity.y))));
+        }
+        simulation->push_interval = max_interval < 1.0 ? 1 : max_interval > MAX_STEPS_PER_PASS ? MAX_STEPS_PER_PASS : (int)max_interval;
     }
     int still_charge_count = 0; // all of them, also the ones that don't move
     for (int i = 0; i < scene->pulse_count; i++) still_charge_count += scene->pulses[i].is_charge && scene->pulses[i].height != 0.0 ? repeaterPlaceCount(&scene->pulses[i].repeater) : 0;
     if (still_charge_count > 0) {
         simulation->charge_value_count = (simulation->charge_value_count + 15) & ~(size_t)15;
-        simulation->charge_values = (Real*)memoryArenaPushUncleared(arena, simulation->charge_value_count * (MAX_STEPS_PER_PASS + 1) * sizeof(Real), 64);
-        simulation->charge_moments = memoryArenaPushArray<ChargeMoment>(arena, (size_t)simulation->charge_count * (MAX_STEPS_PER_PASS + 1));
+        simulation->charge_values = (Real*)memoryArenaPushUncleared(arena, simulation->charge_value_count * MOMENT_SLOTS * sizeof(Real), 64);
+        simulation->charge_moments = memoryArenaPushArray<ChargeMoment>(arena, (size_t)simulation->charge_count * MOMENT_SLOTS);
         simulation->displacement_is_kept = memoryArenaPushArray<uint8_t>(arena, cell_count);
         memset(simulation->displacement_is_kept, 1, cell_count);
         for (int row = 0; row < n; row++) memset(simulation->displacement_is_kept + simulationCell(simulation, 0, row), 0, n);
@@ -2848,45 +2881,262 @@ struct LeapfrogTask {
     bool is_finished[2];
     // Of shiftSlopesTask
     Real shift;
-    int next_row;
+    int next_row; // also the next charge, see advanceChargesTask
+    int next_pushed_charge;
+    double charges_time; // before the step
+    bool has_charges[MAX_CELLS_PER_SIDE + 2 * LAYER_CELLS + 1]; // rows with some that the fields push
 };
 
-// The density of a charge is the product of a function of the column and another one of the row
-static ChargeMoment* computeChargeMoments(const Simulation* simulation, double time, int slot) {
-    ChargeMoment* const moments = simulation->charge_moments + (size_t)slot * simulation->charge_count;
-    Real* values = simulation->charge_values + (size_t)slot * simulation->charge_value_count;
-    const int n = simulation->cells_per_side;
+// ---- Charges that the fields push ----
+
+// Position and velocity of a charge at some time. For the ones that the fields push it has to be near the one of the simulation
+static Vector2 chargePosition(const Simulation* simulation, const Charge* charge, double time, Vector2* velocity) {
+    if (charge->motion.free_mass > 0.0) {
+        const double duration = time - (simulation->time + simulation->slope_lead);
+        *velocity = charge->velocity;
+        return {charge->position.x + duration * charge->velocity.x, charge->position.y + duration * charge->velocity.y};
+    }
+    const Placement placement = motionPlacement(&charge->motion, charge->center, time);
+    *velocity = placementVelocity(&placement, charge->position);
+    return placementPoint(&placement, charge->position);
+}
+
+bool simulationFreeCharge(const Simulation* simulation, int pulse, int copy, Vector2* position, Vector2* velocity) {
     for (int i = 0; i < simulation->charge_count; i++) {
         const Charge* charge = &simulation->charges[i];
-        const Placement placement = motionPlacement(&charge->motion, charge->center, time);
-        const Vector2 position = placementPoint(&placement, charge->position), velocity = placementVelocity(&placement, charge->position);
-        // Where a cell has its center in its index
-        double column = (position.x + 1.0) / simulation->cell_size + 0.5, row = (position.y + 1.0) / simulation->cell_size + 0.5;
-        if (simulation->is_periodic[0]) column -= n * floor((column - 0.5) / n);
-        if (simulation->is_periodic[1]) row -= n * floor((row - 0.5) / n);
-        // Also far away they fit in an int
-        column = fmin(fmax(column, -1e8), 1e8) + simulation->first_column;
-        row = fmin(fmax(row, -1e8), 1e8) + simulation->first_row;
-        const double radius = charge->radius / simulation->cell_size;
-        const int reach = (int)ceil(CHARGE_REACH * radius);
-        ChargeMoment* result = &moments[i];
-        result->first_column = (int)floor(column) - reach;
-        result->first_row = (int)floor(row) - reach;
-        result->count = 2 * reach + 3;
-        const double factor = chargePresence(simulation, position) * charge->charge / (M_PI * charge->radius * charge->radius * sqrt(simulation->regular_coefficient));
-        result->push = {(Real)(factor * velocity.y), (Real)(-factor * velocity.x)};
-        Real* const tables[4] = {values, values + result->count, values + 2 * result->count, values + 3 * result->count};
-        values += 4 * result->count;
-        for (int k = 0; k < result->count; k++) {
-            const double distances[4] = {result->first_column + k - column, result->first_column + k - 0.5 - column, result->first_row + k - row, result->first_row + k - 0.5 - row};
-            for (int table = 0; table < 4; table++) tables[table][k] = (Real)exp(-distances[table] * distances[table] / (radius * radius));
-        }
-        result->column_centers = tables[0];
-        result->column_faces = tables[1];
-        result->row_centers = tables[2];
-        result->row_faces = tables[3];
+        if (charge->pulse != pulse || charge->copy != copy || charge->motion.free_mass == 0.0) continue;
+        *position = chargePosition(simulation, charge, simulation->time, velocity);
+        return true;
     }
-    return moments;
+    return false;
+}
+
+// The density of a charge is the product of a function of the column and another one of the row
+static void computeChargeMoment(const Simulation* simulation, int index, Vector2 position, Vector2 velocity, int slot) {
+    const Charge* charge = &simulation->charges[index];
+    Real* const values = simulation->charge_values + (size_t)slot * simulation->charge_value_count + charge->first_value;
+    const int n = simulation->cells_per_side;
+    // Where a cell has its center in its index
+    double column = (position.x + 1.0) / simulation->cell_size + 0.5, row = (position.y + 1.0) / simulation->cell_size + 0.5;
+    if (simulation->is_periodic[0]) column -= n * floor((column - 0.5) / n);
+    if (simulation->is_periodic[1]) row -= n * floor((row - 0.5) / n);
+    // Also far away they fit in an int
+    column = fmin(fmax(column, -1e8), 1e8) + simulation->first_column;
+    row = fmin(fmax(row, -1e8), 1e8) + simulation->first_row;
+    const double radius = charge->radius / simulation->cell_size;
+    const int reach = (int)ceil(CHARGE_REACH * radius);
+    ChargeMoment* result = &simulation->charge_moments[(size_t)slot * simulation->charge_count + index];
+    result->first_column = (int)floor(column) - reach;
+    result->first_row = (int)floor(row) - reach;
+    result->count = 2 * reach + 3;
+    result->strength = chargePresence(simulation, position) * charge->charge / (M_PI * charge->radius * charge->radius);
+    const double factor = result->strength / sqrt(simulation->regular_coefficient);
+    result->push = {(Real)(factor * velocity.y), (Real)(-factor * velocity.x)};
+    Real* const tables[4] = {values, values + result->count, values + 2 * result->count, values + 3 * result->count};
+    const bool is_free = charge->motion.free_mass > 0.0;
+    for (int k = 0; k < result->count; k++) {
+        const double distances[4] = {result->first_column + k - column, result->first_column + k - 0.5 - column, result->first_row + k - row, result->first_row + k - 0.5 - row};
+        for (int table = 0; table < 4; table += is_free ? 2 : 1) tables[table][k] = (Real)exp(-distances[table] * distances[table] / (radius * radius));
+    }
+    // With the averages in the faces the electric field has exactly the charge that moves, and nothing stays behind. After
+    // many turns what the others leave could be seen in the path of the ones that the fields push
+    for (int axis = 0; axis < 2 && is_free; axis++) {
+        const double first_distance = axis == 0 ? result->first_column - column : result->first_row - row;
+        double previous = erf((first_distance - 1.0) / radius);
+        for (int k = 0; k < result->count; k++) {
+            const double next = erf((first_distance + k) / radius);
+            tables[2 * axis + 1][k] = (Real)(0.5 * sqrt(M_PI) * radius * (next - previous));
+            previous = next;
+        }
+    }
+    result->column_centers = tables[0];
+    result->column_faces = tables[1];
+    result->row_centers = tables[2];
+    result->row_faces = tables[3];
+}
+
+static void computeChargeMoments(const Simulation* simulation, double time, int slot) {
+    for (int i = 0; i < simulation->charge_count; i++) {
+        Vector2 velocity;
+        const Vector2 position = chargePosition(simulation, &simulation->charges[i], time, &velocity);
+        computeChargeMoment(simulation, i, position, velocity, slot);
+    }
+}
+
+// The force of the electric field on a charge is minus the change of the energy of the waves when it moves, divided by the distance. So each face
+// counts as much as the current of the charge changes its slope, and the energy that the charge gets is the one that the waves lose, also in
+// cut cells and in lenses. Both forces are averages in all its width, and it also feels its own field: that is what it loses when it radiates
+static Vector2 electricForce(const Simulation* simulation, const ChargeMoment* charge) {
+    const int n = simulation->cells_per_side, rows = simulation->rows, columns = simulation->columns, last_index = charge->count - 2;
+    const size_t stride = simulation->stride;
+    const Real *column_centers = charge->column_centers, *column_faces = charge->column_faces;
+    const int LANES = 8;
+    double sum_x = 0.0, sum_y = 0.0;
+    for (int image = 0; image < 9; image++) {
+        const int columns_away = image % 3 - 1, rows_away = image / 3 - 1;
+        if ((columns_away != 0 && !simulation->is_periodic[0]) || (rows_away != 0 && !simulation->is_periodic[1])) continue;
+        const int start = charge->first_column + columns_away * n;
+        const int first_column = start > 1 ? start : 1, last_column = start + last_index < columns ? start + last_index : columns;
+        if (first_column > last_column) continue;
+        for (int j = 0; j <= last_index; j++) {
+            const int row = charge->first_row + j + rows_away * n;
+            if (row < 1 || row > rows) continue;
+            const size_t row_start = row * stride, below = simulation->is_periodic[1] && row == 1 ? rows * stride : row_start - stride, above = simulation->is_periodic[1] && row == rows ? stride : row_start + stride;
+            const Real *left = simulation->slopes[0] + row_start, *bottom = simulation->slopes[1] + row_start, *top = simulation->slopes[1] + above;
+            const Real *static_left = simulation->static_slopes[0] + row_start, *static_bottom = simulation->static_slopes[1] + row_start, *static_top = simulation->static_slopes[1] + above;
+            const Real row_center = charge->row_centers[j], row_face = charge->row_faces[j], next_row_face = charge->row_faces[j + 1];
+            for (int j_run = simulation->row_first_run[row]; j_run < simulation->row_end_run[row]; j_run++) {
+                const RegularRun* run = &simulation->regular_runs[j_run];
+                const int run_first = (int)(run->first_cell - row_start), run_last = run_first + run->cell_count - 1;
+                const int first = run_first > first_column ? run_first : first_column, last = run_last < last_column ? run_last : last_column;
+                if (first > last) continue;
+                // In parts, that the compiler can compute together
+                Real parts_x[LANES] = {}, parts_y[LANES] = {};
+                for (int i = first; i <= last; i += LANES) {
+                    const int count = last - i + 1 < LANES ? last - i + 1 : LANES;
+                    const Real *centers = column_centers + (i - start), *faces = column_faces + (i - start);
+                    #define ADD_CELL(lane) \
+                        parts_x[lane] += centers[lane] * (row_face * (bottom[i + lane] + static_bottom[i + lane]) + next_row_face * (top[i + lane] + static_top[i + lane])); \
+                        parts_y[lane] += faces[lane] * (left[i + lane] + static_left[i + lane]) + faces[lane + 1] * (left[i + lane + 1] + static_left[i + lane + 1]);
+                    if (count == LANES) for (int lane = 0; lane < LANES; lane++) { ADD_CELL(lane) }
+                    else for (int lane = 0; lane < count; lane++) { ADD_CELL(lane) }
+                    #undef ADD_CELL
+                }
+                double part_x = 0.0, part_y = 0.0;
+                for (int lane = 0; lane < LANES; lane++) part_x += (double)parts_x[lane], part_y += (double)parts_y[lane];
+                const double flux = simulation->mass[run->first_cell] * (double)run->coefficient;
+                sum_x += flux * part_x;
+                sum_y += flux * (double)row_center * part_y;
+            }
+            for (int j_cell = simulation->row_first_irregular[row]; j_cell < simulation->row_end_irregular[row]; j_cell++) {
+                const IrregularCell* irregular = &simulation->irregular_cells[j_cell];
+                const int i = (int)(irregular->cell - row_start), k = i - start;
+                if (i < first_column || i > last_column) continue;
+                const Real *fluxes = irregular->neighbor_coefficients, *corners = irregular->corner_coefficients;
+                const double mass = simulation->mass[irregular->cell];
+                double cell_x = 0.0, cell_y = 0.0;
+                cell_x += (double)fluxes[EDGE_BOTTOM] * (double)(bottom[i] + static_bottom[i]) * (double)(row_face * column_centers[k]);
+                cell_x += (double)fluxes[EDGE_TOP] * (double)(top[i] + static_top[i]) * (double)(next_row_face * column_centers[k]);
+                cell_y += (double)fluxes[EDGE_LEFT] * (double)(left[i] + static_left[i]) * (double)(row_center * column_faces[k]);
+                cell_y += (double)fluxes[EDGE_RIGHT] * (double)(left[i + 1] + static_left[i + 1]) * (double)(row_center * column_faces[k + 1]);
+                if (corners[0] != 0 || corners[1] != 0 || corners[2] != 0 || corners[3] != 0) {
+                    // Around the cell: the slopes, and what a current along each axis adds to them
+                    double lefts[3][3], bottoms[2][3], left_weights[3][3], bottom_weights[2][3];
+                    const size_t near_rows[3] = {below, row_start, above};
+                    const double zeros[3] = {};
+                    for (int y = 0; y < 3; y++) {
+                        for (int x = 0; x < 3; x++) {
+                            const size_t cell = near_rows[y] + i + x - 1;
+                            const int column_index = k + x - 1, row_index = j + y - 1;
+                            const bool is_inside = column_index >= 0 && column_index <= last_index + 1 && row_index >= 0 && row_index <= last_index + 1;
+                            lefts[y][x] = (double)simulation->slopes[0][cell] + (double)simulation->static_slopes[0][cell];
+                            left_weights[y][x] = is_inside ? (double)charge->row_centers[row_index] * (double)column_faces[column_index] : 0.0;
+                            if (y == 0) continue;
+                            bottoms[y - 1][x] = (double)simulation->slopes[1][cell] + (double)simulation->static_slopes[1][cell];
+                            bottom_weights[y - 1][x] = is_inside ? (double)charge->row_faces[row_index] * (double)column_centers[column_index] : 0.0;
+                        }
+                    }
+                    double slopes[4], weights_x[4], weights_y[4];
+                    cornerSlopes(slopes, lefts[0], lefts[1], lefts[2], bottoms[0], bottoms[1], 1);
+                    cornerSlopes(weights_x, zeros, zeros, zeros, bottom_weights[0], bottom_weights[1], 1);
+                    cornerSlopes(weights_y, left_weights[0], left_weights[1], left_weights[2], zeros, zeros, 1);
+                    for (int corner = 0; corner < 4; corner++) {
+                        cell_x += (double)corners[corner] * slopes[corner] * weights_x[corner];
+                        cell_y += (double)corners[corner] * slopes[corner] * weights_y[corner];
+                    }
+                }
+                sum_x += mass * cell_x;
+                sum_y += mass * cell_y;
+            }
+        }
+    }
+    const double factor = 0.5 * charge->strength * simulation->cell_size * simulation->cell_size / sqrt(simulation->regular_coefficient);
+    return {factor * sum_x, -factor * sum_y};
+}
+
+// The average of the wave in the charge, multiplied by it
+static double magneticFieldOnCharge(const Simulation* simulation, const ChargeMoment* charge) {
+    const int n = simulation->cells_per_side, LANES = 8;
+    double sum = 0.0;
+    for (int image = 0; image < 9; image++) {
+        const int columns_away = image % 3 - 1, rows_away = image / 3 - 1;
+        if ((columns_away != 0 && !simulation->is_periodic[0]) || (rows_away != 0 && !simulation->is_periodic[1])) continue;
+        const int start = charge->first_column + columns_away * n;
+        const int first = start > 1 ? start : 1, last = start + charge->count - 1 < simulation->columns ? start + charge->count - 1 : simulation->columns;
+        for (int j = 0; j < charge->count; j++) {
+            const int row = charge->first_row + j + rows_away * n;
+            if (row < 1 || row > simulation->rows) continue;
+            const Real* v = simulation->fields.velocity + (size_t)row * simulation->stride;
+            const Real* centers = charge->column_centers - start;
+            Real parts[LANES] = {};
+            int i = first;
+            for (; i + LANES - 1 <= last; i += LANES) for (int lane = 0; lane < LANES; lane++) parts[lane] += centers[i + lane] * v[i + lane];
+            for (; i <= last; i++) parts[0] += centers[i] * v[i];
+            double row_sum = 0.0;
+            for (Real part : parts) row_sum += (double)part;
+            sum += row_sum * (double)charge->row_centers[j];
+        }
+    }
+    return sum * charge->strength * simulation->cell_size * simulation->cell_size;
+}
+
+// The equations keep what a charge loses at an absorbing edge there, see updateStaticField. If the fields push something it has to be
+// taken away soon, and always at the same steps. This writes down what has changed since the last time
+static void writeFadedCharges(Simulation* simulation) {
+    for (int i = 0; i < simulation->charge_count && simulation->has_layers; i++) {
+        Charge* charge = &simulation->charges[i];
+        Vector2 velocity;
+        const Vector2 position = chargePosition(simulation, charge, simulation->time + simulation->slope_lead, &velocity);
+        const double presence = chargePresence(simulation, position), change = (presence - charge->presence) * charge->charge;
+        if (change == 0.0) continue;
+        charge->presence = presence;
+        if (charge->faded_charge < 0 || hypot(position.x - charge->fade_start.x, position.y - charge->fade_start.y) > 0.5 * charge->radius) {
+            // With all of them full the last one gets the rest
+            if (simulation->faded_charge_count < MAX_FADED_CHARGES) simulation->faded_charges[simulation->faded_charge_count++] = {position, charge->radius, 0.0};
+            charge->faded_charge = simulation->faded_charge_count - 1;
+            charge->fade_start = position;
+        }
+        StillCharge* faded = &simulation->faded_charges[charge->faded_charge];
+        faded->charge += change;
+        // Where the most of it was
+        const double weight = faded->charge != 0.0 ? fmin(fabs(change / faded->charge), 1.0) : 1.0;
+        faded->position.x += weight * (position.x - faded->position.x);
+        faded->position.y += weight * (position.y - faded->position.y);
+    }
+}
+
+// Each time takes as long as many steps
+static bool fadedChargesAreDue(const Simulation* simulation) {
+    if (simulation->faded_charge_count == 0) return false;
+    if (simulation->faded_charge_count > MAX_FADED_CHARGES / 2) return true;
+    for (int i = 0; i < simulation->charge_count; i++) {
+        const Charge* charge = &simulation->charges[i];
+        const double change = fabs(charge->presence - charge->static_presence);
+        if (change > MAX_FADED_PART || (change > 1e-4 && (charge->presence == 0.0 || charge->presence == 1.0))) return true;
+    }
+    return false;
+}
+
+static void takeFadedChargesAway(Simulation* simulation, ThreadPool* pool, int thread_count) {
+    addStaticField(simulation, pool, thread_count, simulation->faded_charges, simulation->faded_charge_count);
+    simulation->faded_charge_count = 0;
+    for (int i = 0; i < simulation->charge_count; i++) {
+        simulation->charges[i].static_presence = simulation->charges[i].presence;
+        simulation->charges[i].faded_charge = -1;
+    }
+}
+
+// Boris push: half of the electric force, all the rotation of the magnetic one, and the other half. The rotation doesn't change the speed
+static void pushCharge(Charge* charge, double time_step, double wave_speed, double max_speed = INFINITY) {
+    const double half_step = 0.5 * time_step / charge->motion.free_mass, turn = half_step * charge->magnetic_field / wave_speed, sine = 2.0 * turn / (1.0 + turn * turn);
+    Vector2 velocity = {charge->velocity.x + half_step * charge->force.x, charge->velocity.y + half_step * charge->force.y};
+    const Vector2 middle = {velocity.x + turn * velocity.y, velocity.y - turn * velocity.x};
+    velocity = {velocity.x + sine * middle.y + half_step * charge->force.x, velocity.y - sine * middle.x + half_step * charge->force.y};
+    // More would skip cells. The time step leaves some margin over the first speed
+    const double speed = hypot(velocity.x, velocity.y), allowed_speed = fmin(MAX_CHARGE_SPEED * wave_speed, max_speed < INFINITY ? max_speed : 0.5 * charge->radius / time_step);
+    if (speed > allowed_speed) velocity = {velocity.x * allowed_speed / speed, velocity.y * allowed_speed / speed};
+    charge->velocity = velocity;
+    charge->position = {charge->position.x + time_step * velocity.x, charge->position.y + time_step * velocity.y};
 }
 
 // A step of some cells of a layer, all of them in the same row and the same part of it. Each cell has what is added to its lower face and
@@ -3069,6 +3319,59 @@ __attribute__((target("avx2"))) static void leapfrogRowAvx2(const LeapfrogTask* 
     leapfrogRow(task, thread_rows, step, row, is_wave);
 }
 
+// The charges are pushed with the time step of a whole interval, and between two pushes they go in a straight line. It is a leapfrog too: the forces
+// where they are, at the time of the slopes, and the velocities in the middle of the intervals. The steps are up to the next push
+static int advanceChargesAtConstantVelocity(ThreadPool* pool, int thread_index, LeapfrogTask* task, int max_steps) {
+    Simulation* simulation = task->simulation;
+    const double wave_speed = sqrt(simulation->regular_coefficient) * simulation->cell_size;
+    const int interval = simulation->push_interval, steps_since_push = simulation->steps_since_push;
+    const int steps = max_steps < interval - steps_since_push ? max_steps : interval - steps_since_push;
+    const double half_interval = 0.5 * interval * task->time_step, duration = simulation->velocity_age + half_interval;
+    int first, last;
+    if (thread_index == 0) task->next_row = 0;
+    threadPoolBarrier(pool);
+    while (threadPoolNextItems(&task->next_row, simulation->charge_count, 1, &first, &last)) {
+        Charge* charge = &simulation->charges[first];
+        const bool is_free = charge->motion.free_mass > 0.0;
+        if (is_free && steps_since_push == 0) {
+            const ChargeMoment* moment = &simulation->charge_moments[(size_t)FORCE_MOMENTS * simulation->charge_count + first];
+            computeChargeMoment(simulation, first, charge->position, charge->velocity, FORCE_MOMENTS);
+            charge->force = electricForce(simulation, moment);
+            // The wave is a bit earlier than the slopes: first where the charge was then, and what it changes since that along the path as in the last interval
+            computeChargeMoment(simulation, first, {charge->position.x - simulation->slope_lead * charge->velocity.x, charge->position.y - simulation->slope_lead * charge->velocity.y}, charge->velocity, FORCE_MOMENTS);
+            const double magnetic_field = magneticFieldOnCharge(simulation, moment);
+            charge->magnetic_field = magnetic_field + (simulation->has_pushed ? simulation->slope_lead / (interval * task->time_step) * (magnetic_field - charge->previous_magnetic_field) : 0.0);
+            charge->previous_magnetic_field = magnetic_field;
+            const Vector2 position = charge->position;
+            pushCharge(charge, duration, wave_speed, 0.5 * charge->radius / task->time_step);
+            charge->position = position;
+        }
+        double time = simulation->time;
+        for (int step = 0; step < steps; step++) {
+            time += task->time_step;
+            Vector2 velocity = charge->velocity, position;
+            if (is_free) {
+                charge->position = {charge->position.x + task->time_step * velocity.x, charge->position.y + task->time_step * velocity.y};
+                position = {charge->position.x - simulation->slope_lead * velocity.x, charge->position.y - simulation->slope_lead * velocity.y};
+            } else position = chargePosition(simulation, charge, time, &velocity);
+            computeChargeMoment(simulation, first, position, velocity, step);
+        }
+    }
+    threadPoolBarrier(pool);
+    if (thread_index == 0) {
+        for (int step = 0; step < steps; step++) {
+            simulationSourceValues(simulation, simulation->time + 0.5 * task->time_step, task->boundary_values[step], task->beam_factors[step]);
+            simulation->time += task->time_step;
+        }
+        if (steps_since_push == 0) simulation->velocity_age = half_interval, simulation->has_pushed = true;
+        simulation->steps_since_push = (steps_since_push + steps) % interval;
+        // Always at the same steps, also if they are asked for in other parts
+        if (simulation->steps_since_push == 0) writeFadedCharges(simulation);
+    }
+    threadPoolBarrier(pool);
+    return steps;
+}
+
 static void leapfrogTask(ThreadPool* pool, int thread_index, int thread_count, void* data) {
     LeapfrogTask* task = (LeapfrogTask*)data;
     Simulation* simulation = task->simulation;
@@ -3079,9 +3382,12 @@ static void leapfrogTask(ThreadPool* pool, int thread_index, int thread_count, v
     const int rows = simulation->rows, start = task->band_starts[thread_index], end = task->band_starts[thread_index + 1];
     const bool has_neighbor_below = thread_index > 0 || simulation->is_periodic[1], has_neighbor_above = thread_index < thread_count - 1 || simulation->is_periodic[1];
     for (int step_count = 0, pass = 0;; pass++) {
-        const int steps_left = task->max_step_count - step_count, steps = steps_left < task->steps_per_pass ? steps_left : task->steps_per_pass;
+        const int steps_left = task->max_step_count - step_count;
+        int steps = steps_left < task->steps_per_pass ? steps_left : task->steps_per_pass;
+        const bool pushes_charges = simulation->free_charge_count > 0;
+        if (pushes_charges) steps = advanceChargesAtConstantVelocity(pool, thread_index, task, steps);
         step_count += steps;
-        for (int step = 0; step < steps && thread_index == 0; step++) {
+        for (int step = 0; step < steps && thread_index == 0 && !pushes_charges; step++) {
             simulationSourceValues(simulation, simulation->time + 0.5 * task->time_step, task->boundary_values[step], task->beam_factors[step]);
             simulation->time += task->time_step;
             computeChargeMoments(simulation, simulation->time, step);
@@ -3106,10 +3412,91 @@ static void leapfrogTask(ThreadPool* pool, int thread_index, int thread_count, v
             clock_gettime(CLOCK_MONOTONIC, &now);
             const double seconds = (double)(now.tv_sec - start_time.tv_sec) + (double)(now.tv_nsec - start_time.tv_nsec) * 1e-9;
             task->step_count = step_count;
-            task->is_finished[pass % 2] = step_count >= task->max_step_count || seconds / (pass + 1) * (pass + 2) >= task->max_seconds; // another pass would not fit
+            task->is_finished[pass % 2] = step_count >= task->max_step_count || (pushes_charges && simulation->steps_since_push == 0 && fadedChargesAreDue(simulation)) || seconds / (pass + 1) * (pass + 2) >= task->max_seconds; // another pass would not fit
         }
         threadPoolBarrier(pool);
         if (task->is_finished[pass % 2]) break;
+    }
+}
+
+// The steps when the fields push some charge. Its current needs the wave of the same step, so all the rows go together. The velocity is at the
+// times of the wave and the position at the ones of the slopes:
+//     the electric force where it is, and the wave before the step
+//     the wave, in the rows that have charges
+//     the wave after it: the magnetic force is the average. The new velocity, and the new position
+//     the rest of the wave, and the slopes with the current in the middle of the way. Together the grid is only read once
+static void advanceChargesTask(ThreadPool* pool, int thread_index, int thread_count, void* data) {
+    LeapfrogTask* task = (LeapfrogTask*)data;
+    Simulation* simulation = task->simulation;
+    struct timespec start_time;
+    clock_gettime(CLOCK_MONOTONIC, &start_time);
+    Real* const thread_rows = simulation->thread_rows + (size_t)thread_index * THREAD_ROWS * threadRowStride(simulation);
+    LeapfrogRowFunction* const compute_row = simulation->uses_avx2 ? leapfrogRowAvx2 : leapfrogRowSse2;
+    const int start = task->band_starts[thread_index], end = task->band_starts[thread_index + 1];
+    const ChargeMoment* force_moments = simulation->charge_moments + (size_t)FORCE_MOMENTS * simulation->charge_count;
+    const double wave_speed = sqrt(simulation->regular_coefficient) * simulation->cell_size;
+    int first, last;
+    for (int step = 1;; step++) {
+        if (thread_index == 0) {
+            simulationSourceValues(simulation, simulation->time + 0.5 * task->time_step, task->boundary_values[0], task->beam_factors[0]);
+            task->next_row = task->next_pushed_charge = 0;
+            memset(task->has_charges, 0, simulation->rows + 1);
+            task->charges_time = simulation->time;
+        }
+        threadPoolBarrier(pool);
+        while (threadPoolNextItems(&task->next_row, simulation->charge_count, 1, &first, &last)) {
+            Charge* charge = &simulation->charges[first];
+            if (charge->motion.free_mass == 0.0) continue;
+            computeChargeMoment(simulation, first, charge->position, charge->velocity, FORCE_MOMENTS);
+            charge->force = electricForce(simulation, &force_moments[first]);
+            charge->magnetic_field = 0.5 * magneticFieldOnCharge(simulation, &force_moments[first]);
+        }
+        threadPoolBarrier(pool);
+        if (thread_index == 0) {
+            for (int i = 0; i < simulation->charge_count; i++) {
+                for (int j = 0; j < force_moments[i].count && simulation->charges[i].motion.free_mass > 0.0; j++) {
+                    int row = force_moments[i].first_row + j;
+                    if (simulation->is_periodic[1]) row -= simulation->rows * (int)floor((row - 1.0) / simulation->rows);
+                    if (row >= 1 && row <= simulation->rows) task->has_charges[row] = true;
+                }
+            }
+        }
+        threadPoolBarrier(pool);
+        for (int row = start; row < end; row++) if (task->has_charges[row]) compute_row(task, thread_rows, 0, row, true);
+        threadPoolBarrier(pool);
+        while (threadPoolNextItems(&task->next_pushed_charge, simulation->charge_count, 1, &first, &last)) {
+            Charge* charge = &simulation->charges[first];
+            const double time = task->charges_time + task->time_step, duration = time - (time + simulation->slope_lead);
+            Vector2 velocity, position;
+            if (charge->motion.free_mass > 0.0) {
+                charge->magnetic_field += 0.5 * magneticFieldOnCharge(simulation, &force_moments[first]);
+                pushCharge(charge, task->time_step, wave_speed);
+                velocity = charge->velocity;
+                position = {charge->position.x + duration * velocity.x, charge->position.y + duration * velocity.y};
+            } else position = chargePosition(simulation, charge, time, &velocity);
+            computeChargeMoment(simulation, first, position, velocity, 0);
+        }
+        threadPoolBarrier(pool);
+        if (thread_index == 0) {
+            simulation->time += task->time_step;
+            writeFadedCharges(simulation);
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            const double seconds = (double)(now.tv_sec - start_time.tv_sec) + (double)(now.tv_nsec - start_time.tv_nsec) * 1e-9;
+            task->step_count = step;
+            task->is_finished[step % 2] = step >= task->max_step_count || fadedChargesAreDue(simulation) || seconds / step * (step + 1) >= task->max_seconds;
+        }
+        threadPoolBarrier(pool);
+        // The wave of a row needs the slopes of the previous one, that one and the next one as they were. The first and the last ones wait for the other threads
+        for (int row = start; row < end; row++) {
+            if (!task->has_charges[row]) compute_row(task, thread_rows, 0, row, true);
+            if (row - 1 > start) compute_row(task, thread_rows, 0, row - 1, false);
+        }
+        threadPoolBarrier(pool);
+        compute_row(task, thread_rows, 0, start, false);
+        if (end - 1 > start) compute_row(task, thread_rows, 0, end - 1, false);
+        if (thread_index == thread_count - 1 && !simulation->is_periodic[1]) compute_row(task, thread_rows, 0, end, false);
+        if (task->is_finished[step % 2]) break;
     }
 }
 
@@ -3136,7 +3523,13 @@ static void setSlopeLead(Simulation* simulation, ThreadPool* pool, int thread_co
         v[0] = v[simulation->columns], v[simulation->columns + 1] = v[1];
     }
     threadPoolRun(pool, thread_count, shiftSlopesTask, &task);
+    for (int i = 0; i < simulation->charge_count; i++) {
+        Charge* charge = &simulation->charges[i];
+        if (charge->motion.free_mass > 0.0) charge->position = {charge->position.x + task.time_step * charge->velocity.x, charge->position.y + task.time_step * charge->velocity.y};
+    }
     simulation->slope_lead = lead;
+    if (!simulation->has_pushed) simulation->velocity_age = lead;
+    if (simulation->free_charge_count > 0) writeFadedCharges(simulation);
 }
 
 void simulationSynchronize(Simulation* simulation, ThreadPool* pool, int thread_count) {
@@ -3187,7 +3580,24 @@ int simulationAdvance(Simulation* simulation, ThreadPool* pool, int thread_count
         const int max_steps = (task.band_starts[band + 1] - task.band_starts[band] - 4) / 4;
         if (task.steps_per_pass > max_steps) task.steps_per_pass = max_steps;
     }
-    threadPoolRun(pool, thread_count, leapfrogTask, &task);
+    if (simulation->free_charge_count == 0) threadPoolRun(pool, thread_count, leapfrogTask, &task);
+    else {
+        int step_count = 0;
+        struct timespec start_time, now;
+        clock_gettime(CLOCK_MONOTONIC, &start_time);
+        for (double seconds = 0.0; step_count == 0 || (step_count < max_step_count && seconds < max_seconds);) {
+            // It also stops when some charge has faded
+            task.max_step_count = max_step_count - step_count < 1 ? 1 : max_step_count - step_count;
+            task.max_seconds = max_seconds - seconds;
+            threadPoolRun(pool, thread_count, simulation->charge_method == CHARGES_SINGLE_STEPS ? advanceChargesTask : leapfrogTask, &task);
+            step_count += task.step_count;
+            if (simulation->steps_since_push == 0 && fadedChargesAreDue(simulation)) takeFadedChargesAway(simulation, pool, thread_count);
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            // Another step may not fit
+            seconds = ((double)(now.tv_sec - start_time.tv_sec) + (double)(now.tv_nsec - start_time.tv_nsec) * 1e-9) * (step_count + 1) / step_count;
+        }
+        task.step_count = step_count;
+    }
     computeChargeMoments(simulation, simulation->time + 0.5 * simulation->slope_lead, SHOWN_MOMENTS);
     return task.step_count;
 }

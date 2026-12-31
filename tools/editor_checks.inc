@@ -57,7 +57,7 @@ static void testInput(Interface* i, GLFWwindow*) {
     if (f == 144) s->damping = 0.5; CHORD(147, ImGuiKey_Q, false)
     if (f == 151) { expect(!i->should_quit && ImGui::IsPopupOpen("Unsaved changes", ImGuiPopupFlags_AnyPopup), "quitting with changes asks first"); }
     TAP(152, ImGuiKey_Escape) if (f == 156) expect(!i->should_quit && i->pending_action == FILE_ACTION_NONE && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup), "Esc cancels");
-    CHORD(157, ImGuiKey_O, false) if (f == 161) { expect(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup) && i->files->count == 19, "open dialog lists the scenes"); } TAP(162, ImGuiKey_Escape)
+    CHORD(157, ImGuiKey_O, false) if (f == 161) { expect(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup) && i->files->count == 21, "open dialog lists the scenes"); } TAP(162, ImGuiKey_Escape)
     if (f == 166) { memcpy(i->saved_scene, s, sizeof(Scene)); } TAP(167, ImGuiKey_N) if (f == 171) expect(strstr(i->path, "/scenes/") != nullptr, "N opens the next scene");
     if (f == 172) { i->settings.grid_size = 256; i->cells_per_vertex = 2; i->should_restart = true; } if (f == 176) expect(i->status.cells_per_side == 512, "the resolution can change while running");
     CHORD(178, ImGuiKey_N, false) if (f == 182) expect(s->shape_count == 0 && !i->path[0] && i->status.is_valid && i->is_editing, "new scene");
@@ -666,7 +666,11 @@ static void testInput19(Interface* i) {
     if (f > 75 && f < 1990 && i->status.time > 0.6) { for (int k = 0; k < 40; k++) { const float value = shownValue(i, QUANTITY_WAVE, -0.8 + 0.02 * k, -0.2); highest = fmaxf(highest, isnan(value) ? 0.0f : fabsf(value)); } printf("       height %.3f\n", highest); expect(ok && highest > 0.02f && highest < 10.0f, "it makes waves"); frame = 1999; }
     if (f == 1990) expect(false, "the time goes on");
     if (f == 2000) { i->is_editing = true; c->motion = {}; i->should_restart = true; } if (f == 2006) { i->is_editing = false; }
-    if (f == 2060) { highest = 0.0f; for (int k = 0; k < 40; k++) highest = fmaxf(highest, fabsf(shownValue(i, QUANTITY_WAVE, -0.8 + 0.02 * k, -0.2))); expect(ok && i->status.time > 0.0 && highest == 0.0f, "at rest it makes none"); printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
+    if (f == 2060) { highest = 0.0f; for (int k = 0; k < 40; k++) highest = fmaxf(highest, fabsf(shownValue(i, QUANTITY_WAVE, -0.8 + 0.02 * k, -0.2))); expect(ok && i->status.time > 0.0 && highest == 0.0f, "at rest it makes none"); }
+    // pushed by the fields: a heavy one attracts it
+    if (f == 2062) { Motion motion = {{0.2, 0.0}, 3.0, 50.0, {}}; motion.free_mass = 0.1; sceneSetMotion(s, {0, 1}, motion, c->center); expect(c->motion.free_mass == 0.1 && c->motion.angular_frequency == 0.0 && c->motion.angular_velocity == 0.0, "a dynamic charge only has its first velocity"); c->motion.velocity = {}; before = c->center; sceneAddCharge(s, {before.x + 0.4, before.y}, 0.03, -c->height, {}); i->should_restart = true; }
+    if (f > 2066 && f < 3990 && i->status.time > 0.5) { Vector2 position = {}, velocity = {}; expect(ok && simulationFreeCharge(i->simulation, 0, 0, &position, &velocity) && position.x > before.x + 0.005 && velocity.x > 0.0 && fabs(position.y - before.y) < 0.01, "the other charge attracts it"); expect(!simulationFreeCharge(i->simulation, 1, 0, &position, &velocity), "the other one doesn't move"); printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
+    if (f == 3990) { expect(false, "the time goes on"); _exit(0); }
 }
 
 // T20: the scene browser
@@ -675,7 +679,7 @@ static void testInput20(Interface* i) {
     #define BROWSER_IS_OPEN ImGui::IsPopupOpen("Open scene", ImGuiPopupFlags_AnyPopup)
     #define HIGHLIGHTED (i->highlighted_file < 0 ? "" : l->entries[i->highlighted_file].name)
     if (f == 5) i->is_editing = false; CHORD(6, ImGuiKey_O, false)
-    if (f == 12) { expect(BROWSER_IS_OPEN && l->count == 19 && !strcmp(HIGHLIGHTED, "obstacles"), "it opens at the current scene"); expect(!strcmp(l->entries[0].category, "basics") && i->preview->shape_count == i->scene->shape_count && l->entries[0].description[0], "with its preview"); }
+    if (f == 12) { expect(BROWSER_IS_OPEN && l->count == 21 && !strcmp(HIGHLIGHTED, "obstacles"), "it opens at the current scene"); expect(!strcmp(l->entries[0].category, "basics") && i->preview->shape_count == i->scene->shape_count && l->entries[0].description[0], "with its preview"); }
     TAP(14, ImGuiKey_DownArrow) if (f == 18) expect(!strcmp(HIGHLIGHTED, "parabola"), "the arrows choose another");
     TAP(19, ImGuiKey_UpArrow) TAP(23, ImGuiKey_UpArrow) if (f == 27) expect(!strcmp(HIGHLIGHTED, "heart") && i->preview->shapes[0].type == SHAPE_CONTAINER, "in both directions");
     if (f == 28) io->AddInputCharactersUTF8("SMITH pur"); if (f == 34) expect(!strcmp(HIGHLIGHTED, "smith_purcell") && i->preview->pulse_count == 1 && i->preview->pulses[0].is_charge, "it finds words of the name");
@@ -686,7 +690,7 @@ static void testInput20(Interface* i) {
     TAP(77, ImGuiKey_N) if (f == 83) expect(strstr(i->path, "/moving_charges/antenna.scene"), "N goes on to the next category");
     // with the mouse
     static ImVec2 point; CHORD(85, ImGuiKey_O, false) if (f == 91) { ImGuiWindow* files = nullptr; for (ImGuiWindow* w : ImGui::GetCurrentContext()->Windows) if (w->Active && strstr(w->Name, "/files_")) files = w; expect(files, "the list is there"); if (files) { point = ImVec2(files->Pos.x + 60, files->Pos.y + 0.5f * files->Size.y); io->AddMousePosEvent(point.x, point.y); } }
-    if (f == 93) io->AddMousePosEvent(point.x + 2, point.y + 12); static int hovered; if (f == 97) { hovered = i->highlighted_file; expect(strcmp(HIGHLIGHTED, "antenna") != 0 && i->previewed_file == hovered, "the mouse shows another"); printf("       %s\n", HIGHLIGHTED); }
+    if (f == 93) io->AddMousePosEvent(point.x + 2, point.y + 40); static int hovered; if (f == 97) { hovered = i->highlighted_file; expect(strcmp(HIGHLIGHTED, "antenna") != 0 && i->previewed_file == hovered, "the mouse shows another"); printf("       %s\n", HIGHLIGHTED); }
     if (f == 98) DOWN; if (f == 100) UP; if (f == 106) { char path[MAX_PATH_LENGTH]; sceneEntryPath(&l->entries[hovered], path, sizeof(path)); expect(!BROWSER_IS_OPEN && !strcmp(path, i->path), "and a click opens it"); }
     CHORD(108, ImGuiKey_O, false) TAP(116, ImGuiKey_Escape) if (f == 121) { char path[MAX_PATH_LENGTH]; sceneEntryPath(&l->entries[hovered], path, sizeof(path)); expect(!BROWSER_IS_OPEN && !i->should_quit && !strcmp(path, i->path), "Esc closes it"); }
     if (f == 122) i->scene->damping += 0.1; CHORD(126, ImGuiKey_O, false) if (f == 132) io->AddInputCharactersUTF8("heart"); TAP(138, ImGuiKey_Enter) if (f == 144) expect(ImGui::IsPopupOpen("Unsaved changes", ImGuiPopupFlags_AnyPopup), "changes are not lost without asking");

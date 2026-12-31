@@ -125,8 +125,43 @@ the user: first everything with still shapes, then the graphics card, and shapes
 - It comes back through periodic edges. A charge that starts moving at t = 0 sends a ring: the field starts at zero. In `cherenkov` they
   start out of the domain to avoid it
 - Dirichlet walls do nothing special to the current that touches them, nor to the trail that is left there
-- They follow their path: they don't lose energy, nor feel the waves.
+- They follow their path: they don't lose energy, nor feel the waves. The dynamic ones do, see below
 - With the speed over what the time step allows, it gets shorter so that they advance half of their radius at most
+
+## Dynamic charges (2026-12-31)
+
+Asked by the user: "Dynamic" in the motion of a charge, with a mass and an initial velocity. `dynamic <mass>` in the files, `Motion.free_mass`.
+
+- Newton with the Lorentz force, m a = q (E + v x H / c), without relativity: they can be faster than light. What limits them is that they radiate then
+- E and H are averages with the Gaussian of the charge. `electricForce` weighs each face as the current of the charge does, with the fluxes of the energy, so
+  the energy that a charge gets is the one that the waves lose, also in glass and cut cells: total changes of 1e-5 when 0.04 are exchanged, order 1.8 to 2
+- It feels its own field too: it loses what it radiates, and its field adds inertia. A charge that starts with some speed slows down a bit while its magnetic field appears
+- Boris push (`pushCharge`): the velocity at the times of H, the position at the ones of the slopes. The time step has into account the plasma frequency of the
+  charges, q^2 / (2 pi radius^2 m), so tiny masses are stable but slower
+- Their current uses averages in the faces (`computeChargeMoments`), that keep the charge exactly. With the points that the other charges use, each turn left
+  0.1% of the charge around (radius of 7.7 cells). The others are as before, to the last bit
+- They go through conductors and other charges, and out of the domain. Inside of a conductor there is no electric field
+- Absorbing edges: what fades there has to be taken away for the force too. `writeFadedCharges` adds it up and each 1/16 of a charge the static field is
+  solved, at most some 16 times for each one that leaves, 0.1 s each at 1024. Always at the same steps, so nothing depends on the threads or the calls
+- **Single steps are slow at big grids**: the current of a step needs its wave, so the grid is read once for each step (`advanceChargesTask`), and at 1024 it doesn't fit in the cache
+- Two ways of advancing them (`charge_method` in `Simulation`). The user chose the second one, that is the default, after comparing them:
+  - `CHARGES_SINGLE_STEPS`: the reference, for tests
+  - `CHARGES_CONSTANT_VELOCITY`, the idea of the user: pushed each `push_interval` steps, in a straight line between them. A leapfrog of order 2 in the interval. The magnetic field has to
+    be read where the charge was at the time of the wave, else there is an error that doesn't go away with shorter intervals. The interval is automatic: the light goes through
+    0.25 radii at most, and 0.5 / the plasma frequency. Then, at 512, the error in the positions is from 0.03 to 1.2 times the one of the grid (a quarter of the difference between 256 and 512), 3 times with many light charges and 7 at 0.9 c past a conductor and glass
+  - ms per step at 1024 with 8 threads, radius 0.03. The last one every 8 steps:
+
+    | Charges | Single steps | Patches | Constant velocity | That follow a path |
+    |---|---|---|---|---|
+    | 1 | 1.72 | 0.33 | 0.24 | 0.20 |
+    | 16 | 2.20 | 0.98 | 0.37 | 0.34 |
+    | 64 | 3.36 | 5.24 | 0.71 | 0.78 |
+    | 256 | 6.79 | 20.2 | 2.49 | 3.65 |
+
+  - Patches, tried and deleted: each charge went 16 steps ahead in a copy of what is around it. The same result as single steps to the last bit, but from 32 charges they were slower
+  - With many charges what is left is adding their currents, that also the ones with a path have
+- If shapes that move come back: `simulationMakeMovable` prepares everything again and would send them back to their start
+- Scenes: `bound_pair` and `scattering`
 
 ## Moving shapes, finished
 

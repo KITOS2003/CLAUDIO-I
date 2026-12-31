@@ -70,7 +70,7 @@ and angle are chosen (this might be a function of time) and the vertices are
 moved in the z direction according to wave amplitude. 3D mode should feature
 basic ambient occlusion, otherwise it's unreadable.
 
-For the simulator, 2D wave equation, the posibility of introducing a small
+For the simulator, 2D Maxwell, the posibility of introducing a small
 damping term should be consider for reasons of numerical stability. Boundary
 conditions should be able to be specified at arbitrary shapes composed of
 circles, ellipses, parabolas, and similar mathematically defined curves, but
@@ -79,12 +79,8 @@ error and complications arising from the squareness of the grid, we must
 implement the cut cell method, this is the hardest and most critical part of
 the problem. Each renderer vertex corresponds to a cell, there might be more
 cells than there are vertices since this is sometimes necessary for precision.
-The time step method is runge-kutta 4, and the spatial discretization of the
-second order derivative must be centered (The mathematical formulation of the
-cut-cell method for cells that have no BC already gives this discretization, so
-there should be no incompatibility with the method for computing boundary
-effects). Boundary conditions can be: Dirichlet, Neumann, Periodic (This one
-only allowed at the edges of the simulation domain for simplicity), and
-absorbing.
+The time step method is FDTD leapfrog, Boundary conditions can be: Dirichlet,
+Neumann, Periodic (This one only allowed at the edges of the simulation domain
+for simplicity), and absorbing.
 
 

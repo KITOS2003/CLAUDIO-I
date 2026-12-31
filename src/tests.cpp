@@ -2521,14 +2521,182 @@ int main() {
             check(differences[2] < 0.02 && differences[2] < 0.65 * differences[1], "the field of a charge does not converge next to something that moves");
         }
 
+        // Dynamic charges. In constant fields one that is too small to change them turns and drifts. Pushed in each step, in both ways
+        for (int method = CHARGES_CONSTANT_VELOCITY; method <= CHARGES_SINGLE_STEPS; method++) {
+            double errors[3];
+            for (int i = 0; i < 3; i++) {
+                const double charge = 1e-6, field = 3.0, electric_field = 0.4, speed = 0.3, frequency = field, drift = electric_field / field;
+                arena.used = charges_start;
+                emptyScene(scene, {BOUNDARY_PERIODIC});
+                Motion motion = {{speed, 0.0}};
+                motion.free_mass = charge;
+                sceneAddCharge(scene, {0.1, 0.2}, 0.08, charge, motion);
+                if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, 48 << i, core_count, error, sizeof(error))) fatalError("%s", error);
+                simulation->charge_method = (ChargeMethod)method;
+                simulation->push_interval = 1;
+                for (int cell = 0; cell < simulation->stride * (simulation->rows + 2); cell++) {
+                    simulation->fields.velocity[cell] = (Real)field;
+                    simulation->slopes[1][cell] += (Real)(electric_field * simulation->cell_size);
+                }
+                const int step_count = (int)ceil(1.7 / simulation->time_step);
+                for (int step = 0; step < step_count;) step += simulationAdvance(simulation, pool, core_count, 1.7 / step_count, step_count - step, INFINITY);
+                const double t = simulation->time, sine = sin(frequency * t), cosine = cos(frequency * t);
+                Vector2 position = {}, velocity = {};
+                check(simulationFreeCharge(simulation, 0, 0, &position, &velocity) && !simulationFreeCharge(simulation, 0, 1, &position, &velocity), "a dynamic charge is not found");
+                errors[i] = hypot(position.x - 0.1 - (speed * sine + drift * (1.0 - cosine)) / frequency, position.y - 0.2 - (drift * sine - speed * (1.0 - cosine)) / frequency + drift * t);
+            }
+            printf("dynamic charge in constant fields: errors %.1e %.1e %.1e\n", errors[0], errors[1], errors[2]);
+            check(errors[2] < 1e-4 && log2(errors[1] / errors[2]) > 1.8, "a dynamic charge does not follow the Lorentz force");
+        }
+
+        // The force between two of them, and one alone that must not push itself
+        {
+            arena.used = charges_start;
+            emptyScene(scene, {BOUNDARY_ABSORBING});
+            Motion motion = {};
+            motion.free_mass = 1e6;
+            sceneAddCharge(scene, {-0.2, 0.0}, 0.04, 0.5, motion);
+            sceneAddCharge(scene, {0.2, 0.0}, 0.04, -0.7, motion);
+            if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, 256, core_count, error, sizeof(error))) fatalError("%s", error);
+            simulationAdvance(simulation, pool, core_count, simulation->time_step, 1, INFINITY);
+            const Vector2 forces[2] = {simulation->charges[0].force, simulation->charges[1].force};
+            const double exact = 0.5 * 0.7 / (2.0 * M_PI * 0.4);
+            arena.used = charges_start;
+            emptyScene(scene, {BOUNDARY_PERIODIC});
+            motion.free_mass = 0.01;
+            sceneAddCharge(scene, {0.123, 0.077}, 0.08, 0.5, motion);
+            if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, 128, core_count, error, sizeof(error))) fatalError("%s", error);
+            while (simulation->time < 3.0) simulationAdvance(simulation, pool, core_count, simulation->time_step, 100, INFINITY);
+            const double moved = hypot(simulation->charges[0].position.x - 0.123, simulation->charges[0].position.y - 0.077);
+            printf("dynamic charges attract each other with %.5f and %.5f, exact %.5f. One alone moves %.1e\n", forces[0].x, -forces[1].x, exact, moved);
+            check(fabs(forces[0].x / exact - 1.0) < 1e-3 && fabs(forces[1].x / exact + 1.0) < 1e-3 && fabs(forces[0].y) + fabs(forces[1].y) < 1e-5, "the force between two charges is not right");
+            check(moved < 1e-4, "a charge pushes itself");
+        }
+
+        // What they get is what the waves lose, also when they go through glass and into a conductor
+        for (int test = 0; test < 3; test++) {
+            double changes[2], moved[2];
+            for (int i = 0; i < 2; i++) {
+                arena.used = charges_start;
+                emptyScene(scene, {test == 1 ? BOUNDARY_NEUMANN : BOUNDARY_PERIODIC});
+                Motion motions[2] = {{{0.0, 0.5}}, {{0.1, -0.4}}};
+                motions[0].free_mass = 0.3, motions[1].free_mass = 0.2;
+                sceneAddCharge(scene, {-0.2, 0.05}, 0.08, 0.5, motions[0]);
+                sceneAddCharge(scene, {0.25, -0.03}, 0.08, -0.5, motions[1]);
+                const int wall = sceneAddBoundaryCondition(scene, {BOUNDARY_NEUMANN, 0.0, 0.0, 0.0, 0.0, "wall"});
+                if (test == 1) sceneAddCircle(scene, SHAPE_OBSTACLE, wall, {0.1, 0.45}, 0.2);
+                if (test == 2) sceneAddCircle(scene, SHAPE_LENS, wall, {0.1, 0.35}, 0.3), scene->shapes[0].slope_ratio = 2.25;
+                if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, 64 << i, core_count, error, sizeof(error))) fatalError("%s", error);
+                double energies[2] = {}, kinetic[2] = {};
+                for (int end = 0; end < 2; end++) {
+                    while (end == 1 && simulation->time < 2.0) simulationAdvance(simulation, pool, core_count, simulation->time_step, 1000, 0.0);
+                    simulationSynchronize(simulation, pool, core_count);
+                    for (int c = 0; c < simulation->charge_count; c++) {
+                        const Charge* charge = &simulation->charges[c];
+                        kinetic[end] += 0.5 * charge->motion.free_mass * (charge->velocity.x * charge->velocity.x + charge->velocity.y * charge->velocity.y);
+                    }
+                    // Of each flux half is in each of its cells
+                    double sum = 0.0;
+                    const int stride = simulation->stride, rows = simulation->rows;
+                    for (int row = 1; row <= rows; row++) {
+                        const int start = row * stride, above = simulation->is_periodic[1] && row == rows ? stride : start + stride, below = simulation->is_periodic[1] && row == 1 ? rows * stride : start - stride;
+                        const Real *left = simulation->slopes[0] + start, *bottom = simulation->slopes[1] + start, *top = simulation->slopes[1] + above, *v = simulation->fields.velocity + start;
+                        for (int j = simulation->row_first_run[row]; j < simulation->row_end_run[row]; j++) {
+                            const RegularRun* run = &simulation->regular_runs[j];
+                            for (int k = run->first_cell - start; k < run->first_cell - start + run->cell_count; k++) {
+                                const double l = left[k], r = left[k + 1], b = bottom[k], u = top[k];
+                                sum += simulation->mass[start + k] * (0.5 * v[k] * v[k] + 0.25 * run->coefficient * (l * l + r * r + b * b + u * u));
+                            }
+                        }
+                        for (int j = simulation->row_first_irregular[row]; j < simulation->row_end_irregular[row]; j++) {
+                            const IrregularCell* irregular = &simulation->irregular_cells[j];
+                            const int k = irregular->cell - start;
+                            const double differences[4] = {left[k], left[k + 1], bottom[k], top[k]};
+                            double corners[4], squares = 0.0;
+                            cornerSlopes(corners, simulation->slopes[0] + below, left, simulation->slopes[0] + above, bottom, top, k);
+                            for (int l = 0; l < 4; l++) squares += irregular->neighbor_coefficients[l] * differences[l] * differences[l] + irregular->corner_coefficients[l] * corners[l] * corners[l];
+                            sum += simulation->mass[irregular->cell] * (0.5 * v[k] * v[k] + 0.25 * squares);
+                        }
+                    }
+                    energies[end] = kinetic[end] + sum * simulation->cell_size * simulation->cell_size;
+                }
+                changes[i] = fabs(energies[1] - energies[0]);
+                moved[i] = fabs(kinetic[1] - kinetic[0]);
+            }
+            printf("dynamic charges %s: their energy changes %.4f, the total %.1e and %.1e\n", test == 0 ? "alone" : test == 1 ? "and a conductor" : "and glass", moved[1], changes[0], changes[1]);
+            check(moved[1] > 1e-3 && changes[1] < 5e-3 * moved[1] && changes[0] < 1e-2 * moved[0], "dynamic charges and the waves don't keep their energy");
+        }
+
+        // One that leaves through an absorbing edge stops pulling the other one
+        {
+            arena.used = charges_start;
+            emptyScene(scene, {BOUNDARY_ABSORBING});
+            Motion motions[2] = {{{0.8, 0.0}}, {}};
+            motions[0].free_mass = 100.0, motions[1].free_mass = 1.0;
+            sceneAddCharge(scene, {0.3, 0.1}, 0.06, 0.5, motions[0]);
+            sceneAddCharge(scene, {-0.3, 0.0}, 0.06, 0.5, motions[1]);
+            if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, 128, core_count, error, sizeof(error))) fatalError("%s", error);
+            simulationAdvance(simulation, pool, core_count, simulation->time_step, 1, INFINITY);
+            const double first_force = hypot(simulation->charges[1].force.x, simulation->charges[1].force.y);
+            while (simulation->time < 4.0) simulationAdvance(simulation, pool, core_count, simulation->time_step, 100, INFINITY);
+            const double last_force = hypot(simulation->charges[1].force.x, simulation->charges[1].force.y);
+            printf("a charge pushes another one with %.4f, and %.4f after leaving\n", first_force, last_force);
+            check(last_force < 0.05 * first_force && simulation->charges[0].presence == 0.0 && simulation->faded_charge_count == 0, "a charge that has left goes on pushing");
+        }
+
+        // At constant velocity it doesn't depend on the threads nor on the calls, and against pushing them in all the steps the error is of
+        // order 2 in the interval
+        for (int test = 0; test < 3; test++) {
+            uint64_t hashes[5];
+            Vector2 positions[5]; // every step, 12, 12 in another way, 6 and 3
+            for (int i = 0; i < 5; i++) {
+                const int thread_count = i == 1 ? 1 : core_count, call_steps[] = {240, 240, 5, 240, 240}, total_steps = 240;
+                arena.used = charges_start;
+                emptyScene(scene, {test == 0 ? BOUNDARY_PERIODIC : BOUNDARY_ABSORBING});
+                const int wall = sceneAddBoundaryCondition(scene, {test == 2 ? BOUNDARY_DIRICHLET : BOUNDARY_NEUMANN, 0.0, 0.0, 0.0, 0.0, "wall"});
+                Motion motions[3] = {{{0.9, 0.7}}, {{0.1, 0.3}}, {{-0.6, 0.0}}};
+                for (Motion& motion : motions) motion.free_mass = 0.5;
+                sceneAddCharge(scene, {0.75, 0.8}, 0.06, 0.6, motions[0]);
+                sceneAddCharge(scene, {-0.3, 0.2}, 0.06, -0.6, motions[1]);
+                sceneAddCharge(scene, {-0.2, 0.25}, 0.07, 0.4, motions[2]);
+                sceneAddCharge(scene, {0.1, -0.7}, 0.06, 0.5, {{0.3, 0.0}});
+                sceneAddCircle(scene, SHAPE_LENS, wall, {0.2, -0.1}, 0.4);
+                scene->shapes[0].slope_ratio = 2.25;
+                sceneAddRectangle(scene, SHAPE_OBSTACLE, wall, {{-0.6, -0.3}, 0.1, 0.8, 20.0});
+                if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, 160, core_count, error, sizeof(error))) fatalError("%s", error);
+                simulation->charge_method = i == 0 ? CHARGES_SINGLE_STEPS : CHARGES_CONSTANT_VELOCITY;
+                simulation->push_interval = i < 3 ? 12 : i == 3 ? 6 : 3;
+                for (int step = 0; step < total_steps;) step += simulationAdvance(simulation, pool, thread_count, simulation->time_step, call_steps[i] < total_steps - step ? call_steps[i] : total_steps - step, INFINITY);
+                uint64_t hash = 14695981039346656037u;
+                for (int cell = 0; cell < 160 * 160; cell++) {
+                    const int grid_cell = simulationCell(simulation, cell % 160, cell / 160);
+                    const Real values[3] = {simulation->fields.velocity[grid_cell], simulation->slopes[0][grid_cell], simulation->slopes[1][grid_cell]};
+                    for (Real value : values) {
+                        uint64_t bits = 0;
+                        memcpy(&bits, &value, sizeof(value));
+                        hash = (hash ^ bits) * 1099511628211u;
+                    }
+                }
+                hashes[i] = hash;
+                positions[i] = simulation->charges[1].position;
+            }
+            double errors[3];
+            for (int i = 0; i < 3; i++) errors[i] = hypot(positions[2 + i].x - positions[0].x, positions[2 + i].y - positions[0].y);
+            printf("charges pushed every 12, 6 and 3 steps, difference with all of them: %.1e %.1e %.1e\n", errors[0], errors[1], errors[2]);
+            check(hashes[2] == hashes[1], "charges at constant velocity depend on the threads or the calls");
+            check(errors[0] < 1e-2 && errors[0] > 2.5 * errors[1] && errors[0] > 10.0 * errors[2], "charges at constant velocity don't converge");
+        }
+
         // It doesn't depend on the threads, nor on how many steps are asked for each time, with everything together
-        for (int test = 0; test < (MOVING_SHAPES_ENABLED ? 3 : 2); test++) {
+        for (int i_test = 0; i_test < (MOVING_SHAPES_ENABLED ? 6 : 4); i_test++) {
+            const int test = i_test / 2; // the odd ones have dynamic charges
             emptyScene(scene, {test == 0 ? BOUNDARY_PERIODIC : BOUNDARY_ABSORBING});
             const int condition = sceneAddBoundaryCondition(scene, {BOUNDARY_NEUMANN, 0.0, 0.0, 0.0, 0.0, "wall"});
             sceneAddCharge(scene, {0.7, 0.8}, 0.05, 1.0, {{0.9, 0.7}, 0.0, 0.0, {}, 0.0});
             sceneAddCharge(scene, {-0.3, 0.2}, 0.04, -1.0, {{}, 0.0, 200.0, {0.3, 0.1}, 0.0});
             sceneAddCharge(scene, {0.1, -0.8}, 0.06, 0.5, {{0.0, 0.8}, 8.0, 0.0, {}, 0.0});
             scene->pulses[2].repeater = {{0.25, 0.0}, 3};
+            if (i_test % 2 == 1) scene->pulses[0].motion.free_mass = 0.5, scene->pulses[2].motion.free_mass = 0.1, scene->pulses[2].motion.angular_frequency = 0.0;
             sceneAddCircle(scene, SHAPE_LENS, condition, {0.2, -0.1}, 0.4);
             scene->shapes[0].slope_ratio = test == 1 ? 1.0 : 2.25;
             sceneAddRectangle(scene, SHAPE_OBSTACLE, condition, {{-0.6, -0.3}, 0.1, 0.8, 20.0});
@@ -2553,6 +2721,11 @@ int main() {
                         hash = (hash ^ bits) * 1099511628211u;
                     }
                     if (!(fabs(values[1]) <= max_height)) max_height = fabs(values[1]);
+                }
+                for (int c = 0; c < simulation->charge_count; c++) {
+                    uint64_t bits[2];
+                    memcpy(bits, &simulation->charges[c].position, sizeof(bits));
+                    hash = ((hash ^ bits[0]) * 1099511628211u ^ bits[1]) * 1099511628211u;
                 }
                 if (i == 0) expected = hash;
                 check(hash == expected, "with charges the result depends on the threads or the calls");
@@ -2589,16 +2762,24 @@ int main() {
             sceneAddCharge(&scenes[1], {-0.3, 1.0 / 3.0}, 0.03, -0.2, {{0.5, 1.7}, 0.0, 0.0, {}, 0.0});
             sceneAddCharge(&scenes[1], {0.3, -0.1}, 0.02, 0.4, {{0.1, 0.0}, 3.0, 120.0, {0.1, 0.2}, 0.0});
             scenes[1].pulses[2].repeater = {{0.1, 0.05}, 3};
+            Motion dynamic = {{0.2, -0.1}};
+            dynamic.free_mass = 1.0 / 7.0;
+            sceneAddCharge(&scenes[1], {0.5, 0.1}, 0.02, 0.4, dynamic);
             const bool is_kept = sceneFileSave(&scenes[1], path, error, sizeof(error)) && sceneFileLoad(&scenes[2], path, &scratch, error, sizeof(error)) && memcmp(scenes[1].pulses, scenes[2].pulses, sizeof(scenes[1].pulses)) == 0;
             remove(path);
             check(is_kept, "a charge is not read as it was written");
-            for (int i = 0; i < 5; i++) {
+            for (int i = 0; i < 10; i++) {
                 scenes[2] = scenes[1];
                 if (i == 0) scenes[2].pulses[0].motion.velocity.x = 0.1; // not a charge
                 if (i == 1) scenes[2].pulses[1].motion.velocity.x = 10.1;
                 if (i == 2) scenes[2].pulses[1].motion.free_density = 100.0;
                 if (i == 3) scenes[2].pulses[2].motion.angular_velocity = NAN;
                 if (i == 4) scenes[2].pulses[2].angular_frequency = 10.0;
+                if (i == 5) scenes[2].pulses[3].motion.free_mass = -1.0;
+                if (i == 6) scenes[2].pulses[3].motion.free_mass = NAN;
+                if (i == 7) scenes[2].pulses[3].motion.angular_velocity = 10.0;
+                if (i == 8) scenes[2].pulses[0].motion.free_mass = 1.0; // not a charge
+                if (i == 9) scenes[2].shapes[0].motion.free_mass = 1.0;
                 check(!sceneValidate(&scenes[2], error, sizeof(error)), "a wrong charge is accepted");
             }
             // They turn and move with the rest

@@ -370,7 +370,8 @@ static void drawPreview(ImDrawList* draw_list, MemoryArena* scratch, const Scene
                 const Placement placement = motionPlacement(motion, pulse ? scenePulseCenter(pulse) : center, 0.0);
                 const Vector2 velocity = placementVelocity(&placement, center);
                 const double speed = hypot(velocity.x, velocity.y);
-                if (motion->free_density == 0.0 && speed > 0.0) direction = {velocity.x / speed, velocity.y / speed};
+                if (motion->free_mass > 0.0 && hypot(motion->velocity.x, motion->velocity.y) > 0.0) direction = {motion->velocity.x / hypot(motion->velocity.x, motion->velocity.y), motion->velocity.y / hypot(motion->velocity.x, motion->velocity.y)};
+                else if (motion->free_density == 0.0 && speed > 0.0) direction = {velocity.x / speed, velocity.y / speed};
             }
             const float x = (float)direction.x, y = -(float)direction.y, length = 0.16f * side;
             if (x != 0.0f || y != 0.0f) {
@@ -653,7 +654,7 @@ static CommonMotion commonMotion(const Scene* scene, SceneItems items) {
             common.turning_point = {center.x + b->center_offset.x, center.y + b->center_offset.y};
             continue;
         }
-        common.is_common = common.is_common && a->velocity.x == b->velocity.x && a->velocity.y == b->velocity.y && a->angular_frequency == b->angular_frequency && a->angular_velocity == b->angular_velocity && a->free_density == b->free_density
+        common.is_common = common.is_common && a->velocity.x == b->velocity.x && a->velocity.y == b->velocity.y && a->angular_frequency == b->angular_frequency && a->angular_velocity == b->angular_velocity && a->free_density == b->free_density && a->free_mass == b->free_mass
             && (a->angular_velocity == 0.0 || hypot(center.x + b->center_offset.x - common.turning_point.x, center.y + b->center_offset.y - common.turning_point.y) < 1e-6);
     }
     if (!common.has_items) return common;
@@ -689,17 +690,19 @@ static void motionSliders(Scene* scene, SceneItems items) {
     const double wave_speed = is_charge ? scene->wave_speed : slowestWaveSpeed(scene), max_speed = maxItemSpeed(scene, items);
     double speed = hypot(motion.velocity.x, motion.velocity.y), direction = speed > 0.0 ? atan2(motion.velocity.y, motion.velocity.x) * 180.0 / M_PI : 0.0;
     bool has_changed = false;
-    int type = motion.free_density > 0.0 ? 3 : speed == 0.0 ? 0 : motion.angular_frequency == 0.0 ? 1 : 2;
-    const char* const type_names[] = {"Still", "Constant speed", "Back and forth", "Pushed by the waves"};
-    if (ImGui::Combo("Along a line", &type, type_names, has_charges ? 3 : ARRAY_COUNT(type_names))) {
+    int type = motion.free_density > 0.0 || motion.free_mass > 0.0 ? 3 : speed == 0.0 ? 0 : motion.angular_frequency == 0.0 ? 1 : 2;
+    const char* const type_names[] = {"Still", "Constant speed", "Back and forth", is_charge ? "Dynamic" : "Pushed by the waves"};
+    if (ImGui::Combo("Along a line", &type, type_names, has_charges && !is_charge ? 3 : ARRAY_COUNT(type_names))) {
         has_changed = true;
         if (type == 2) speed = (is_charge ? 0.6 : 0.15) * wave_speed;
         else if (type == 1 && speed == 0.0) speed = (is_charge ? 0.6 : 0.2) * wave_speed;
-        else if (type == 0 || type == 3) speed = 0.0;
-        motion.free_density = type == 3 ? 50.0 : 0.0;
+        else if (type == 0 || (type == 3 && !is_charge)) speed = 0.0;
+        motion.free_density = type == 3 && !is_charge ? 50.0 : 0.0;
+        motion.free_mass = type == 3 && is_charge ? 1.0 : 0.0;
         if (type == 3) motion.angular_velocity = 0.0;
         motion.angular_frequency = type == 2 ? speed / (is_charge ? 0.05 : 0.2) : 0.0;
     }
+    if (is_charge) ImGui::SetItemTooltip("Dynamic: the electric and magnetic fields push it, also its own,\nwith the Lorentz force q (E + v x B / c)");
     // What the rotation leaves
     const double max_line_speed = fmax(max_speed - fabs(motion.angular_velocity) * M_PI / 180.0 * common.radius, 0.001 * wave_speed);
     if (type == 1) {
@@ -717,7 +720,11 @@ static void motionSliders(Scene* scene, SceneItems items) {
             speed = distance * motion.angular_frequency;
         }
     }
-    if (type == 3) {
+    if (type == 3 && is_charge) {
+        has_changed |= numberSlider("Mass", &motion.free_mass, 0.01, 100.0, MIN_FREE_MASS, MAX_FREE_MASS, "%.3g", ImGuiSliderFlags_Logarithmic);
+        ImGui::SetItemTooltip("Its acceleration is the force divided by this. What it carries around, its own field, also has some inertia");
+        has_changed |= numberSlider("Initial speed", &speed, 0.0, fmin(max_line_speed, wave_speed), 0.0, max_line_speed, "%.4g");
+    } else if (type == 3) {
         has_changed |= numberSlider("Density", &motion.free_density, 1.0, 1e5, 1.0, 1e12, "%.3g", ImGuiSliderFlags_Logarithmic);
         ImGui::SetItemTooltip("Mass for each unit of area, if the medium has 1. The push grows with the square\nof the strength of the waves and of their frequency. It does not make them turn");
         has_changed |= numberSlider("First speed", &speed, 0.0, max_line_speed, 0.0, max_line_speed, "%.4g");
@@ -3003,6 +3010,8 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 Vector2 offset;
                 if (!repeaterOffset(&pulse->repeater, copy, &offset)) continue;
                 Vector2 point = placementPoint(&placement, {pulse->center.x + offset.x, pulse->center.y + offset.y});
+                Vector2 velocity;
+                simulationFreeCharge(interface->simulation, i, copy, &point, &velocity);
                 // Through periodic edges it comes back at the other side
                 if (interface->simulation->is_periodic[0]) point.x -= 2.0 * floor(0.5 * (point.x + 1.0));
                 if (interface->simulation->is_periodic[1]) point.y -= 2.0 * floor(0.5 * (point.y + 1.0));
@@ -3180,7 +3189,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                     draw_list->AddLine(goes_back ? other_end : start, tip, color, thickness);
                     if (goes_back) draw_list->AddLine(ImVec2(other_end.x - 7.0f * y, other_end.y + 7.0f * x), ImVec2(other_end.x + 7.0f * y, other_end.y - 7.0f * x), color, thickness);
                     // Where it goes after that, until it is far out of the domain
-                    for (float along = length + 6.0f; !goes_back && motion->free_density == 0.0 && along < 4.0f * pixels_per_unit; along += 12.0f) {
+                    for (float along = length + 6.0f; !goes_back && motion->free_density == 0.0 && motion->free_mass == 0.0 && along < 4.0f * pixels_per_unit; along += 12.0f) {
                         const ImVec2 dash = ImVec2(start.x + along * x, start.y + along * y);
                         draw_list->AddLine(dash, ImVec2(dash.x + 5.0f * x, dash.y + 5.0f * y), color, 1.0f);
                     }

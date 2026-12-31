@@ -1,0 +1,16 @@
+# Two opposite charges that attract each other and go around their center. Nothing guides them, the
+# electric and magnetic fields push them. They radiate, and what the waves take away brings them closer.
+wave_speed 1
+damping 0
+
+boundary absorbing absorbing
+
+edges absorbing absorbing absorbing absorbing
+
+# charge <x> <y> <radius> <charge>
+charge -0.2 0 0.04 0.5
+moves 0 -0.1
+dynamic 2
+charge 0.2 0 0.04 -0.5
+moves 0 0.1
+dynamic 2
