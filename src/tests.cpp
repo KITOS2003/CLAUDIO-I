@@ -529,10 +529,10 @@ int main() {
             {"boundary a neumann\nedges a a a\n", "'edges' needs 4 values, but there are 3"},
             {"wave_speed 1\nboundary a neumann\nedges a a a a\nshape obstacle\nspeed 2\n", "after a lens"},
             {"wave_speed 1\nboundary a neumann\nedges a a a a\nshape obstacle\nslope 2\n", "after a lens"},
-            {"wave_speed 1\nboundary a neumann\nedges a a a a\nshape lens\nslope 0\nellipse a 0 0 1 1 0\n", "slope ratio"},
+            {"wave_speed 1\nboundary a neumann\nedges a a a a\nshape lens\nslope 0\nellipse a 0 0 1 1 0\n", "permittivity (slope)"},
             {"wave_speed fast\n", "'fast' is not a number"},
             {"wave_speed nan\n", "'nan' is not a number"},
-            {"wave_speed -1\nboundary a neumann\nedges a a a a", "wave speed must be"},
+            {"wave_speed -1\nboundary a neumann\nedges a a a a", "speed of light (wave_speed) must be"},
             {"boundary a neumann\nline a 0 0 1 1\n", "after a 'shape'"},
             {"boundary a neumann\nedges a a a a\nshape obstacle\nline a 0 0 1 1\n", "shape 1 is not closed"},
             {"boundary a neumann\nedges a a a a\nshape obstacle\n", "shape 1 has no curves"},
@@ -670,24 +670,29 @@ int main() {
             arena.used = arena_start;
             emptyScene(scene, {BOUNDARY_PERIODIC});
             const int vertices_per_side = n / 4;
-            float* averages = memoryArenaPushArray<float>(&arena, 2 * (size_t)vertices_per_side * vertices_per_side);
-            float* vertices = averages + vertices_per_side * vertices_per_side;
+            const size_t vertex_count = (size_t)vertices_per_side * vertices_per_side;
+            float* averages = memoryArenaPushArray<float>(&arena, 4 * vertex_count);
+            float *vertices = averages + vertex_count, *energy_averages = averages + 2 * vertex_count, *energies = averages + 3 * vertex_count;
             if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
             for (int row = 1; row <= n; row++) {
                 for (int column = 1; column <= n; column++) simulation->fields.velocity[simulationCell(simulation, column - 1, row - 1)] = (Real)cos(M_PI * ((column - 0.5) * cell_size - 1.0));
             }
             const int step_count = (int)ceil(2.0 / simulation->time_step);
             for (int i = 0; i < step_count; i++) {
-                simulationWriteQuantity(simulation, pool, core_count, QUANTITY_INTENSITY, averages, 1.0f / (float)(i + 1), vertices, vertices_per_side, 1e30f);
+                simulationWriteQuantity(simulation, pool, core_count, QUANTITY_AVERAGE_AMPLITUDE, averages, 1.0f / (float)(i + 1), vertices, vertices_per_side, 1e30f);
+                simulationWriteQuantity(simulation, pool, core_count, QUANTITY_AVERAGE_ENERGY, energy_averages, 1.0f / (float)(i + 1), energies, vertices_per_side, 1e30f);
                 simulationAdvance(simulation, pool, core_count, 2.0 / step_count, 1, INFINITY);
             }
-            double max_error = 0.0;
+            // Where there is no magnetic field the electric one is the strongest: the energy is the same everywhere
+            double max_error = 0.0, max_energy_error = 0.0;
             for (int i = 0; i < vertices_per_side * vertices_per_side; i++) {
                 const double x = (i % vertices_per_side + 0.5) * 2.0 / vertices_per_side - 1.0;
-                max_error = fmax(max_error, fabs(vertices[i] - cos(M_PI * x) * cos(M_PI * x)));
+                max_error = fmax(max_error, fabs(vertices[i] * vertices[i] - cos(M_PI * x) * cos(M_PI * x)));
+                max_energy_error = fmax(max_energy_error, fabs(energies[i] / 0.25 - 1.0));
             }
-            printf("intensity of a standing wave: max error %.1e\n", max_error);
-            check(max_error < 0.02, "wrong intensity");
+            printf("averages of a standing wave: max error of the square of the amplitude %.1e, of the energy %.1e\n", max_error, max_energy_error);
+            check(max_error < 0.02, "wrong average amplitude");
+            check(max_energy_error < 0.02, "wrong average energy");
         }
     }
 

@@ -1,24 +1,24 @@
 # ondas
 
-A simulator of waves in two dimensions, in real time, with an editor to draw what they
+A simulator of electromagnetic waves in two dimensions, in real time, with an editor to draw what they
 run into: obstacles, mirrors, lenses, gratings, cavities, crystals.
 
 ![Waves around obstacles, in 3D](images/simulation.png)
 ![A lens in the scene editor](images/editor.png)
 ![Cherenkov radiation of a charge that is faster than light in glass](images/cherenkov.png)
 
-- The waves are solved with a leapfrog and the cut cell method, so curved
+- Maxwell's equations, with the magnetic field out of the plane and the electric field in it, are solved with a leapfrog and the cut cell method, so curved
   boundaries are followed exactly instead of as a staircase of cells. It is second order accurate
 - Shapes are made of lines, circles, ellipses, parabolas and Bezier curves
-- Boundaries can be Dirichlet (also oscillating), Neumann, absorbing or periodic
+- Boundaries can be conductors, have a fixed magnetic field (also oscillating), be absorbing or periodic
 - Obstacles and lenses can move at a constant speed, back and forth or turning, and the waves are reflected with
   the Doppler effect. They can also be dragged with the mouse while the waves go on,
   or be pushed by the waves. **Disabled for now**, while the way to compute the waves changes
-- Electric charges that move and radiate, with u as their magnetic field. Their electric field can be shown too, also
-  with arrows
-- Lenses with another wave speed, pulses, laser-like beams, and shapes repeated in patterns
-- It can show the waves, their average amplitude or intensity, their energy and where it flows, with several palettes
-- Probes and profiles plot the waves, and the data, images and frames for videos can be saved
+- Electric charges that move and radiate
+- Lenses with their own permittivity and permeability, pulses, laser-like beams, and shapes repeated in patterns
+- It can show the magnetic field, its average amplitude, the electric field, also with arrows, the energy, its average and
+  where it flows, with several palettes
+- Probes and profiles plot the magnetic field, and the data, images and frames for videos can be saved
 - It uses all the cores, and AVX2 if the processor has it. With a Ryzen 7 5700U a grid of
   1024 x 1024 runs at 60 fps
 
@@ -74,7 +74,7 @@ useful for very big grids. To check that everything works:
 | `--cells-per-vertex COUNT` | More cells for each vertex, for more precision |
 | `--damping VALUE` | Instead of the one of the scene |
 | `--threads COUNT` | One for each physical core by default |
-| `--device NAME` | Where the waves are computed: `processor` (by default), `graphics` or `automatic`. The graphics card is disabled for now |
+| `--device NAME` | Where the fields are computed: `processor` (by default), `graphics` or `automatic`. The graphics card is disabled for now |
 | `--no-ao` | Without ambient occlusion, faster in 3D |
 | `--no-pinning` | Let the system move the threads between cores |
 | `--help` | List the options and the scenes |
@@ -93,7 +93,7 @@ in their names and descriptions, choose with the arrows and open with Enter, or 
 | Ctrl+O | Choose a scene |
 | N | Next scene |
 | Tab | Change between 2D and 3D |
-| V | Show the waves, their average amplitude, their average intensity, their energy or its flow |
+| V | Show the magnetic field, its average amplitude, the energy, its average, its flow or the electric field |
 | C | Next palette |
 | P | Save an image of the view |
 | Wheel, drag | Zoom and move the view in 2D |
@@ -105,8 +105,8 @@ in their names and descriptions, choose with the arrows and open with Enter, or 
 
 ### Measuring and saving
 
-In 2D, "Probe" plots the waves at a point, and "Profile" what is shown along a line. Both can be
-dragged later. "Save data" writes them as text files. "Weak waves" makes the scale of the colors
+In 2D, "Probe" plots the magnetic field at a point, and "Profile" what is shown along a line. Both can be
+dragged later. "Save data" writes them as text files. "Weak fields" makes the scale of the colors
 logarithmic for the strong ones, to see both at the same time.
 
 "Record images for a video", in the File menu, saves each frame until it is stopped, always with the

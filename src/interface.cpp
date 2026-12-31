@@ -19,7 +19,7 @@ static const unsigned char INTERFACE_FONT[] = {
 #embed "../vendor/imgui/misc/fonts/Roboto-Medium.ttf"
 };
 
-static const char* const BOUNDARY_TYPE_NAMES[] = {"Dirichlet", "Neumann", "Absorbing", "Periodic"}; // indexed by BoundaryType
+static const char* const BOUNDARY_TYPE_NAMES[] = {"Fixed field", "Conductor", "Absorbing", "Periodic"}; // indexed by BoundaryType
 static const char* const CURVE_TYPE_NAMES[] = {"Line", "Quadratic Bezier", "Cubic Bezier", "Ellipse arc", "Parabola", "Custom"}; // by CurveType
 
 static ImU32 boundaryColor(int condition) {
@@ -128,7 +128,7 @@ static void setCondition(Scene* scene, uint64_t shapes, int condition) {
     }
 }
 
-static const char* const QUANTITY_NAMES[] = {"Waves", "Average amplitude", "Average intensity", "Energy", "Energy flow", "Electric field"};
+static const char* const QUANTITY_NAMES[] = {"Magnetic field", "Magnetic amplitude", "Energy", "Average energy", "Energy flow", "Electric field"};
 static const char* const PALETTE_NAMES[] = {"Blue and red", "Ice and fire", "Purple and green", "Gray"};
 #define PALETTE_COLOR(red, green, blue) {red, green, blue}
 static const float PALETTE_COLORS[][3] = {
@@ -417,7 +417,6 @@ static float shownValue(const Interface* interface, Quantity quantity, double x,
         return interface->has_flows ? hypotf(flow[0], flow[1]) : NAN;
     }
     float value = interface->averages[(size_t)vertex_row * vertices_per_side + vertex_column];
-    if (quantity == QUANTITY_INTENSITY) value *= 2.0f;
     if (quantity == QUANTITY_AVERAGE_AMPLITUDE) value = sqrtf(2.0f * value);
     return value;
 }
@@ -591,6 +590,23 @@ static void drawLensesOnSurface(ImDrawList* draw_list, const Interface* interfac
     draw_list->PopClipRect();
 }
 
+// Lenses like glass, without a permeability of their own, stay like that when their speed or the one outside changes
+static bool lensIsDielectric(const Scene* scene, const Shape* shape) {
+    const double index = scene->wave_speed / shape->wave_speed;
+    return shape->type == SHAPE_LENS && fabs(shape->slope_ratio - index * index) < 1e-6 * index * index;
+}
+
+static void setDielectric(const Scene* scene, Shape* shape) {
+    const double index = scene->wave_speed / shape->wave_speed;
+    shape->slope_ratio = fmin(fmax(index * index, 0.01), 100.0);
+}
+
+static void changeShapeType(Scene* scene, int shape_index, ShapeType type) {
+    const bool is_new_lens = type == SHAPE_LENS && scene->shapes[shape_index].type != SHAPE_LENS;
+    sceneSetShapeType(scene, shape_index, type);
+    if (is_new_lens) setDielectric(scene, &scene->shapes[shape_index]);
+}
+
 // Selector of what is inside of some shapes.
 static void shapeTypeButtons(Scene* scene, uint64_t shapes) {
     int type = -2;
@@ -604,9 +620,9 @@ static void shapeTypeButtons(Scene* scene, uint64_t shapes) {
     ImGui::SetItemTooltip("Only the inside is free. With several, the inside of all of them");
     ImGui::SameLine();
     has_changed |= ImGui::RadioButton("Lens", &type, SHAPE_LENS);
-    ImGui::SetItemTooltip("The waves go through it with other speed");
+    ImGui::SetItemTooltip("Light goes through it with other speed");
     for (int i = 0; i < scene->shape_count && has_changed; i++) {
-        if (shapes >> i & 1) sceneSetShapeType(scene, i, (ShapeType)type);
+        if (shapes >> i & 1) changeShapeType(scene, i, (ShapeType)type);
     }
 }
 
@@ -703,14 +719,14 @@ static void motionSliders(Scene* scene, SceneItems items) {
     }
     if (type == 3) {
         has_changed |= numberSlider("Density", &motion.free_density, 1.0, 1e5, 1.0, 1e12, "%.3g", ImGuiSliderFlags_Logarithmic);
-        ImGui::SetItemTooltip("Mass for each unit of area, if the medium has 1. The push grows with the square\nof the height of the waves and of their frequency. It does not make them turn");
+        ImGui::SetItemTooltip("Mass for each unit of area, if the medium has 1. The push grows with the square\nof the strength of the waves and of their frequency. It does not make them turn");
         has_changed |= numberSlider("First speed", &speed, 0.0, max_line_speed, 0.0, max_line_speed, "%.4g");
     }
     if (type != 0) has_changed |= numberSlider("Direction", &direction, -180.0, 180.0, -360.0, 360.0, "%.4g deg");
     const double max_turn = fmax(max_speed - speed, 0.0) / common.radius * 180.0 / M_PI, usual_turn = fmin(max_turn, is_charge ? 720.0 : 180.0);
     const bool turned = motion.angular_velocity != 0.0;
     if (type != 3) has_changed |= numberSlider("Turning speed", &motion.angular_velocity, -usual_turn, usual_turn, -max_turn, max_turn, "%.4g deg/time");
-    if (type != 3) ImGui::SetItemTooltip(is_charge ? "Counterclockwise. Near the speed of the waves, what it sends goes in front of it" : "Counterclockwise. Its farthest point can't go faster than half of the speed of the waves, in the slowest lens");
+    if (type != 3) ImGui::SetItemTooltip(is_charge ? "Counterclockwise. Near the speed of light, what it sends goes in front of it" : "Counterclockwise. Its farthest point can't go faster than half of the speed of the waves, in the slowest lens");
     // A charge that turns around itself does nothing
     if (is_charge && !turned && motion.angular_velocity != 0.0) turning_point.x -= 0.2;
     if (turned) {
@@ -723,7 +739,7 @@ static void motionSliders(Scene* scene, SceneItems items) {
     if ((type != 0 && type != 3) || turned) {
         const double turning_radius = is_charge ? hypot(common.center.x - common.turning_point.x, common.center.y - common.turning_point.y) : common.radius;
         const double fastest = speed + fabs(motion.angular_velocity) * M_PI / 180.0 * turning_radius;
-        ImGui::TextDisabled(wave_speed < scene->wave_speed ? "Up to %.0f%% of the speed in the slowest lens" : "Up to %.0f%% of the speed of the waves", 100.0 * fastest / wave_speed);
+        ImGui::TextDisabled(wave_speed < scene->wave_speed ? "Up to %.0f%% of the speed in the slowest lens" : "Up to %.0f%% of the speed of light", 100.0 * fastest / wave_speed);
         if (fastest > max_speed * 1.001) ImGui::TextDisabled("The maximum is %.0f%%", 100.0 * max_speed / wave_speed);
     }
     if (has_changed) {
@@ -741,7 +757,7 @@ static void motionSliders(Scene* scene, SceneItems items) {
 // sliders say it and changing one gives the same value to all of them.
 static void lensSliders(Scene* scene, uint64_t shapes) {
     const double outside = scene->wave_speed;
-    // Wave speed, index and slope ratio
+    // Speed of light, index and permittivity, that is the slope ratio
     double lowest[3] = {INFINITY, INFINITY, INFINITY}, highest[3] = {}, values[3];
     for (int i = 0; i < scene->shape_count; i++) {
         const Shape* shape = &scene->shapes[i];
@@ -759,29 +775,31 @@ static void lensSliders(Scene* scene, uint64_t shapes) {
         // Between them, but not a round number: typing the value it already has would change nothing
         values[j] = is_common ? lowest[j] : sqrt(lowest[j] * highest[j]) * (1.0 + 1e-9);
     }
-    const bool changes_speed = numberSlider("Wave speed##lens", &values[0], 0.1 * outside, 5.0 * outside, 0.001 * outside, 10.0 * outside, formats[0], ImGuiSliderFlags_Logarithmic);
+    const bool changes_speed = numberSlider("Speed of light##lens", &values[0], 0.1 * outside, 5.0 * outside, 0.001 * outside, 10.0 * outside, formats[0], ImGuiSliderFlags_Logarithmic);
     const bool changes_index = numberSlider("Refractive index", &values[1], 0.5, 3.0, 0.1, 1000.0, formats[1]);
-    ImGui::SetItemTooltip("Wave speed outside divided by the one inside");
-    const bool changes_slope = numberSlider("Slope ratio", &values[2], 0.1, 10.0, 0.01, 100.0, formats[2], ImGuiSliderFlags_Logarithmic);
-    ImGui::SetItemTooltip("How much steeper the wave is just inside of the boundary than just outside.\nWith sound it is the density, relative to the one outside");
-    // They use the current index of each lens, changing it later does not change the slope
-    const bool is_continuous = ImGui::Button("Continuous");
-    ImGui::SetItemTooltip("Slope ratio of 1: a membrane, or light with its electric field out of the plane");
+    ImGui::SetItemTooltip("Speed of light outside divided by the one inside");
+    const bool changes_slope = numberSlider("Permittivity", &values[2], 0.1, 10.0, 0.01, 100.0, formats[2], ImGuiSliderFlags_Logarithmic);
+    ImGui::SetItemTooltip("Relative to the one outside. The permeability is the square of the index divided by it");
+    // They use the current index of each lens, changing it later only changes the permittivity of the dielectric ones
+    const bool is_only_magnetic = ImGui::Button("Magnetic");
+    ImGui::SetItemTooltip("Permittivity of 1: only the permeability is different, the square of the index");
     ImGui::SameLine();
-    const bool is_magnetic = ImGui::Button("Magnetic");
-    ImGui::SetItemTooltip("The square of the index: light with its magnetic field out of the plane.\nThere is no reflection at Brewster's angle");
+    const bool is_dielectric = ImGui::Button("Dielectric");
+    ImGui::SetItemTooltip("Like glass: the permittivity is the square of the index, and the permeability is 1.\nThere is no reflection at Brewster's angle");
     ImGui::SameLine();
     const bool is_matched = ImGui::Button("Matched");
-    ImGui::SetItemTooltip("The same as the index: waves that reach the lens head-on are not reflected");
+    ImGui::SetItemTooltip("Permittivity and permeability are the same as the index: waves that reach the lens head-on\nare not reflected");
     for (int i = 0; i < scene->shape_count; i++) {
         Shape* shape = &scene->shapes[i];
         if (!(shapes >> i & 1) || shape->type != SHAPE_LENS) continue;
+        const bool was_dielectric = lensIsDielectric(scene, shape);
         if (changes_speed) shape->wave_speed = values[0];
         if (changes_index) shape->wave_speed = outside / values[1];
         const double index = outside / shape->wave_speed;
+        if (was_dielectric) setDielectric(scene, shape);
         if (changes_slope) shape->slope_ratio = values[2];
-        if (is_continuous) shape->slope_ratio = 1.0;
-        if (is_magnetic) shape->slope_ratio = fmin(fmax(index * index, 0.01), 100.0);
+        if (is_only_magnetic) shape->slope_ratio = 1.0;
+        if (is_dielectric) setDielectric(scene, shape);
         if (is_matched) shape->slope_ratio = fmin(fmax(index, 0.01), 100.0);
     }
 }
@@ -810,7 +828,7 @@ static void startEmptyScene(Interface* interface) {
     memset(scene, 0, sizeof(Scene));
     scene->wave_speed = 1.0;
     sceneAddBoundaryCondition(scene, {BOUNDARY_ABSORBING, 0.0, 0.0, 0.0, 0.0, "absorbing"});
-    sceneAddBoundaryCondition(scene, {BOUNDARY_NEUMANN, 0.0, 0.0, 0.0, 0.0, "reflecting"});
+    sceneAddBoundaryCondition(scene, {BOUNDARY_NEUMANN, 0.0, 0.0, 0.0, 0.0, "conductor"});
     sceneAddBoundaryCondition(scene, {BOUNDARY_DIRICHLET, 0.0, 0.0, 0.0, 0.0, "fixed"});
     sceneAddBoundaryCondition(scene, {BOUNDARY_DIRICHLET, 0.0, 0.8, 25.0, 0.0, "oscillating"});
     startScene(interface, scene, "");
@@ -1048,12 +1066,12 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         ImGui::SetItemTooltip("Choose a scene (Ctrl+O)");
         if (ImGui::BeginMenu("Help")) {
             ImGui::TextUnformatted("Space  pause          R  restart          N  next scene          Ctrl+O  choose a scene\n"
-                                   "Tab  2D / 3D          C  next palette          V  waves, averages, energy or its flow\n"
+                                   "Tab  2D / 3D          C  next palette          V  magnetic field, energy, electric field...\n"
                                    "Esc  cancel, deselect or quit (not in the editor)\n\n"
                                    "P  save an image of the view, in the directory captures\n\n"
                                    "2D view\n"
                                    "  Wheel  zoom          Drag  move the view\n"
-                                   "  Probe, Profile  plot the waves at a point or along a line. Drag them to move them\n"
+                                   "  Probe, Profile  plot the magnetic field at a point, or what is shown along a line. Drag them to move them\n"
                                    "  Drag a shape  move it while the waves go on (Shift: in a straight line). Restart takes it back\n\n"
                                    "3D view\n"
                                    "  Drag  look around          W A S D Q E  move (Shift: faster)\n"
@@ -1068,7 +1086,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                                    "  Right click  menu of a shape or of the selected group\n"
                                    "  Arrows  move it a little (Shift: more)\n"
                                    "  Drag the white squares to move its points, and the circles to bend its curves\n"
-                                   "  Lenses are shapes where the waves have other speed: + Lens, or turn any other into one\n"
+                                   "  Lenses are shapes where light has other speed: + Lens, or turn any other into one\n"
                                    "  + Grating: a wall with slits. The panel changes how many (one, two...), their width and their spacing\n"
                                    "  Drag the green circle to rotate it (Shift: to multiples of 15 degrees). It turns with the shape,\n"
                                    "  and the green square to change its size\n"
@@ -1083,7 +1101,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                                    "  Motion, at the end of its panel, makes a shape or a group move at a constant speed, back and forth, or\n"
                                    "  turn. Drag the red circle to change its speed and direction (Shift: in steps of 15 degrees) or how far\n"
                                    "  it goes, and the red square to change the point it turns around. It can also be pushed by the waves\n"
-                                   "  + Charge: an electric charge that moves. The waves are its magnetic field, out of the plane\n"
+                                   "  + Charge: an electric charge that moves. Its magnetic field is out of the plane, and the electric one in it\n"
                                    "  Its first copy and these circles are only aligned with the repeater itself and with what was\n"
                                    "  marked with A\n"
                                    "  Hold A to align: click one or two things and drag another. With one it follows its center,\n"
@@ -1194,7 +1212,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         if (interface->can_use_graphics_device) {
             int device = interface->simulation_device;
             if (ImGui::Combo("Device", &device, "Automatic\0Processor\0Graphics card\0")) interface->simulation_device = (SimulationDevice)device;
-            ImGui::SetItemTooltip("Where the waves are computed. The graphics card is smoother in big grids");
+            ImGui::SetItemTooltip("Where the fields are computed. The graphics card is smoother in big grids");
             if (device == SIMULATION_DEVICE_AUTOMATIC && status->is_valid) {
                 ImGui::TextDisabled("Now the %s", status->uses_graphics_device ? "graphics card" : "processor");
                 if (status->notice) ImGui::SetItemTooltip("%s", status->notice);
@@ -1215,14 +1233,14 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         ImGui::RadioButton("3D", &view_mode, VIEW_MODE_3D);
         settings->view_mode = (ViewMode)view_mode;
         ImGui::Combo("Show", &wanted_quantity, QUANTITY_NAMES, ARRAY_COUNT(QUANTITY_NAMES));
-        ImGui::SetItemTooltip("The averages show beams, foci and interference without the oscillation.\nThey start when they are chosen");
+        ImGui::SetItemTooltip("The magnetic field is out of the plane, and the electric one in it. The amplitude and the average energy\nshow beams, foci and interference without the oscillation. They start when they are chosen");
         if (settings->view_mode == VIEW_MODE_2D) {
             if (ImGui::Checkbox("Energy flow arrows", &interface->flow_arrows_enabled)) interface->field_arrows_enabled = false;
             ImGui::SetItemTooltip("Where the energy goes, on average, over what is shown.\nTheir length grows like the amplitude of the waves that carry it");
             if (ImGui::Checkbox("Electric field arrows", &interface->field_arrows_enabled)) interface->flow_arrows_enabled = false;
-            ImGui::SetItemTooltip("The one of this moment, over what is shown. The waves are the magnetic field.\nFour times stronger is twice as long");
+            ImGui::SetItemTooltip("The one of this moment, over what is shown. Four times stronger is twice as long");
         }
-        if (interface->has_flows || interface->quantity == QUANTITY_AVERAGE_AMPLITUDE || interface->quantity == QUANTITY_INTENSITY) {
+        if (interface->has_flows || interface->quantity == QUANTITY_AVERAGE_AMPLITUDE || interface->quantity == QUANTITY_AVERAGE_ENERGY) {
             double min_time = 0.05, max_time = 20.0;
             ImGui::SliderScalar("Averaged time", ImGuiDataType_Double, &interface->averaging_time, &min_time, &max_time, "%.2f", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
             ImGui::SetItemTooltip("Simulated time that they remember");
@@ -1237,7 +1255,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 ImGui::SetItemTooltip("With the mouse, while the waves go on. They follow it at up to half of the speed\nof the waves. The scene does not change, and Restart takes them back");
             }
         } else {
-            ImGui::SliderFloat("Wave height", &interface->height_scale, 0.005f, 1.0f, "%.3f", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
+            ImGui::SliderFloat("Field height", &interface->height_scale, 0.005f, 1.0f, "%.3f", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
             float degrees = settings->camera.vertical_field_of_view * 180.0f / (float)M_PI;
             if (ImGui::SliderFloat("Field of view", &degrees, 15.0f, 100.0f, "%.0f deg")) settings->camera.vertical_field_of_view = degrees * (float)M_PI / 180.0f;
             ImGui::SliderFloat("Obstacle height", &interface->solid_height, 0.0f, 0.3f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
@@ -1251,12 +1269,12 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
 
         ImGui::SeparatorText("Colors");
         ImGui::Combo("Palette", &settings->palette, PALETTE_NAMES, ARRAY_COUNT(PALETTE_NAMES));
-        if (ImGui::SliderFloat("Color range", &settings->amplitude_range, 0.001f, interface->quantity == QUANTITY_ENERGY || interface->quantity == QUANTITY_ENERGY_FLOW || interface->quantity == QUANTITY_ELECTRIC_FIELD ? 1e5f : 5.0f, "%.3g", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp)) interface->automatic_range = false;
+        if (ImGui::SliderFloat("Color range", &settings->amplitude_range, 0.001f, interface->quantity == QUANTITY_ENERGY || interface->quantity == QUANTITY_AVERAGE_ENERGY || interface->quantity == QUANTITY_ENERGY_FLOW || interface->quantity == QUANTITY_ELECTRIC_FIELD ? 1e5f : 5.0f, "%.3g", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp)) interface->automatic_range = false;
         ImGui::SetItemTooltip("Amplitude with the most intense color");
-        ImGui::SliderFloat("Weak waves", &interface->weak_wave_boost, 1.0f, 100.0f, "x %.3g", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
+        ImGui::SliderFloat("Weak fields", &interface->weak_wave_boost, 1.0f, 100.0f, "x %.3g", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
         ImGui::SetItemTooltip("How much stronger they look, to see them next to strong ones.\nx 1 is a linear scale");
         if (ImGui::Checkbox("Automatic range", &interface->automatic_range) && interface->automatic_range) settings->amplitude_range = fmaxf(settings->max_amplitude, 1e-4f);
-        ImGui::SetItemTooltip("Follows the strongest wave");
+        ImGui::SetItemTooltip("Follows the strongest value");
         ImGui::SameLine();
         ImGui::Checkbox("Color bar", &interface->color_bar_enabled);
 
@@ -1269,7 +1287,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 ImGui::BeginDisabled(i == MEASURE_PROBE && interface->probe_count == MAX_PROBES);
                 if (ImGui::Button(i == MEASURE_PROBE ? "Probe" : "Profile")) interface->measure_tool = is_active ? MEASURE_NONE : (MeasureTool)i;
                 ImGui::EndDisabled();
-                ImGui::SetItemTooltip(i == MEASURE_PROBE ? "Click a point of the view to plot its waves" : "Drag a line in the view to plot what is shown along it,\nand measure the energy that crosses it");
+                ImGui::SetItemTooltip(i == MEASURE_PROBE ? "Click a point of the view to plot its magnetic field" : "Drag a line in the view to plot what is shown along it,\nand measure the energy that crosses it");
                 if (is_active) ImGui::PopStyleColor();
             }
             ImGui::SameLine();
@@ -1485,15 +1503,15 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             if (is_charge) {
                 ImGui::SetItemTooltip("It is not a point. It hardly sends waves shorter than this");
                 numberSlider("Charge", &pulse->height, -1.0, 1.0, -100.0, 100.0, "%.3g");
-                ImGui::SetItemTooltip("Moving, it makes a magnetic field out of the plane: that is the wave. At rest it makes none.\nNeumann boundaries are conductors, and glass is a lens with the option of light in the plane");
+                ImGui::SetItemTooltip("Moving, it makes a magnetic field out of the plane. At rest it only has an electric field");
                 const double cells = 0.5 * pulse->radius * interface->status.cells_per_side;
                 if (interface->status.cells_per_side > 0 && cells < 3.0) ImGui::TextDisabled("Its radius is only %.1f cells", cells);
-            } else numberSlider("Height", &pulse->height, -2.0, 2.0, -100.0, 100.0, "%.3g");
+            } else numberSlider("Strength", &pulse->height, -2.0, 2.0, -100.0, 100.0, "%.3g");
             if (is_beam) {
                 numberSlider("Direction##beam", &pulse->direction, -180.0, 180.0, -360.0, 360.0, "%.4g deg");
                 double wavelength = 2.0 * M_PI * scene->wave_speed / pulse->angular_frequency;
                 if (numberSlider("Wavelength", &wavelength, 0.02, 0.5, 0.001, 10.0, "%.4g", ImGuiSliderFlags_Logarithmic)) pulse->angular_frequency = 2.0 * M_PI * scene->wave_speed / wavelength;
-                ImGui::SetItemTooltip("Outside of the lenses. The frequency is what stays the same if the wave speed changes");
+                ImGui::SetItemTooltip("Outside of the lenses. The frequency is what stays the same if the speed of light changes");
                 numberSlider("Frequency##beam", &pulse->angular_frequency, 10.0, 300.0, 1e-3, 1e6, "%.4g", ImGuiSliderFlags_Logarithmic);
                 ImGui::SetItemTooltip("Angular frequency, like the one of the boundaries");
                 const double sine = wavelength / (M_PI * pulse->radius), cells = 0.5 * wavelength * interface->status.cells_per_side;
@@ -1757,7 +1775,13 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         }
 
         ImGui::SeparatorText("Medium");
-        numberSlider("Wave speed", &scene->wave_speed, 0.1, 10.0, 0.01, 100.0, "%.3g", ImGuiSliderFlags_Logarithmic);
+        {
+            uint64_t dielectrics = 0;
+            for (int i = 0; i < scene->shape_count; i++) dielectrics |= (uint64_t)lensIsDielectric(scene, &scene->shapes[i]) << i;
+            if (numberSlider("Speed of light", &scene->wave_speed, 0.1, 10.0, 0.01, 100.0, "%.3g", ImGuiSliderFlags_Logarithmic)) {
+                for (int i = 0; i < scene->shape_count; i++) if (dielectrics >> i & 1) setDielectric(scene, &scene->shapes[i]);
+            }
+        }
         numberSlider("Damping", &scene->damping, 0.0, 5.0, 0.0, 100.0, "%.3g");
 
         // Boundary conditions
@@ -1810,8 +1834,9 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             ImGui::InputText("Name", condition->name, sizeof(condition->name), ImGuiInputTextFlags_CharsNoBlank);
             int type = condition->type;
             if (ImGui::Combo("Type", &type, BOUNDARY_TYPE_NAMES, ARRAY_COUNT(BOUNDARY_TYPE_NAMES))) condition->type = (BoundaryType)type;
+            ImGui::SetItemTooltip("Conductor: a perfect one, without electric field along it (Neumann, of the magnetic field).\nFixed field: the magnetic field has a given value there, and with 0 it is a perfect magnetic\nconductor (Dirichlet)");
             if (condition->type == BOUNDARY_DIRICHLET || condition->type == BOUNDARY_NEUMANN) {
-                ImGui::TextDisabled(condition->type == BOUNDARY_DIRICHLET ? "Value of the wave:" : "Slope of the wave towards the wall:");
+                ImGui::TextDisabled(condition->type == BOUNDARY_DIRICHLET ? "Value of the magnetic field:" : "Slope of the magnetic field towards the wall:");
                 numberSlider("Offset", &condition->offset, -2.0, 2.0, -100.0, 100.0, "%.3g");
                 numberSlider("Amplitude", &condition->amplitude, 0.0, 2.0, 0.0, 100.0, "%.3g");
                 numberSlider("Frequency", &condition->angular_frequency, 0.0, 100.0, 0.0, 1000.0, "%.4g rad/s");
@@ -1898,7 +1923,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             "Ellipse.\nClick to place it, or drag from corner to corner", "Rectangle.\nClick to place it, or drag from corner to corner",
             "Smooth contour of Bezier curves.\nClick to place it, or drag from corner to corner",
             "Parabolic mirror.\nClick to place it, or drag towards where it opens",
-            "Lens, where the waves have other speed.\nClick to place it, or drag from corner to corner. Any other shape can be turned into a lens",
+            "Lens, where light has other speed.\nClick to place it, or drag from corner to corner. Any other shape can be turned into a lens",
             "Diffraction grating, a wall with slits. The panel changes how many: one, two...\nClick to place it, or drag from end to end",
             "Pulse in the initial state.\nClick to place it, or drag to choose its radius",
             "Beam of waves, like a laser.\nClick to place it, or drag towards where it goes",
@@ -2944,6 +2969,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                     // The axis goes along the short side
                     const bool is_wide = half_size.x > half_size.y;
                     sceneAddBiconvex(scene, SHAPE_LENS, new_condition, {center, 2.0 * fmax(half_size.x, half_size.y), 2.0 * fmin(half_size.x, half_size.y), is_wide ? 90.0 : 0.0});
+                    setDielectric(scene, &scene->shapes[scene->shape_count - 1]);
                 } else {
                     sceneBeginShape(scene, SHAPE_OBSTACLE);
                     const double directions[4][2] = {{1.0, 0.0}, {0.0, 1.0}, {-1.0, 0.0}, {0.0, -1.0}};
@@ -3370,7 +3396,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             const bool turns = ImGui::MenuItem("Inside out", nullptr, are_containers);
             ImGui::SetItemTooltip("Only the inside is free. With several, the inside of all of them");
             const bool turns_lens = ImGui::MenuItem("Lens", nullptr, are_lenses);
-            ImGui::SetItemTooltip("The waves go through it with other speed");
+            ImGui::SetItemTooltip("Light goes through it with other speed");
             const bool frees = has_fixed_sides && ImGui::MenuItem("Turn into free lines");
             if (is_grating && ImGui::MenuItem("Separate the walls")) wants_walls = true;
             const bool fixes = has_free_mirrors && ImGui::MenuItem(items.shapes & (items.shapes - 1) ? "Turn into mirrors" : "Turn into a mirror");
@@ -3378,8 +3404,8 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             const bool stretches = has_circles && ImGui::MenuItem(items.shapes & (items.shapes - 1) ? "Turn circles into ellipses" : "Turn into an ellipse");
             for (int i = 0; i < scene->shape_count; i++) {
                 if (!(items.shapes >> i & 1)) continue;
-                if (turns) sceneSetShapeType(scene, i, are_containers ? SHAPE_OBSTACLE : SHAPE_CONTAINER);
-                if (turns_lens) sceneSetShapeType(scene, i, are_lenses ? SHAPE_OBSTACLE : SHAPE_LENS);
+                if (turns) changeShapeType(scene, i, are_containers ? SHAPE_OBSTACLE : SHAPE_CONTAINER);
+                if (turns_lens) changeShapeType(scene, i, are_lenses ? SHAPE_OBSTACLE : SHAPE_LENS);
                 if (frees && scene->shapes[i].form != FORM_CIRCLE) sceneFreeForm(scene, i);
                 if (fixes && scene->shapes[i].form == FORM_FREE && sceneIsMirror(scene, i)) scene->shapes[i].form = FORM_MIRROR;
                 if (stretches && scene->shapes[i].form == FORM_CIRCLE) scene->shapes[i].form = FORM_FREE;
@@ -3513,7 +3539,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         if (ImGui::Begin("Measures", nullptr, ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoFocusOnAppearing)) {
             ImGui::Dummy(ImVec2(330.0f, 0.0f));
             if (interface->probe_count > 0) {
-                ImGui::TextDisabled("Waves at the probes, time");
+                ImGui::TextDisabled("Magnetic field at the probes, time");
                 const float last_time = sample_count > 0 ? times[sample_count - 1] : 0.0f, first_time = fmaxf(last_time - interface->shown_probe_time, 0.0f);
                 int first = 0;
                 while (first < sample_count && times[first] < first_time) first++;

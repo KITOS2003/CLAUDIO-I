@@ -232,9 +232,9 @@ struct Simulation {
 // What can be shown of the waves
 enum Quantity {
     QUANTITY_WAVE,              // see simulationWave
-    QUANTITY_AVERAGE_AMPLITUDE, // of the oscillation: the square root of the intensity
-    QUANTITY_INTENSITY,         // twice the average of the square of the wave
+    QUANTITY_AVERAGE_AMPLITUDE, // of the oscillation: the square root of twice the average of the square of the wave
     QUANTITY_ENERGY,            // density of energy, relative to the density outside of the lenses
+    QUANTITY_AVERAGE_ENERGY,
     QUANTITY_ENERGY_FLOW,       // energy that crosses each unit of length per unit of time, on average
     QUANTITY_ELECTRIC_FIELD,    // how strong it is. The wave is the magnetic field out of the plane
     QUANTITY_COUNT,

@@ -59,6 +59,11 @@ the user: first everything with still shapes, then the graphics card, and shapes
 
 ## The analogy with electromagnetism
 
+- The interface uses its names since 2026-12-31, asked by the user: magnetic field in place of waves, speed of light, permittivity (the slope ratio),
+  conductor (Neumann) and fixed field (Dirichlet). "Wave" stays for what is one: beams, wavelengths. The files keep their words (`wave_speed`, `slope`,
+  `neumann`, `dirichlet`)
+- "Average energy" replaces the intensity, that was only the square of the amplitude. New lenses in the editor are dielectrics (permittivity =
+  index^2) and stay like that if their index changes. In the files a lens without `slope` still has a permittivity of 1
 - The wave H is the magnetic field out of the plane. What evolves is w, its integral in time (`fields.displacement`), and H is w_t
   (`fields.velocity`, what is shown, see `simulationWave`). Glass is epsilon = slope ratio = n^2, with the speed 1/n. A Neumann wall is a
   perfect conductor, a Dirichlet one a perfect magnetic conductor

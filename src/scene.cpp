@@ -208,7 +208,7 @@ static bool repeaterValidate(const Repeater* repeater, const char* object, int n
 bool sceneValidate(const Scene* scene, char* error, size_t error_size) {
     const double max_coordinate = 10.0; // far outside of the domain curves only waste memory
     if (!(scene->wave_speed >= 1e-3 && scene->wave_speed <= 1e3)) {
-        snprintf(error, error_size, "the wave speed must be between 0.001 and 1000");
+        snprintf(error, error_size, "the speed of light (wave_speed) must be between 0.001 and 1000");
         return false;
     }
     if (!(scene->damping >= 0.0 && scene->damping <= 1e3)) {
@@ -269,7 +269,7 @@ bool sceneValidate(const Scene* scene, char* error, size_t error_size) {
                 return false;
             }
             if (speed > MAX_CHARGE_SPEED * scene->wave_speed * (1.0 + 1e-9)) {
-                snprintf(error, error_size, "charge %d moves at %.3g times the speed of the waves, the maximum is %.3g", i + 1, speed / scene->wave_speed, MAX_CHARGE_SPEED);
+                snprintf(error, error_size, "charge %d moves at %.3g times the speed of light, the maximum is %.3g", i + 1, speed / scene->wave_speed, MAX_CHARGE_SPEED);
                 return false;
             }
         }
@@ -305,11 +305,11 @@ bool sceneValidate(const Scene* scene, char* error, size_t error_size) {
         }
         // The fastest one limits the time step of everything
         if (shape->type == SHAPE_LENS && !(shape->wave_speed >= 1e-3 * scene->wave_speed && shape->wave_speed <= 10.0 * scene->wave_speed)) {
-            snprintf(error, error_size, "the wave speed of lens %d must be between 0.001 and 10 times the one outside", i + 1);
+            snprintf(error, error_size, "the speed of light in lens %d must be between 0.001 and 10 times the one outside", i + 1);
             return false;
         }
         if (shape->type == SHAPE_LENS && !(shape->slope_ratio >= 0.01 && shape->slope_ratio <= 100.0)) {
-            snprintf(error, error_size, "the slope ratio of lens %d must be between 0.01 and 100", i + 1);
+            snprintf(error, error_size, "the permittivity (slope) of lens %d must be between 0.01 and 100", i + 1);
             return false;
         }
         Vector2 first_offset, last_offset; // corners of the box of all of them

@@ -230,10 +230,10 @@ int main(int argument_count, char** arguments) {
                 gpuSimulationMoveToProcessor(gpu, simulation);
                 status->notice = uses_processor ? nullptr
                     : is_slow ? "The graphics card was slower than the processor, that continues until the next restart. If its memory is full, closing other programs can help."
-                    : "The processor continues until the next restart, the graphics card can only show the waves.";
+                    : "The processor continues until the next restart, the graphics card can only show the magnetic field.";
             } else if (starts) {
                 should_start_gpu = false;
-                if (needs_processor) status->notice = "The processor does it until the next restart, the graphics card can only show the waves.";
+                if (needs_processor) status->notice = "The processor does it until the next restart, the graphics card can only show the magnetic field.";
                 else if (!gpuSimulationStart(gpu, simulation, pool, interface->thread_count, (int)interface->settings.grid_size)) {
                     status->notice = "The processor does this one. The graphics card can't have charges, shapes that move, less than 64 cells per side, more than one per vertex, nor more than what fits in its memory.";
                 }
@@ -325,8 +325,9 @@ int main(int argument_count, char** arguments) {
         status->time = !status->is_valid ? 0.0 : gpu->has_started ? gpu->time : simulation->time;
 
         if (interface->quantity != last_quantity) {
-            const bool had_averages = last_quantity == QUANTITY_AVERAGE_AMPLITUDE || last_quantity == QUANTITY_INTENSITY;
-            if (!had_averages) interface->should_restart_average = true; // they are only computed when they are shown
+            const bool had_averages = last_quantity == QUANTITY_AVERAGE_AMPLITUDE || last_quantity == QUANTITY_AVERAGE_ENERGY;
+            // They are only computed when they are shown, and each one has its own
+            if (!had_averages || interface->quantity == QUANTITY_AVERAGE_AMPLITUDE || interface->quantity == QUANTITY_AVERAGE_ENERGY) interface->should_restart_average = true;
             last_quantity = interface->quantity;
             outdated_frame_count = MAX_FRAMES_IN_FLIGHT;
         }
@@ -340,7 +341,7 @@ int main(int argument_count, char** arguments) {
         }
         if (status->is_valid && outdated_frame_count > 0 && !gpu->has_started) {
             const bool has_vectors = interface->settings.view_mode == VIEW_MODE_2D && !interface->is_editing && (interface->flow_arrows_enabled || interface->field_arrows_enabled || interface->has_profile);
-            if (has_vectors || interface->quantity == QUANTITY_ENERGY || interface->quantity == QUANTITY_ENERGY_FLOW || interface->quantity == QUANTITY_ELECTRIC_FIELD) {
+            if (has_vectors || interface->quantity == QUANTITY_ENERGY || interface->quantity == QUANTITY_AVERAGE_ENERGY || interface->quantity == QUANTITY_ENERGY_FLOW || interface->quantity == QUANTITY_ELECTRIC_FIELD) {
                 simulationUpdateStaticField(simulation, pool, interface->thread_count);
             }
         }

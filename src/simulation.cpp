@@ -3315,8 +3315,8 @@ static void writeQuantityTask(ThreadPool*, int thread_index, int thread_count, v
         for (int domain_row = row * cells_per_vertex + 1; domain_row <= (row + 1) * cells_per_vertex; domain_row++) {
             const int grid_row = domain_row + simulation->first_row, first_cell = grid_row * stride + first_column; // the columns start at 1
             const Real* wave = simulationWave(simulation) + first_cell;
-            const bool is_electric = task->quantity == QUANTITY_ELECTRIC_FIELD;
-            if (task->quantity == QUANTITY_ENERGY || is_electric) {
+            const bool is_electric = task->quantity == QUANTITY_ELECTRIC_FIELD, is_energy = task->quantity == QUANTITY_ENERGY || task->quantity == QUANTITY_AVERAGE_ENERGY;
+            if (is_energy || is_electric) {
                 // Half of the energy of each flux belongs to each of its two cells. What is
                 // stored in the boundaries is not included
                 // The electric field is the slope turned by 90 degrees, multiplied by c / epsilon
@@ -3376,7 +3376,7 @@ static void writeQuantityTask(ThreadPool*, int thread_index, int thread_count, v
             for (int column = 0, i = 1; column < vertices_per_side; column++) {
                 for (int j = 0; j < cells_per_vertex; j++, i++) {
                     if (!has_fluid[i] || center_is_solid[i]) continue;
-                    sums[column] += task->quantity == QUANTITY_ENERGY || is_electric ? values[i] : (float)(wave[i] * wave[i]);
+                    sums[column] += is_energy || is_electric ? values[i] : (float)(wave[i] * wave[i]);
                     counts[column]++;
                     if (field) field[2 * column] += horizontal[i], field[2 * column + 1] += vertical[i];
                 }
@@ -3398,7 +3398,7 @@ static void writeQuantityTask(ThreadPool*, int thread_index, int thread_count, v
             } else {
                 if (task->average_weight < 1.0f) value = averages[column] + task->average_weight * (value - averages[column]);
                 averages[column] = value;
-                value = task->quantity == QUANTITY_INTENSITY ? 2.0f * value : sqrtf(2.0f * value);
+                if (task->quantity == QUANTITY_AVERAGE_AMPLITUDE) value = sqrtf(2.0f * value);
             }
             max_value = !is_solid && value > max_value ? value : max_value;
             vertices[column] = is_solid ? task->solid_value : value;
