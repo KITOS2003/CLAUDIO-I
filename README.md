@@ -7,13 +7,13 @@ run into: obstacles, mirrors, lenses, gratings, cavities, crystals.
 ![A lens in the scene editor](images/editor.png)
 ![Cherenkov radiation of a charge that is faster than light in glass](images/cherenkov.png)
 
-- The wave equation is solved with Runge-Kutta 4 and the cut cell method, so curved
+- The waves are solved with a leapfrog and the cut cell method, so curved
   boundaries are followed exactly instead of as a staircase of cells. It is second order accurate
 - Shapes are made of lines, circles, ellipses, parabolas and Bezier curves
 - Boundaries can be Dirichlet (also oscillating), Neumann, absorbing or periodic
 - Obstacles and lenses can move at a constant speed, back and forth or turning, and the waves are reflected with
   the Doppler effect. They can also be dragged with the mouse while the waves go on,
-  or be pushed by the waves
+  or be pushed by the waves. **Disabled for now**, while the way to compute the waves changes
 - Electric charges that move and radiate, with u as their magnetic field. Their electric field can be shown too, also
   with arrows
 - Lenses with another wave speed, pulses, laser-like beams, and shapes repeated in patterns
@@ -74,7 +74,7 @@ useful for very big grids. To check that everything works:
 | `--cells-per-vertex COUNT` | More cells for each vertex, for more precision |
 | `--damping VALUE` | Instead of the one of the scene |
 | `--threads COUNT` | One for each physical core by default |
-| `--device NAME` | Where the waves are computed: `processor` (by default), `graphics` or `automatic` |
+| `--device NAME` | Where the waves are computed: `processor` (by default), `graphics` or `automatic`. The graphics card is disabled for now |
 | `--no-ao` | Without ambient occlusion, faster in 3D |
 | `--no-pinning` | Let the system move the threads between cores |
 | `--help` | List the options and the scenes |

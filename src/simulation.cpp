@@ -31,11 +31,8 @@ static const int BEAM_VALUES_PER_CELL = 4; // of the grid, for all the beams. On
 static const int CELLS_PER_BEAM_RUN = 4;
 
 static const double CHARGE_REACH = 4.5;     // in radii. There it is 2e-9 of the center
-static const int CHARGE_VALUES_PER_SIDE = 64; // of the grid, for all the charges, in each thread
-static const double CHARGE_FADE_DISTANCE = 0.25; // from the absorbing edges, see advanceTask
-static const int STEPS_PER_FOLD = 64;      // see foldTrailTask
-static const int CHARGE_ROWS = 12;          // see addCharges
-static const int CHARGE_MOMENTS = 6;        // start, middle and end of the two steps of a pass
+static const int CHARGE_VALUES_PER_SIDE = 11; // of the grid, for all the charges at each instant
+static const double CHARGE_FADE_DISTANCE = 0.25; // from the absorbing edges, see chargePresence
 static const int MAX_CHARGES = 256;         // with their copies
 
 // Waves that arrive at an absorbing edge go on in a layer of hidden cells, a perfectly matched
@@ -81,35 +78,22 @@ struct CellFluxes {
     int source_count;
 };
 
-// A pass over the grid computes one or two time steps, of four stages each
-static const int MAX_STEPS_PER_PASS = 2;
-static const int MAX_STAGES = 4 * MAX_STEPS_PER_PASS;
-static const int BUFFERED_STAGES = MAX_STAGES - 1; // the first one reads the grid
+static const int MAX_STEPS_PER_PASS = 16; // each time that the grid is read, see leapfrogTask
+static const int THREAD_ROWS = 6; // of the grid, that each thread has apart. Its stack is small
+static const int SHOWN_MOMENTS = MAX_STEPS_PER_PASS; // the currents between the wave and the slopes, that simulationAdvance leaves for what is shown
+static_assert(PACKED_LAYER_COLUMNS >= 2 * (LAYER_CELLS + 2));
 
-// Rows of the input of a stage that a thread keeps, for each field. Powers of two.
-// The input of the first stage of a step is also its start, that all of them read.
-static const int RING_ROWS = 4;
-static const int START_RING_ROWS = 8;
-static const int BAND_EDGE_ROWS = MAX_STAGES; // that a band reads from each of its neighbors
-static const int MIN_STREAMING_THREADS = 5; // less can't use all the bandwidth of the memory
-static const int MIN_BAND_ROWS = 8; // with less, most of the work would be repeated
-static_assert(MIN_BAND_ROWS >= BAND_EDGE_ROWS);
+// Whole cache lines
+static size_t threadRowStride(const Simulation* simulation) {
+    return (size_t)(simulation->stride + 15) & ~(size_t)15;
+}
 
-// Columns of the input of a stage that a block leaves to the next one, for each row and
-// field. The last stage of a step is three columns behind the first one and reads its input.
-static const int BLOCK_EDGE_INPUTS = 4;
-static const int BLOCK_EDGE_STRIDE = MAX_STAGES * (2 + LAYER_FIELDS) * BLOCK_EDGE_INPUTS;
-static const int MIN_BLOCK_COLUMNS = 32; // blocks can have two thirds of it, and all of a side layer must be in one
-static_assert(MIN_BLOCK_COLUMNS * 2 / 3 - MAX_STAGES > LAYER_CELLS && PACKED_LAYER_COLUMNS >= 2 * (LAYER_CELLS + 2));
-
-size_t simulationArenaSize(int cells_per_side, int max_thread_count) {
+size_t simulationArenaSize(int cells_per_side) {
     const size_t side = cells_per_side + 2 * LAYER_CELLS + 2, cells = side * side;
-    size_t row_buffers = (size_t)max_thread_count * (2 + (2 + LAYER_FIELDS) * BUFFERED_STAGES * START_RING_ROWS) * (side + 30) * sizeof(Real);
-    row_buffers += (side + 2 * MAX_STAGES * max_thread_count) * BLOCK_EDGE_STRIDE * sizeof(Real);
-    row_buffers += (size_t)max_thread_count * 2 * 2 * 2 * BAND_EDGE_ROWS * (side + 30) * sizeof(Real);
-    row_buffers += 2 * LAYER_FIELDS * (2 * LAYER_CELLS + PACKED_LAYER_COLUMNS) * side * sizeof(Real) + 4 * side * (6 * sizeof(Real) + 16 * sizeof(LayerSource));
-    row_buffers += (size_t)max_thread_count * ((CHARGE_VALUES_PER_SIDE + CHARGE_ROWS) * (side + 30) * sizeof(Real) + MAX_CHARGES * CHARGE_MOMENTS * 64);
-    return row_buffers + cells * (4 * sizeof(Real) + sizeof(double) + 2 + sizeof(IrregularCell) + sizeof(RegularRun) + sizeof(CellRun) + sizeof(BoundarySource) + sizeof(BoundaryPoint) + sizeof(Vector2) + 12 * sizeof(Real) + 1
+    // Of the layers, and of the charges at each step of a pass and when they are shown
+    const size_t row_buffers = LAYER_FIELDS * (2 * LAYER_CELLS + PACKED_LAYER_COLUMNS) * side * sizeof(Real) + 4 * side * (6 * sizeof(Real) + 16 * sizeof(LayerSource))
+        + (size_t)MAX_THREADS * THREAD_ROWS * (side + 16) * sizeof(Real) + (MAX_STEPS_PER_PASS + 1) * ((size_t)CHARGE_VALUES_PER_SIDE * side * sizeof(Real) + MAX_CHARGES * 64);
+    return row_buffers + cells * (2 * sizeof(Real) + sizeof(double) + 2 + sizeof(IrregularCell) + sizeof(RegularRun) + sizeof(CellRun) + sizeof(BoundarySource) + sizeof(BoundaryPoint) + sizeof(Vector2) + 12 * sizeof(Real) + 1
         + BEAM_VALUES_PER_CELL * sizeof(Real)) + cells / CELLS_PER_BEAM_RUN * sizeof(BeamRun) + 1024 * 1024;
 }
 
@@ -404,7 +388,7 @@ struct UncoveredCell {
     Vector2 wall_velocity;
     double growth;
     double displacement, velocity;
-    double trail_slopes[4]; // to each neighbor
+    double face_slopes[4]; // to each neighbor
 };
 
 // When something moves this is kept, to compute again only what changes. touched_tiles is null the first time
@@ -489,11 +473,8 @@ static void prepareTask(ThreadPool* pool, int thread_index, int, void* data) {
 
     while (!touched_tiles && threadPoolNextItems(&task->next_cleared, simulation->rows + 2, rows_per_group, &first_row, &last_row)) {
         const size_t grid_first = (size_t)first_row * simulation->stride, grid_count = (size_t)(last_row - first_row) * simulation->stride;
-        SimulationFields* all_fields[] = {&simulation->fields, &simulation->next_fields};
-        for (SimulationFields* fields : all_fields) {
-            memset(fields->displacement + grid_first, 0, grid_count * sizeof(Real));
-            memset(fields->velocity + grid_first, 0, grid_count * sizeof(Real));
-        }
+        memset(simulation->fields.displacement + grid_first, 0, grid_count * sizeof(Real));
+        memset(simulation->fields.velocity + grid_first, 0, grid_count * sizeof(Real));
         memset(simulation->mass + grid_first, 0, grid_count * sizeof(double));
         memset(simulation->has_fluid + grid_first, 0, grid_count);
         memset(simulation->center_is_solid + grid_first, 1, grid_count);
@@ -896,6 +877,9 @@ static void prepareTask(ThreadPool* pool, int thread_index, int, void* data) {
                 irregular->damping = damping;
                 if (task->is_moving) task->wall_velocities[irregular - simulation->irregular_cells] = {-fluxes.wall_velocity.x * factor, -fluxes.wall_velocity.y * factor};
                 irregular->wall_push = 0;
+                double wall_flux = fluxes.diagonal;
+                for (int i = 0; i < 4; i++) wall_flux -= fluxes.neighbors[i] + fluxes.corners[i];
+                irregular->wall_coefficient = wall_flux > 1e-5 * fluxes.diagonal ? (Real)(wall_flux * factor) : (Real)0;
                 for (int i = 0; i < 4; i++) {
                     irregular->neighbor_coefficients[i] = fluxes.neighbors[i] * factor;
                     irregular->corner_coefficients[i] = fluxes.corners[i] * factor;
@@ -1005,10 +989,10 @@ static void computeLayers(PrepareTask* task, const bool* has_changed) {
         const bool is_horizontal = side >= 2;
         const int count = is_horizontal ? simulation->columns : simulation->rows;
         // By field: in the horizontal layers the faces at the left are the ones along the edge
-        const Real* const present[LAYER_FIELDS] = {is_horizontal ? layer->along : layer->across, is_horizontal ? layer->across : layer->along, layer->walls};
-        const int previous_rows[LAYER_FIELDS] = {is_horizontal ? 0 : 1, is_horizontal ? 1 : 0, 2};
+        const Real* const present[LAYER_FIELDS] = {is_horizontal ? layer->along : layer->across, is_horizontal ? layer->across : layer->along, layer->walls, is_horizontal ? layer->across : layer->along + 1};
+        const int previous_rows[LAYER_FIELDS] = {is_horizontal ? 0 : 1, is_horizontal ? 1 : 0, 2, is_horizontal ? 1 : 0};
         for (int field = 0; field < LAYER_FIELDS; field++) {
-            const Real* previous = task->previous_layer + (3 * side + previous_rows[field]) * (simulation->stride + simulation->rows);
+            const Real* previous = task->previous_layer + (3 * side + previous_rows[field]) * (simulation->stride + simulation->rows) + (field == 3 && !is_horizontal ? 1 : 0);
             Real* fluxes = simulation->fields.layer_fluxes[field];
             for (int position = is_horizontal ? 1 : simulation->first_row + 1; position <= (is_horizontal ? count + 1 : simulation->first_row + n); position++) {
                 if (previous[position] == present[field][position]) continue;
@@ -1054,7 +1038,6 @@ static void computeLayers(PrepareTask* task, const bool* has_changed) {
             }
             u[cell] = count > 0 ? (Real)(sums[0] / count) : (Real)0;
             v[cell] = count > 0 ? (Real)(sums[1] / count) : (Real)0;
-            simulation->next_fields.displacement[cell] = simulation->next_fields.velocity[cell] = 0;
             simulation->has_fluid[cell] = has_fluid ? 2 : 0;
         }
     }
@@ -1115,10 +1098,10 @@ static Real slopeMomentum(const Simulation* simulation, int row, int column) {
     const size_t below = simulation->is_periodic[1] && row == 1 ? cell + (simulation->rows - 1) * stride : cell - stride;
     const size_t above = simulation->is_periodic[1] && row == simulation->rows ? cell - (simulation->rows - 1) * stride : cell + stride;
     Real slopes[4] = {u[cell] - u[before], u[after] - u[cell], u[cell] - u[below], u[above] - u[cell]};
-    if (simulation->trail[0]) {
-        const Real *trail_left = simulation->trail[0] + cell, *trail_bottom = simulation->trail[1] + cell;
-        const Real trail_slopes[4] = {trail_left[0], trail_left[1], trail_bottom[0], trail_bottom[stride]};
-        for (int i = 0; i < 4; i++) slopes[i] += trail_slopes[i];
+    if (simulation->slopes[0]) {
+        const Real *slopes_left = simulation->slopes[0] + cell, *slopes_bottom = simulation->slopes[1] + cell;
+        const Real face_slopes[4] = {slopes_left[0], slopes_left[1], slopes_bottom[0], slopes_bottom[stride]};
+        for (int i = 0; i < 4; i++) slopes[i] += face_slopes[i];
     }
     return (Real)0.5 * (left[cell + 1] * slopes[1] + left[cell] * slopes[0] + bottom[cell + stride] * slopes[3] + bottom[cell] * slopes[2]);
 }
@@ -1259,8 +1242,8 @@ static void updateDragTask(ThreadPool* pool, int thread_index, int, void* data) 
 }
 
 // From the center of a cell to the ones of its four diagonal neighbors, in the order of the corners. Each path goes through the middle
-// of the two that follow the faces, so that the slope of any function can go from the trail to the displacement, see foldTrailTask
-static inline __attribute__((always_inline)) void trailCornerSlopes(double slopes[4], const Real* left_below, const Real* left, const Real* left_above, const Real* bottom, const Real* top, int i) {
+// of the two that follow the faces
+template <typename T> static inline __attribute__((always_inline)) void cornerSlopes(double slopes[4], const T* left_below, const T* left, const T* left_above, const T* bottom, const T* top, int i) {
     slopes[0] = -0.5 * ((left_below[i] + left[i]) + (bottom[i - 1] + bottom[i]));
     slopes[1] = 0.5 * ((left_below[i + 1] + left[i + 1]) - (bottom[i] + bottom[i + 1]));
     slopes[2] = 0.5 * ((top[i - 1] + top[i]) - (left_above[i] + left[i]));
@@ -1370,7 +1353,7 @@ static void wrapRows(const Simulation* simulation, Real* values, int n, int firs
     if (last_row == n && first_row <= n) memcpy(values, values + n * stride, stride * sizeof(Real));
 }
 
-// The static field of some charges, as the slope of the displacement plus the trail that gives it: E is that slope
+// The static field of some charges, as the slope that gives it: E is that slope
 // turned by 90 degrees and multiplied by the stiffness. First the one of empty space. With glass or conductors its forces on
 // the cells are not zero, and the slope of some displacement compensates them: conjugate gradients with the same equations of the
 // simulation, preconditioned by a multigrid cycle. Then nothing moves until the charges do.
@@ -1528,7 +1511,7 @@ static void staticFieldTask(ThreadPool* pool, int thread_index, int thread_count
             double flux_sum = 0.0;
             const size_t grid_cell = (row + simulation->first_row) * grid_stride + simulation->first_column;
             const Real *slopes_left = task->slopes[0] + row * stride, *slopes_bottom = task->slopes[1] + row * stride;
-            const Real *previous_left = simulation->static_slopes[0] + grid_cell, *previous_bottom = simulation->static_slopes[1] + grid_cell;
+            const Real *previous_left = simulation->slopes[0] + grid_cell, *previous_bottom = simulation->slopes[1] + grid_cell;
             const int* walls = task->walls + row * stride;
             const Real *left = task->left + row * stride, *bottom = task->bottom + row * stride;
             for (int i = 1; i <= n; i++) {
@@ -1543,7 +1526,7 @@ static void staticFieldTask(ThreadPool* pool, int thread_index, int thread_count
                 const IrregularCell* irregular = &simulation->irregular_cells[j];
                 const int i = (int)(irregular->cell - grid_cell);
                 double slopes[4], sum = 0.0;
-                trailCornerSlopes(slopes, slopes_left - stride, slopes_left, slopes_left + stride, slopes_bottom, slopes_bottom + stride, i);
+                cornerSlopes(slopes, slopes_left - stride, slopes_left, slopes_left + stride, slopes_bottom, slopes_bottom + stride, i);
                 for (int k = 0; k < 4; k++) sum += irregular->corner_coefficients[k] * slopes[k];
                 residual[row * stride + i] += (Real)(simulation->mass[irregular->cell] * corner_scale * sum);
             }
@@ -1655,7 +1638,9 @@ static void staticFieldTask(ThreadPool* pool, int thread_index, int thread_count
                 task->row_sums[row] = row_sum;
             }
             const double direction_sum = sumOfRows(pool, task);
-            if (!(direction_sum > 0.0)) break;
+            // While it converges the length is below 3. A closed box has the same field with any constant added to the solution, and when only rounding
+            // is left the direction is that constant, with almost no fluxes
+            if (!(direction_sum > 0.0) || (sum < 1e3 * task->tolerance * flux_sum && sum > 3.0 * direction_sum)) break;
             const Real length = (Real)(sum / direction_sum);
             for (int row = first_row; row <= last_row; row++) {
                 for (size_t cell = row * stride + 1; cell <= row * stride + n; cell++) {
@@ -1796,57 +1781,41 @@ static bool addStaticField(Simulation* simulation, ThreadPool* pool, int thread_
     return true;
 }
 
-// The static field goes to the trail, so that things that move notice it. The layers can't have static
+// The static field goes to the slopes, that are all the electric field. The layers can't have static
 // fields, and must not see the one that is at their edge
 static void includeStaticField(Simulation* simulation) {
     const int n = simulation->cells_per_side, stride = simulation->stride, first_row = simulation->first_row, first_column = simulation->first_column;
-    // Next to walls with a fixed value it has to be in the displacement
+    // The walls with a fixed value need the displacement too
     Real *u = simulation->fields.displacement, *start_u = simulation->static_displacement;
     for (int row = 1; row <= n; row++) {
         for (int column = 1; column <= n; column++) {
             const int cell = (row + first_row) * stride + column + first_column;
-            const Real value = start_u[cell];
-            if (!simulation->displacement_is_kept[cell] || value == 0) continue;
-            u[cell] += value;
-            // The faces at both sides of the grid are the same if it is periodic
-            for (int i = 0; i < 9; i++) {
-                const int x = column + (i % 3 - 1) * n, y = row + (i / 3 - 1) * n;
-                if ((x != column && !simulation->is_periodic[0]) || (y != row && !simulation->is_periodic[1])) continue;
-                const int image = (y + first_row) * stride + x + first_column;
-                const bool is_in_row = y >= 0 && y <= n + 1, is_in_column = x >= 0 && x <= n + 1;
-                if (is_in_row && is_in_column) simulation->static_slopes[0][image] -= value, simulation->static_slopes[1][image] -= value;
-                if (is_in_row && x + 1 >= 0 && x + 1 <= n + 1) simulation->static_slopes[0][image + 1] += value;
-                if (is_in_column && y + 1 >= 0 && y + 1 <= n + 1) simulation->static_slopes[1][image + stride] += value;
-            }
+            if (simulation->displacement_is_kept[cell]) u[cell] += start_u[cell];
         }
     }
     for (int i = 0; i < n && simulation->has_layers; i++) {
         const int cell = simulationCell(simulation, 0, i), column_cell = simulationCell(simulation, i, 0), upper_cell = column_cell + n * stride;
         if (!simulation->is_periodic[0]) {
-            simulation->edge_slopes[EDGE_LEFT][i] += simulation->static_slopes[0][cell] + start_u[cell] * simulation->displacement_is_kept[cell];
-            simulation->edge_slopes[EDGE_RIGHT][i] += simulation->static_slopes[0][cell + n] - start_u[cell + n - 1] * simulation->displacement_is_kept[cell + n - 1];
+            simulation->edge_slopes[EDGE_LEFT][i] += simulation->static_slopes[0][cell];
+            simulation->edge_slopes[EDGE_RIGHT][i] += simulation->static_slopes[0][cell + n];
         }
         if (!simulation->is_periodic[1]) {
-            simulation->edge_slopes[EDGE_BOTTOM][i] += simulation->static_slopes[1][column_cell] + start_u[column_cell] * simulation->displacement_is_kept[column_cell];
-            simulation->edge_slopes[EDGE_TOP][i] += simulation->static_slopes[1][upper_cell] - start_u[upper_cell - stride] * simulation->displacement_is_kept[upper_cell - stride];
+            simulation->edge_slopes[EDGE_BOTTOM][i] += simulation->static_slopes[1][column_cell];
+            simulation->edge_slopes[EDGE_TOP][i] += simulation->static_slopes[1][upper_cell];
         }
     }
     const size_t cell_count = (size_t)stride * (simulation->rows + 2);
     for (int i = 0; i < 2; i++) {
-        for (size_t cell = 0; cell < cell_count; cell++) simulation->trail[i][cell] += simulation->static_slopes[i][cell];
+        for (size_t cell = 0; cell < cell_count; cell++) simulation->slopes[i][cell] += simulation->static_slopes[i][cell];
         memset(simulation->static_slopes[i], 0, cell_count * sizeof(Real));
     }
     memset(start_u, 0, cell_count * sizeof(Real));
-    for (int row = first_row > 0 ? first_row : 1; row <= first_row + n + 1 && row <= simulation->rows; row++) {
-        simulation->trail_row_starts[row] = 1;
-        simulation->trail_row_ends[row] = simulation->columns;
-    }
 }
 
 // The equations keep the charge that fades at an absorbing edge where it was, or its opposite one, and its field stays there. The
 // static field of what has appeared or disappeared along the way solves it. As it is static the waves don't notice
 static void updateStaticField(Simulation* simulation, ThreadPool* pool, int thread_count) {
-    if (!simulation->trail[0] || !simulation->has_layers || simulation->time <= simulation->static_time) return;
+    if (!simulation->slopes[0] || !simulation->has_layers || simulation->time <= simulation->static_time) return;
     const double start_time = simulation->static_time, end_time = simulation->time;
     StillCharge charges[256];
     int charge_count = 0;
@@ -1874,8 +1843,7 @@ static void updateStaticField(Simulation* simulation, ThreadPool* pool, int thre
 }
 
 void simulationUpdateStaticField(Simulation* simulation, ThreadPool* pool, int thread_count) {
-    // With things that move it is part of the simulation, see simulationAdvance
-    if (!simulation->preparation) updateStaticField(simulation, pool, thread_count);
+    updateStaticField(simulation, pool, thread_count);
 }
 
 bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryArena* scratch, ThreadPool* pool, int thread_count,
@@ -1889,6 +1857,12 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
 
     *simulation = {};
     simulation->scratch = scratch;
+    bool has_moving_shapes = start && start->movable_shapes != 0;
+    for (int i = 0; i < scene->shape_count; i++) has_moving_shapes = has_moving_shapes || !motionIsStill(&scene->shapes[i].motion);
+    if (has_moving_shapes && !MOVING_SHAPES_ENABLED) {
+        snprintf(error, error_size, "shapes that move are disabled for now");
+        return false;
+    }
     simulation->cells_per_side = n;
     int layer_cells[4];
     for (int side = 0; side < 4; side++) {
@@ -1902,18 +1876,8 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
     simulation->stride = simulation->columns + 2;
     const size_t cell_count = (size_t)simulation->stride * (simulation->rows + 2);
     simulation->cell_size = 2.0 / n;
-    simulation->columns_per_block = 8192 / sizeof(Real); // measured
     simulation->uses_avx2 = __builtin_cpu_supports("avx2");
-    size_t cache_size = lastLevelCacheSize();
-    {
-        // Measured: both are faster when the start and the result of a pass are
-        // somewhat bigger than the cache
-        if (cache_size == 0) cache_size = 8 * 1024 * 1024;
-        simulation->steps_per_pass = n >= (int)sqrt(1.1 * cache_size / (4 * sizeof(Real))) ? 2 : 1;
-        simulation->min_streaming_cells = (int)sqrt(1.25 * cache_size / (4 * sizeof(Real)));
-        // Faster when two grids don't fit in the cache but one does. Later it also looks at how many cells have fluid
-        simulation->updates_in_place = simulation->steps_per_pass == 2 && n <= (int)sqrt(1.1 * cache_size / (2 * sizeof(Real)));
-    }
+    simulation->steps_per_pass = 8; // measured
     simulation->damping = scene->damping;
     simulation->is_integrated = true;
     simulation->boundary_condition_count = scene->boundary_condition_count;
@@ -1924,26 +1888,16 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
     }
 
     // The big arrays are filled by the threads in prepareTask
-    SimulationFields* all_fields[] = {&simulation->fields, &simulation->next_fields};
-    for (SimulationFields* fields : all_fields) {
-        fields->displacement = memoryArenaPushArrayUncleared<Real>(arena, cell_count);
-        fields->velocity = memoryArenaPushArrayUncleared<Real>(arena, cell_count);
-    }
+    simulation->fields.displacement = memoryArenaPushArrayUncleared<Real>(arena, cell_count);
+    simulation->fields.velocity = memoryArenaPushArrayUncleared<Real>(arena, cell_count);
     simulation->max_thread_count = max_thread_count;
-    simulation->row_buffer_stride = (size_t)(simulation->stride + 15) & ~(size_t)15; // whole cache lines
-    simulation->thread_rows = (Real*)memoryArenaPush(arena, BUFFERED_STAGES * 2 * START_RING_ROWS * simulation->row_buffer_stride * max_thread_count * sizeof(Real), 64);
-    simulation->result_rows = (Real*)memoryArenaPush(arena, 2 * simulation->row_buffer_stride * max_thread_count * sizeof(Real), 64);
-    simulation->block_edges = (Real*)memoryArenaPush(arena, (size_t)(simulation->rows + 2 + 2 * MAX_STAGES * max_thread_count) * BLOCK_EDGE_STRIDE * sizeof(Real), 64);
-    simulation->band_edges = (Real*)memoryArenaPushUncleared(arena, (size_t)max_thread_count * 2 * 2 * 2 * BAND_EDGE_ROWS * simulation->row_buffer_stride * sizeof(Real), 64);
+    simulation->thread_rows = (Real*)memoryArenaPushUncleared(arena, (size_t)max_thread_count * THREAD_ROWS * threadRowStride(simulation) * sizeof(Real), 64);
     simulation->has_fluid = memoryArenaPushArrayUncleared<uint8_t>(arena, cell_count);
     simulation->center_is_solid = memoryArenaPushArrayUncleared<uint8_t>(arena, cell_count);
     simulation->mass = memoryArenaPushArrayUncleared<double>(arena, cell_count);
     if (simulation->has_layers) {
         const size_t flux_count = layerRowOffset(simulation, simulation->rows + 1);
-        for (SimulationFields* fields : all_fields) {
-            for (Real*& fluxes : fields->layer_fluxes) fluxes = memoryArenaPushArray<Real>(arena, flux_count);
-        }
-        simulation->layer_rows = (Real*)memoryArenaPushUncleared(arena, BUFFERED_STAGES * LAYER_FIELDS * START_RING_ROWS * simulation->row_buffer_stride * max_thread_count * sizeof(Real), 64);
+        for (Real*& fluxes : simulation->fields.layer_fluxes) fluxes = memoryArenaPushArray<Real>(arena, flux_count);
     }
     CutCells* cells = memoryArenaPushArray<CutCells>(scratch, 1);
     if (!cutCellsCompute(cells, scratch, pool, thread_count, scene, n, start)) {
@@ -2067,14 +2021,6 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
         task->slowest_speed = scene->wave_speed / sqrt(max_density);
     }
     threadPoolRun(pool, thread_count, prepareTask, task);
-    {
-        // Measured: up to here it is always faster, and with a bit more it depends on the scene
-        size_t fluid_cell_count = 0;
-        for (int row = 1; row <= simulation->rows; row++) {
-            for (int run = simulation->row_first_fluid_run[row]; run < simulation->row_end_fluid_run[row]; run++) fluid_cell_count += simulation->fluid_runs[run].cell_count;
-        }
-        simulation->updates_in_place = simulation->updates_in_place && (double)(fluid_cell_count * 2 * sizeof(Real)) <= 0.98 * (double)cache_size;
-    }
     for (size_t i = 0; i < domain_cell_count && task->density; i++) task->density[i] = cells->volume[i] > 0.0 ? cells->mass[i] / cells->volume[i] : 0.0;
     if (simulation->drag_ratios) {
         DragTask drag_task = {task, false, {}};
@@ -2111,8 +2057,7 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
     }
     {
         // The time step comes from a bound of the eigenvalues, starting with the
-        // Gershgorin circle of a regular cell. Runge-Kutta 4 is stable up to 2.82 in
-        // the imaginary axis, and in a half disc of radius 2.6 of the complex plane
+        // Gershgorin circle of a regular cell. The leapfrog is stable up to 2. The layers and the walls that absorb need some margin
         double max_stiffness = 8.0 * simulation->regular_coefficient / task->min_density;
         double max_damping = scene->damping;
         for (int i = 0; i < MAX_THREADS; i++) {
@@ -2131,7 +2076,7 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
         // what all the combinations of wave vectors and absorptions need
         if (simulation->has_layers) max_stiffness = fmax(max_stiffness, max_layer_stiffness + max_absorption * max_absorption);
         double max_eigenvalue = 0.5 * max_damping + sqrt(0.25 * max_damping * max_damping + max_stiffness);
-        simulation->time_step = (max_damping > 0.0 || simulation->has_layers || task->is_moving ? 2.5 : 2.7) / max_eigenvalue;
+        simulation->time_step = (max_damping > 0.0 || simulation->has_layers || task->is_moving ? 1.8 : 1.94) / max_eigenvalue;
     }
 
     // Charges
@@ -2145,8 +2090,8 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
             Vector2 offset;
             if (!repeaterOffset(&pulse->repeater, copy, &offset)) continue;
             const Vector2 position = {pulse->center.x + offset.x, pulse->center.y + offset.y};
-            // Column centers, column faces, row centers and row faces, see advanceTask
-            simulation->charge_value_count += 4 * CHARGE_MOMENTS * (2 * (size_t)ceil(CHARGE_REACH * pulse->radius / simulation->cell_size) + 3);
+            // Column centers, column faces, row centers and row faces, see computeChargeMoments
+            simulation->charge_value_count += 4 * (2 * (size_t)ceil(CHARGE_REACH * pulse->radius / simulation->cell_size) + 3);
             if (simulation->charge_count == MAX_CHARGES || simulation->charge_value_count > (size_t)CHARGE_VALUES_PER_SIDE * simulation->stride) {
                 snprintf(error, error_size, "there are too many charges, or they are too wide");
                 scratch->used = scratch_start;
@@ -2162,34 +2107,15 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
     for (int i = 0; i < scene->pulse_count; i++) still_charge_count += scene->pulses[i].is_charge && scene->pulses[i].height != 0.0 ? repeaterPlaceCount(&scene->pulses[i].repeater) : 0;
     if (still_charge_count > 0) {
         simulation->charge_value_count = (simulation->charge_value_count + 15) & ~(size_t)15;
-        simulation->charge_values = (Real*)memoryArenaPushUncleared(arena, (simulation->charge_value_count + CHARGE_ROWS * simulation->row_buffer_stride) * max_thread_count * sizeof(Real), 64);
-        simulation->charge_moments = memoryArenaPushArray<ChargeMoment>(arena, (size_t)simulation->charge_count * CHARGE_MOMENTS * max_thread_count);
-        for (Real*& trail : simulation->trail) trail = memoryArenaPushArray<Real>(arena, cell_count);
-        int** const row_arrays[4] = {&simulation->trail_row_starts, &simulation->trail_row_ends, &simulation->fold_row_starts, &simulation->fold_row_ends};
-        for (int** rows : row_arrays) *rows = memoryArenaPushArray<int>(arena, simulation->rows + 2);
+        simulation->charge_values = (Real*)memoryArenaPushUncleared(arena, simulation->charge_value_count * (MAX_STEPS_PER_PASS + 1) * sizeof(Real), 64);
+        simulation->charge_moments = memoryArenaPushArray<ChargeMoment>(arena, (size_t)simulation->charge_count * (MAX_STEPS_PER_PASS + 1));
+        for (Real*& slopes : simulation->slopes) slopes = memoryArenaPushArray<Real>(arena, cell_count);
         simulation->displacement_is_kept = memoryArenaPushArray<uint8_t>(arena, cell_count);
         memset(simulation->displacement_is_kept, 1, cell_count);
         for (int row = 0; row < n; row++) memset(simulation->displacement_is_kept + simulationCell(simulation, 0, row), 0, n);
         for (int i = 0; i < simulation->irregular_cell_count; i++) {
-            const IrregularCell* irregular = &simulation->irregular_cells[i];
-            double flux_sum = 0.0; // the rest goes to walls with a fixed value
-            for (int j = 0; j < 4; j++) flux_sum += (double)irregular->neighbor_coefficients[j] + (double)irregular->corner_coefficients[j];
-            if (irregular->diagonal > flux_sum * (1.0 + 1e-5)) simulation->displacement_is_kept[irregular->cell] = 1;
+            if (simulation->irregular_cells[i].wall_coefficient != 0) simulation->displacement_is_kept[simulation->irregular_cells[i].cell] = 1;
         }
-        // It is of the order of the charge, whatever its size
-        double max_charge = 0.0;
-        for (int i = 0; i < scene->pulse_count; i++) max_charge = scene->pulses[i].is_charge ? fmax(max_charge, fabs(scene->pulses[i].height)) : max_charge;
-        simulation->max_displacement = (Real)(10.0 * max_charge);
-        // Where a wall that moves has a fixed value is not known yet
-        for (int i = 0; i < scene->shape_count; i++) {
-            const Shape* shape = &scene->shapes[i];
-            if (!cells->moving || !(cells->moving->movable_shapes >> i & 1) || shape->type == SHAPE_LENS) continue;
-            for (int j = 0; j < shape->curve_count; j++) {
-                if (scene->boundary_conditions[scene->curves[shape->first_curve + j].boundary_condition].type == BOUNDARY_DIRICHLET) simulation->max_displacement = (Real)INFINITY;
-            }
-        }
-        simulation->steps_until_fold = STEPS_PER_FOLD;
-
         for (Real*& slopes : simulation->static_slopes) slopes = memoryArenaPushArray<Real>(arena, cell_count);
         simulation->static_displacement = memoryArenaPushArray<Real>(arena, cell_count);
         for (Real*& slopes : simulation->edge_slopes) slopes = memoryArenaPushArray<Real>(arena, n);
@@ -2306,7 +2232,7 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
     simulation->boundary_point_count = findBoundaryPoints(task, nullptr);
     simulation->boundary_points = memoryArenaPushArrayUncleared<BoundaryPoint>(arena, task->is_moving ? (size_t)n * n : simulation->boundary_point_count);
     findBoundaryPoints(task, simulation->boundary_points);
-    if (simulation->trail[0] && task->is_moving) includeStaticField(simulation);
+    if (simulation->slopes[0]) includeStaticField(simulation);
     if (task->is_moving) simulation->preparation = task;
     else scratch->used = scratch_start;
     return true;
@@ -2333,14 +2259,13 @@ bool simulationMakeMovable(Simulation* simulation, MemoryArena* arena, size_t ar
     const double time = simulation->time;
     const size_t cell_count = (size_t)simulation->stride * (simulation->rows + 2);
     const size_t flux_count = simulation->has_layers ? layerRowOffset(simulation, simulation->rows + 1) : 0;
-    const size_t trail_count = simulation->trail[0] ? cell_count : 0, edge_count = simulation->trail[0] ? simulation->cells_per_side : 0;
-    if (simulation->trail[0] && !simulation->preparation) {
+    const size_t slope_count = simulation->slopes[0] ? cell_count : 0, edge_count = simulation->slopes[0] ? simulation->cells_per_side : 0;
+    if (simulation->slopes[0] && !simulation->preparation) {
         updateStaticField(simulation, pool, thread_count);
         includeStaticField(simulation);
     }
     const double static_time = simulation->static_time;
-    const int steps_until_fold = simulation->steps_until_fold;
-    const size_t kept_size = (2 * cell_count + LAYER_FIELDS * flux_count + 2 * trail_count + 4 * edge_count) * sizeof(Real) + cell_count, scratch_capacity = scratch->capacity;
+    const size_t kept_size = (2 * cell_count + LAYER_FIELDS * flux_count + 2 * slope_count + 4 * edge_count) * sizeof(Real) + cell_count, scratch_capacity = scratch->capacity;
     scratch->used = scratch_start;
     if (memoryArenaAvailable(scratch) < kept_size + 64) {
         snprintf(error, error_size, "there is not enough memory to drag a shape");
@@ -2348,13 +2273,13 @@ bool simulationMakeMovable(Simulation* simulation, MemoryArena* arena, size_t ar
     }
     scratch->capacity = (scratch->capacity - kept_size) & ~(size_t)63;
     Real* const kept_values = (Real*)(scratch->base + scratch->capacity);
-    uint8_t* const had_fluid = (uint8_t*)(kept_values + 2 * cell_count + LAYER_FIELDS * flux_count + 2 * trail_count + 4 * edge_count);
-    Real* const kept_trail = kept_values + 2 * cell_count + LAYER_FIELDS * flux_count;
+    uint8_t* const had_fluid = (uint8_t*)(kept_values + 2 * cell_count + LAYER_FIELDS * flux_count + 2 * slope_count + 4 * edge_count);
+    Real* const kept_slopes = kept_values + 2 * cell_count + LAYER_FIELDS * flux_count;
     memcpy(kept_values, simulation->fields.displacement, cell_count * sizeof(Real));
     memcpy(kept_values + cell_count, simulation->fields.velocity, cell_count * sizeof(Real));
     for (int i = 0; i < LAYER_FIELDS && flux_count > 0; i++) memcpy(kept_values + 2 * cell_count + i * flux_count, simulation->fields.layer_fluxes[i], flux_count * sizeof(Real));
-    for (int i = 0; i < 2 && trail_count > 0; i++) memcpy(kept_trail + i * trail_count, simulation->trail[i], trail_count * sizeof(Real));
-    for (int i = 0; i < 4 && edge_count > 0; i++) memcpy(kept_trail + 2 * trail_count + i * edge_count, simulation->edge_slopes[i], edge_count * sizeof(Real));
+    for (int i = 0; i < 2 && slope_count > 0; i++) memcpy(kept_slopes + i * slope_count, simulation->slopes[i], slope_count * sizeof(Real));
+    for (int i = 0; i < 4 && edge_count > 0; i++) memcpy(kept_slopes + 2 * slope_count + i * edge_count, simulation->edge_slopes[i], edge_count * sizeof(Real));
     memcpy(had_fluid, simulation->has_fluid, cell_count);
 
     arena->used = arena_start;
@@ -2363,13 +2288,8 @@ bool simulationMakeMovable(Simulation* simulation, MemoryArena* arena, size_t ar
     if (!is_valid) return false;
     simulation->time = time;
     simulation->wall_time = start.time;
-    for (int i = 0; i < 2 && trail_count > 0; i++) memcpy(simulation->trail[i], kept_trail + i * trail_count, trail_count * sizeof(Real));
-    for (int i = 0; i < 4 && edge_count > 0; i++) memcpy(simulation->edge_slopes[i], kept_trail + 2 * trail_count + i * edge_count, edge_count * sizeof(Real));
-    for (int row = 1; row <= simulation->rows && trail_count > 0; row++) {
-        simulation->trail_row_starts[row] = 1; // it only takes a bit longer
-        simulation->trail_row_ends[row] = simulation->columns;
-    }
-    simulation->steps_until_fold = steps_until_fold;
+    for (int i = 0; i < 2 && slope_count > 0; i++) memcpy(simulation->slopes[i], kept_slopes + i * slope_count, slope_count * sizeof(Real));
+    for (int i = 0; i < 4 && edge_count > 0; i++) memcpy(simulation->edge_slopes[i], kept_slopes + 2 * slope_count + i * edge_count, edge_count * sizeof(Real));
     simulation->static_time = static_time;
     memcpy(simulation->preparation->shifts, shifts, sizeof(shifts));
     memcpy(simulation->preparation->target_shifts, target_shifts, sizeof(target_shifts));
@@ -2417,73 +2337,6 @@ void simulationShapeShifts(const Simulation* simulation, int shape_index, Vector
     if (simulation->preparation && (simulation->preparation->free_shapes & ~simulation->preparation->held_shapes) >> shape_index & 1) *target_shift = *shift;
 }
 
-// All the stages of a step are computed in a single pass over the grid, because
-// reading the memory of big grids is much slower than computing: when a row of a
-// stage is ready, the previous row of the next stage is computed while its data is
-// still in the cache. In grids that don't fit in the cache a pass does two steps, so
-// the memory is read and written half of the times.
-//
-// The equation is linear, y' = A y + g(t), and then Runge-Kutta 4 can be nested:
-//
-//     y1     = y + h/4 (A y  + g0)
-//     y2     = y + h/3 (A y1 + (g0 + gm) / 2)
-//     y3     = y + h/2 (A y2 + (g0 + 2 gm) / 3)
-//     result = y + h   (A y3 + (g0 + 4 gm + g1) / 6)
-//
-// with g0, gm and g1 at the start, middle and end of the step. Expanding it gives
-// the same polynomial of A and the same weights of g as the usual formula, but no
-// sum of the slopes has to be kept, and the result is only written in the last stage.
-//
-// Every thread has a band of rows. Each stage needs the neighboring rows of the
-// previous one, so every stage does one row more than the next one at each side of the
-// band, except at the edges of the domain. Those rows are computed twice, by both
-// threads. That is faster than sharing them: what one thread has to keep for another
-// takes more space than the cache has. With one step:
-//
-//     stage 3           A A A A A|B B B B B
-//     stage 2         A A A A A A|A
-//                               B|B B B B B B
-//     stage 1       A A A A A A A|A A
-//                             B B|B B B B B B B
-//     stage 0     A A A A A A A A|A A A
-//                           B B B|B B B B B B B B
-//
-// Only the start and the result of the pass are complete grids. The inputs of the
-// other stages are needed for a few rows at a time, so every thread has some rows for
-// them that it uses again and again without leaving the cache.
-//
-// Normally the processor reads from memory what it is going to overwrite. In grids
-// that don't fit in the cache that takes a big part of the time, so the result is
-// computed in a row apart, and copied with instructions that write directly to
-// memory (streaming). In smaller grids that is slower.
-//
-// In grids a bit bigger than that, two of them don't fit in the cache but one does. Then the
-// result is written over the start. A thread can do it with its own band: the last stage
-// writes a row when all the others have finished with it. But the neighbors read the
-// start of the rows next to theirs at any moment of the pass, so every thread leaves them a copy of its
-// first and last rows after computing them (bandEdgeRow). In a pass of a single step the vector at the end of a
-// run reads again the start of cells that are already done, so the result is computed in a row apart too.
-//
-// In big grids not even those few rows fit in the cache, so bands
-// are divided in blocks of columns, computed one after another. A block is one
-// column further to the left in every stage, because its last column needs the next
-// one of the previous stage:
-//
-//     stage 3   1 1 1 1 1|2 2 2 2 2 2|3 3 3 3 3 3 3 3 3
-//     stage 2   1 1 1 1 1 1|2 2 2 2 2 2|3 3 3 3 3 3 3 3
-//     stage 1   1 1 1 1 1 1 1|2 2 2 2 2 2|3 3 3 3 3 3 3
-//     stage 0   1 1 1 1 1 1 1 1|2 2 2 2 2 2|3 3 3 3 3 3
-//
-// The last columns of a block are stored for the next one, which finds the rows
-// already reused. If the left and right edges are periodic the first column needs
-// the last one, and there is only one block.
-//
-// Rows are reused without cleaning them, so cells without fluid contain old values.
-// They are always multiplied by zero.
-
-// The weights of the values at the start, middle and end of the step in each stage, see above
-static const double STAGE_WEIGHTS[4][3] = {{1.0, 0.0, 0.0}, {1.0 / 2.0, 1.0 / 2.0, 0.0}, {1.0 / 3.0, 2.0 / 3.0, 0.0}, {1.0 / 6.0, 4.0 / 6.0, 1.0 / 6.0}};
-
 // Value of a boundary, or its integral from the start
 static double boundaryValue(const Simulation* simulation, const BoundaryCondition* condition, double time) {
     const double phase = condition->phase * M_PI / 180.0, frequency = condition->angular_frequency;
@@ -2493,848 +2346,45 @@ static double boundaryValue(const Simulation* simulation, const BoundaryConditio
     return time * (condition->offset + condition->amplitude * ratio * sin(half_turn + phase));
 }
 
-void simulationStageValues(const Simulation* simulation, double time, double time_step, double boundary_values[4][MAX_BOUNDARY_CONDITIONS], Real beam_factors[4][MAX_PULSES][2]) {
-    for (int i = 0; i < simulation->boundary_condition_count; i++) {
-        double values[3];
-        for (int moment = 0; moment < 3; moment++) values[moment] = boundaryValue(simulation, &simulation->boundary_conditions[i], time + 0.5 * moment * time_step);
-        for (int stage = 0; stage < 4; stage++) {
-            const double* weights = STAGE_WEIGHTS[stage];
-            boundary_values[stage][i] = weights[0] * values[0] + weights[1] * values[1] + weights[2] * values[2];
-        }
-    }
+void simulationSourceValues(const Simulation* simulation, double time, double boundary_values[MAX_BOUNDARY_CONDITIONS], Real beam_factors[MAX_PULSES][2]) {
+    for (int i = 0; i < simulation->boundary_condition_count; i++) boundary_values[i] = boundaryValue(simulation, &simulation->boundary_conditions[i], time);
     for (int i = 0; i < MAX_PULSES; i++) {
         const double frequency = simulation->beam_frequencies[i];
         if (frequency == 0.0) continue;
-        double cosines[3], sines[3];
-        for (int moment = 0; moment < 3; moment++) {
-            const double phase = frequency * (time + 0.5 * moment * time_step), last_growing_phase = 2.0 * M_PI * BEAM_START_PERIODS;
-            const double growing_phase = fmin(phase, last_growing_phase), growth = growing_phase / last_growing_phase, envelope = growth * growth * (3.0 - 2.0 * growth);
-            if (!simulation->is_integrated) {
-                cosines[moment] = envelope * cos(phase);
-                sines[moment] = envelope * sin(phase);
-                continue;
-            }
-            // By parts, with the derivatives of the envelope. Then it only oscillates
-            const double c = cos(growing_phase), s = sin(growing_phase);
-            const double first = 6.0 * growth * (1.0 - growth) / last_growing_phase, second = 6.0 * (1.0 - 2.0 * growth) / (last_growing_phase * last_growing_phase);
-            const double second_at_start = 6.0 / (last_growing_phase * last_growing_phase), third = -2.0 * second_at_start / last_growing_phase;
-            cosines[moment] = (envelope * s + first * c - second * s - third * c + third + sin(phase) - s) / frequency;
-            sines[moment] = (-envelope * c + first * s + second * c - third * s - second_at_start - cos(phase) + c) / frequency;
-        }
-        for (int stage = 0; stage < 4; stage++) {
-            const double* weights = STAGE_WEIGHTS[stage];
-            beam_factors[stage][i][0] = weights[0] * cosines[0] + weights[1] * cosines[1] + weights[2] * cosines[2];
-            beam_factors[stage][i][1] = weights[0] * sines[0] + weights[1] * sines[1] + weights[2] * sines[2];
-        }
-    }
-}
-
-struct AdvanceTask {
-    Simulation* simulation;
-    double time_step;
-    int max_step_count;
-    double max_seconds;
-    int band_starts[MAX_THREADS + 1]; // first row of the band of each thread
-    bool is_streaming;
-    int step_count;                   // result
-    // After even and odd passes. Written by thread 0 before the barrier and read by all after
-    // it, when thread 0 may already be in the next pass
-    bool is_finished[2];
-};
-
-// What a thread needs to compute any row of any stage of a step
-struct StepContext {
-    const Simulation* simulation;
-    SimulationFields start, result;
-    bool is_streaming;
-    int stage_count; // of the pass
-    bool is_in_place;
-    bool uses_result_rows; // the last stage writes there, and then they are copied
-    int thread_index, thread_count, first_row, last_row; // of the band
-    int band_edge_side; // the copies of the start of this pass, 0 or 1. The ones of its result go to the other
-    // Combined for the nested stages, see above
-    double boundary_values[MAX_STAGES][MAX_BOUNDARY_CONDITIONS];
-    Real beam_factors[MAX_STAGES][MAX_PULSES][2]; // of the two values of each cell
-    Real wall_times[MAX_STAGES]; // since the one of the moving walls
-    ChargeMoment* charge_moments;
-    double charge_weights[4][3], step_weights[3]; // of each moment of a step, until each stage and until its end
-    Real* charge_rows;
-
-    // The same in every row, for each stage
-    Real steps[MAX_STAGES], step_dampings[MAX_STAGES];
-    Real* ring_rows[MAX_STAGES][2 + LAYER_FIELDS]; // of its input, for each field. Then the ones of layer_fluxes
-    int ring_row_masks[MAX_STAGES];
-    Real* result_rows; // a row of each field, when streaming
-    Real* block_edges; // of row 0, the band and the rows around it have their own
-};
-
-// Copies of the first BAND_EDGE_ROWS rows of a band and then of the last ones, in place. Bands have at least
-// as many rows, and both can have some in common. The start and the result of a pass
-// are in different sides, a thread may still be reading one while its neighbor writes the other.
-static inline Real* bandEdgeRow(const Simulation* simulation, int side, int thread_index, int field, int index) {
-    return simulation->band_edges + ((size_t)((thread_index * 2 + side) * 2 + field) * 2 * BAND_EDGE_ROWS + index) * simulation->row_buffer_stride;
-}
-
-static void storeBandEdges(const StepContext* context, int side) {
-    const Simulation* simulation = context->simulation;
-    for (int field = 0; field < 2; field++) {
-        const Real* values = field == 0 ? context->start.displacement : context->start.velocity;
-        for (int i = 0; i < 2 * BAND_EDGE_ROWS; i++) {
-            const int row = i < BAND_EDGE_ROWS ? context->first_row + i : context->last_row + 1 - 2 * BAND_EDGE_ROWS + i;
-            memcpy(bandEdgeRow(simulation, side, context->thread_index, field, i), values + (size_t)row * simulation->stride, (simulation->columns + 2) * sizeof(Real));
-        }
-    }
-}
-
-// Row of the displacement (field 0) or the velocity (field 1) that a stage reads.
-// Next to periodic edges, rows can be out of the grid. Every row of the displacement
-// that is read has a copy of the opposite cells if the left and right edges are periodic.
-static inline Real* stageInputRow(const StepContext* context, int stage, int field, int row) {
-    const Simulation* simulation = context->simulation;
-    const int n = simulation->rows;
-    if (stage == 0) {
-        const bool is_before = row < context->first_row, is_after = row > context->last_row;
-        if (context->is_in_place && (is_before || is_after) && (simulation->is_periodic[1] || (row >= 1 && row <= n))) {
-            const int neighbor = (context->thread_index + (is_before ? context->thread_count - 1 : 1)) % context->thread_count;
-            return bandEdgeRow(simulation, context->band_edge_side, neighbor, field, is_before ? 2 * BAND_EDGE_ROWS + row - context->first_row : row - context->last_row - 1);
-        }
-        if (simulation->is_periodic[1]) row = row < 1 ? row + n : row > n ? row - n : row;
-        return (field == 0 ? context->start.displacement : context->start.velocity) + row * simulation->stride;
-    }
-    // Out of the domain there are only zeros
-    if (!simulation->is_periodic[1] && (row < 1 || row > n)) return context->start.displacement;
-    return context->ring_rows[stage][field] + (row & context->ring_row_masks[stage]) * simulation->row_buffer_stride;
-}
-
-// Fluxes of the layers that a stage reads, from a column of the left layer (part 0), the right one (2) or
-// between them (1), where the rows of the domain have none
-static inline Real* layerInputRow(const StepContext* context, int stage, int field, int row, int part, int first_column) {
-    const Simulation* simulation = context->simulation;
-    const int rows = simulation->rows, n = simulation->cells_per_side;
-    if (!simulation->is_periodic[1] && (row < 1 || row > rows)) return context->start.displacement;
-    const int grid_row = row < 1 ? row + rows : row > rows ? row - rows : row;
-    const bool is_in_domain = grid_row > simulation->first_row && grid_row <= simulation->first_row + n;
-    if (is_in_domain && part == 1) return context->start.displacement;
-    const int column = first_column + (is_in_domain && part == 2 ? rightLayerShift(simulation) : 0);
-    if (stage == 0) return context->start.layer_fluxes[field] + layerRowOffset(simulation, grid_row) + column;
-    return context->ring_rows[stage][2 + field] + (row & context->ring_row_masks[stage]) * simulation->row_buffer_stride + column;
-}
-
-// Not aligned. Without AVX2 the compiler uses two smaller ones
-typedef Real RealVector __attribute__((vector_size(32), aligned(sizeof(Real)), may_alias));
-static const int VECTOR_CELLS = sizeof(RealVector) / sizeof(Real);
-
-// Some cells of a layer, all of them in the same part of a row. next_u and next_v start at the first column
-static inline __attribute__((always_inline)) void computeLayerCells(const StepContext* context, int stage, int row, int part, int first_column, int last_column,
-                                                                    Real* __restrict next_u, Real* __restrict next_v) {
-    if (first_column > last_column) return;
-    const Simulation* simulation = context->simulation;
-    const int columns = simulation->columns, rows = simulation->rows, n = simulation->cells_per_side, count = last_column - first_column + 1;
-    const int grid_row = row < 1 ? row + rows : row > rows ? row - rows : row;
-    const bool is_in_domain = grid_row > simulation->first_row && grid_row <= simulation->first_row + n;
-    const int first_stage_of_step = stage / 4 * 4;
-    const bool is_last_stage = stage == context->stage_count - 1;
-    const Real step = context->steps[stage];
-    const Real *u = stageInputRow(context, stage, 0, row) + first_column, *v = stageInputRow(context, stage, 1, row) + first_column;
-    const Real *below = stageInputRow(context, stage, 0, row - 1) + first_column, *above = stageInputRow(context, stage, 0, row + 1) + first_column;
-    const Real *start_u = stageInputRow(context, first_stage_of_step, 0, row) + first_column, *start_v = stageInputRow(context, first_stage_of_step, 1, row) + first_column;
-    const Real* layer_inputs[LAYER_FIELDS];
-    const Real* layer_starts[LAYER_FIELDS];
-    Real* layer_results[LAYER_FIELDS];
-    for (int field = 0; field < LAYER_FIELDS; field++) {
-        layer_inputs[field] = layerInputRow(context, stage, field, row, part, first_column);
-        layer_starts[field] = layerInputRow(context, first_stage_of_step, field, row, part, first_column);
-        const int column = first_column + (is_in_domain && part == 2 ? rightLayerShift(simulation) : 0);
-        layer_results[field] = is_last_stage ? context->result.layer_fluxes[field] + layerRowOffset(simulation, grid_row) + column : layerInputRow(context, stage + 1, field, row, part, first_column);
-    }
-    const Real *left_added = layer_inputs[0], *bottom_added = layer_inputs[1], *wall_added = layer_inputs[2];
-    const Real* top_added = layerInputRow(context, stage, 1, row + 1, part, first_column);
-    const Real *start_left = layer_starts[0], *start_bottom = layer_starts[1], *start_wall = layer_starts[2];
-    Real *__restrict next_left = layer_results[0], *__restrict next_bottom = layer_results[1], *__restrict next_wall = layer_results[2];
-
-    const AbsorbingLayer* layer = &simulation->layers[!is_in_domain ? (grid_row <= simulation->first_row ? EDGE_BOTTOM : EDGE_TOP) : part == 0 ? EDGE_LEFT : EDGE_RIGHT];
-    const Real *absorptions = simulation->column_absorptions + first_column, *face_absorptions = simulation->column_face_absorptions + first_column;
-    const Real row_absorption = simulation->row_absorptions[grid_row], row_face_absorption = simulation->row_face_absorptions[grid_row];
-    // Fluxes with the cells of the left, one more than cells, and with the ones below and above
-    const Real *left_fluxes, *bottom_fluxes, *top_fluxes, *walls, *factors, *dampings;
-    Real side_values[6][LAYER_CELLS + 1];
-    if (is_in_domain) {
-        const Real values[6] = {layer->across[grid_row], layer->along[grid_row], layer->along[grid_row + 1], layer->walls[grid_row], layer->factors[grid_row], layer->dampings[grid_row]};
-        for (int i = 0; i < 6; i++) {
-            for (int j = 0; j <= LAYER_CELLS; j++) side_values[i][j] = values[i];
-        }
-        // Nothing comes from the end of the layer
-        side_values[0][part == 0 ? 0 : LAYER_CELLS] = 0;
-        left_fluxes = side_values[0];
-        bottom_fluxes = side_values[1];
-        top_fluxes = side_values[2];
-        walls = side_values[3];
-        factors = side_values[4];
-        dampings = side_values[5];
-    } else {
-        left_fluxes = layer->along + first_column;
-        bottom_fluxes = grid_row == 1 ? context->start.displacement : layer->across + first_column; // zeros
-        top_fluxes = grid_row == rows ? context->start.displacement : layer->across + first_column;
-        walls = layer->walls + first_column;
-        factors = layer->factors + first_column;
-        dampings = layer->dampings + first_column;
-    }
-// The rows don't overlap, but there are too many for the compiler to check it
-#pragma GCC ivdep
-    for (int i = 0; i < count; i++) {
-        const Real absorption = absorptions[i], face_absorption = face_absorptions[i];
-        const Real left = left_fluxes[i] * (u[i] - u[i - 1]), right = left_fluxes[i + 1] * (u[i + 1] - u[i]);
-        const Real bottom = bottom_fluxes[i] * (u[i] - below[i]), top = top_fluxes[i] * (above[i] - u[i]), wall = walls[i] * u[i];
-        const Real force = (right + left_added[i + 1]) - (left + left_added[i]) + (top + top_added[i]) - (bottom + bottom_added[i]) - (wall + wall_added[i]);
-        next_u[i] = start_u[i] + step * v[i];
-        next_v[i] = start_v[i] + step * (factors[i] * force - (absorption + row_absorption + dampings[i]) * v[i] - absorption * row_absorption * u[i]);
-        next_left[i] = start_left[i] + step * ((row_absorption - face_absorption) * left - face_absorption * left_added[i]);
-        next_bottom[i] = start_bottom[i] + step * ((absorption - row_face_absorption) * bottom - row_face_absorption * bottom_added[i]);
-        next_wall[i] = start_wall[i] + step * ((absorption + row_absorption) * wall);
-    }
-    // The walls that oscillate are the same with the difference to their value
-    for (int j = 0; j < layer->source_count; j++) {
-        const LayerSource* source = &layer->sources[j];
-        if (is_in_domain && source->position != grid_row) continue;
-        const int first = is_in_domain ? 0 : source->position - first_column, last = is_in_domain ? count - 1 : first;
-        if (first < 0 || last >= count) continue;
-        const Real flux = (Real)(source->coefficient * context->boundary_values[stage][source->boundary_condition]);
-        for (int i = first; i <= last; i++) {
-            next_v[i] += step * factors[i] * flux;
-            next_wall[i] -= step * (absorptions[i] + row_absorption) * flux;
-        }
-    }
-    // The face after the last cell
-    if (last_column == columns || part == 0) next_left[count] = simulation->is_periodic[0] ? next_left[1 - first_column] : (Real)0;
-}
-
-// Adds the currents of the charges, multiplied by the weight of each moment, to the left and the lower faces of a row of cells. A
-// pass of two steps has to do the same operations as two passes, in the same order: then the result is the same to the last bit
-static inline __attribute__((always_inline)) void addCurrents(const Simulation* simulation, const ChargeMoment* moments, const double* weights, int moment_count, int row, int first_column, int last_column,
-                                                              Real* __restrict left, Real* __restrict bottom) {
-    const int n = simulation->cells_per_side;
-    for (int i = 0; i < simulation->charge_count; i++) {
-        for (int moment = 0; moment < moment_count; moment++) {
-            const ChargeMoment* charge = &moments[CHARGE_MOMENTS * i + moment];
-            if (weights[moment] == 0.0) continue;
-            const Real push_x = (Real)(weights[moment] * charge->push.x), push_y = (Real)(weights[moment] * charge->push.y);
-            // With periodic edges it is also at both sides of the domain
-            for (int image = 0; image < 9; image++) {
-                const int columns_away = image % 3 - 1, rows_away = image / 3 - 1;
-                if ((columns_away != 0 && !simulation->is_periodic[0]) || (rows_away != 0 && !simulation->is_periodic[1])) continue;
-                const int start = charge->first_column + columns_away * n, j = row - charge->first_row - rows_away * n;
-                if (j < 0 || j >= charge->count) continue;
-                const int low = first_column > start ? first_column : start, high = last_column < start + charge->count - 1 ? last_column : start + charge->count - 1;
-                const Real factor_x = push_x * charge->row_centers[j], factor_y = push_y * charge->row_faces[j];
-                const Real *__restrict centers = charge->column_centers, *__restrict faces = charge->column_faces;
-                for (int column = low; column <= high; column++) left[column] += factor_x * faces[column - start];
-                for (int column = low; column <= high; column++) bottom[column] += factor_y * centers[column - start];
-            }
-        }
-    }
-}
-
-// Cells of a row that have around some current of a charge, also in the corners. first and last only grow
-static void findCurrents(const Simulation* simulation, const ChargeMoment* moments, int moment_count, int row, int* first, int* last) {
-    const int n = simulation->cells_per_side;
-    for (int i = 0; i < simulation->charge_count; i++) {
-        for (int moment = 0; moment < moment_count; moment++) {
-            const ChargeMoment* charge = &moments[CHARGE_MOMENTS * i + moment];
-            for (int image = 0; image < 9; image++) {
-                const int columns_away = image % 3 - 1, rows_away = image / 3 - 1;
-                if ((columns_away != 0 && !simulation->is_periodic[0]) || (rows_away != 0 && !simulation->is_periodic[1])) continue;
-                const int start = charge->first_column + columns_away * n, start_row = charge->first_row + rows_away * n;
-                if (row < start_row - 1 || row > start_row + charge->count) continue;
-                if (start + charge->count < 1 || start - 1 > simulation->columns) continue;
-                *first = *first < start - 1 ? *first : start - 1;
-                *last = *last > start + charge->count ? *last : start + charge->count;
-            }
-        }
-    }
-}
-
-// Adds the slope that comes from the trail of the charges in some cells of a row, see Charge
-static inline __attribute__((always_inline)) void addCharges(const StepContext* context, int stage, int row, int first_column, int last_column, Real* __restrict next_v) {
-    const Simulation* simulation = context->simulation;
-    const int n = simulation->cells_per_side, columns = simulation->columns, rows = simulation->rows;
-    const int grid_row = row < 1 ? row + rows : row > rows ? row - rows : row;
-    const ChargeMoment* moments = context->charge_moments;
-    int first = last_column + 1, last = first_column - 1;
-    findCurrents(simulation, moments, stage < 4 ? 3 : CHARGE_MOMENTS, grid_row, &first, &last);
-    if (simulation->trail_row_ends[grid_row] > 0) {
-        first = first < simulation->trail_row_starts[grid_row] ? first : simulation->trail_row_starts[grid_row];
-        last = last > simulation->trail_row_ends[grid_row] ? last : simulation->trail_row_ends[grid_row];
-    }
-    first = first > first_column ? first : first_column;
-    last = last < last_column ? last : last_column;
-    if (first > last) return;
-
-    // The trail across the left and the lower faces of three rows, multiplied by the size of a cell
-    Real *left_rows[3], *bottom_rows[3];
-    const size_t value_count = last - first + 3;
-    for (int i = simulation->has_slope_jumps || simulation->drag_ratios ? 0 : 1; i < 3; i++) {
-        const int face_row = grid_row + i - 1;
-        Real* sums[4]; // until the start of the step, and in it
-        for (int j = 0; j < 4; j++) sums[j] = context->charge_rows + (4 * i + j) * simulation->row_buffer_stride;
-        const size_t trail_start = (size_t)face_row * simulation->stride + first - 1;
-        for (int j = 0; j < 2; j++) {
-            memcpy(sums[j] + first - 1, simulation->trail[j] + trail_start, value_count * sizeof(Real));
-            memset(sums[2 + j] + first - 1, 0, value_count * sizeof(Real));
-        }
-        if (stage >= 4) addCurrents(simulation, moments, context->step_weights, 3, face_row, first - 1, last + 1, sums[0], sums[1]);
-        addCurrents(simulation, moments + (stage < 4 ? 0 : 3), context->charge_weights[stage % 4], 3, face_row, first - 1, last + 1, sums[2], sums[3]);
-        for (int k = first - 1; k <= last + 1; k++) sums[0][k] += sums[2][k];
-        for (int k = first - 1; k <= last + 1; k++) sums[1][k] += sums[3][k];
-        left_rows[i] = sums[0];
-        bottom_rows[i] = sums[1];
-    }
-    const Real *left = left_rows[1], *bottom = bottom_rows[1], *top = bottom_rows[2];
-    const Real step = context->steps[stage];
-    const int first_cell = grid_row * simulation->stride;
-    for (int run = simulation->row_first_run[grid_row]; run < simulation->row_end_run[grid_row]; run++) {
-        const Real step_coefficient = step * simulation->regular_runs[run].coefficient;
-        const int run_start = simulation->regular_runs[run].first_cell - first_cell, run_end = run_start + simulation->regular_runs[run].cell_count;
-        const int run_first = run_start > first ? run_start : first, run_last = run_end - 1 < last ? run_end - 1 : last;
-        for (int i = run_first; i <= run_last; i++) next_v[i] += step_coefficient * ((left[i + 1] - left[i]) + (top[i] - bottom[i]));
-    }
-    for (int j = simulation->row_first_irregular[grid_row]; j < simulation->row_end_irregular[grid_row]; j++) {
-        const IrregularCell* irregular = &simulation->irregular_cells[j];
-        const int i = irregular->cell - first_cell;
-        if (i < first) continue;
-        if (i > last) break;
-        const Real* coefficients = irregular->neighbor_coefficients;
-        Real acceleration = coefficients[EDGE_RIGHT] * left[i + 1] - coefficients[EDGE_LEFT] * left[i] + coefficients[EDGE_TOP] * top[i] - coefficients[EDGE_BOTTOM] * bottom[i];
-        if (simulation->has_slope_jumps) {
-            double slopes[4];
-            trailCornerSlopes(slopes, left_rows[0], left, left_rows[2], bottom, top, i);
-            for (int k = 0; k < 4; k++) acceleration += irregular->corner_coefficients[k] * (Real)slopes[k];
-        }
-        next_v[i] += step * acceleration;
-    }
-
-    // What moving lenses drag, that addDrag will multiply by the ratio. The momentum also changes with the current
-    const int first_dragged = simulation->drag_ratios && first < simulation->drag_row_starts[grid_row] ? simulation->drag_row_starts[grid_row] : first;
-    const int last_dragged = !simulation->drag_ratios ? 0 : last > simulation->drag_row_ends[grid_row] ? simulation->drag_row_ends[grid_row] : last;
-    if (first_dragged <= last_dragged) {
-        Real* currents[3]; // left, bottom and top
-        for (int i = 0; i < 2; i++) {
-            Real *const left_current = context->charge_rows + (6 + 4 * i) * simulation->row_buffer_stride, *const bottom_current = left_current + simulation->row_buffer_stride;
-            memset(left_current + first - 1, 0, value_count * sizeof(Real));
-            memset(bottom_current + first - 1, 0, value_count * sizeof(Real));
-            addCurrents(simulation, moments + (stage < 4 ? 0 : 3), STAGE_WEIGHTS[stage % 4], 3, grid_row + i, first - 1, last + 1, left_current, bottom_current);
-            if (i == 0) currents[0] = left_current;
-            currents[1 + i] = bottom_current;
-        }
-        const size_t row_start = (size_t)first_cell, stride = simulation->stride;
-        const Real *drag_left = simulation->drag_fluxes[0] + row_start, *drag_bottom = simulation->drag_fluxes[1] + row_start, *drag_top = drag_bottom + stride;
-        const Real *xx = simulation->drag_corners[0] + row_start, *xy = simulation->drag_corners[1] + row_start, *yy = simulation->drag_corners[2] + row_start;
-        const Real *ratios = simulation->drag_ratios + row_start, *inverse_masses = simulation->drag_inverse_masses + row_start;
-        const Real *left_below = left_rows[0], *left_above = left_rows[2];
-        for (int i = first_dragged; i <= last_dragged; i++) {
-            if (ratios[i] == 0) continue;
-            // As in addDrag, with the trail in place of the differences
-            const Real x0 = left[i] + left_below[i], y0 = bottom[i] + bottom[i - 1], x1 = left[i + 1] + left_below[i + 1], y1 = bottom[i] + bottom[i + 1];
-            const Real x2 = left[i] + left_above[i], y2 = top[i] + top[i - 1], x3 = left[i + 1] + left_above[i + 1], y3 = top[i] + top[i + 1];
-            const size_t above = i + stride;
-            Real force = (xx[i] + xy[i]) * x0 + (xy[i] + yy[i]) * y0;
-            force += (xy[i + 1] - xx[i + 1]) * x1 + (yy[i + 1] - xy[i + 1]) * y1;
-            force += (xx[above] - xy[above]) * x2 + (xy[above] - yy[above]) * y2;
-            force -= (xx[above + 1] + xy[above + 1]) * x3 + (xy[above + 1] + yy[above + 1]) * y3;
-            force -= (Real)0.5 * (drag_left[i] * currents[0][i] + drag_left[i + 1] * currents[0][i + 1] + drag_bottom[i] * currents[1][i] + drag_top[i] * currents[2][i]);
-            next_v[i] += step * inverse_masses[i] / ratios[i] * force;
-        }
-    }
-
-    // In the layers the slope is only part of the flux, see computeLayerCells
-    for (int i = first; i <= last && simulation->has_layers; i++) {
-        const bool is_in_row = grid_row > simulation->first_row && grid_row <= simulation->first_row + n;
-        const int part = i <= simulation->first_column ? 0 : i <= simulation->first_column + n ? 1 : 2;
-        if (is_in_row && part == 1) {
-            i = simulation->first_column + n;
+        const double phase = frequency * time, last_growing_phase = 2.0 * M_PI * BEAM_START_PERIODS;
+        const double growing_phase = fmin(phase, last_growing_phase), growth = growing_phase / last_growing_phase, envelope = growth * growth * (3.0 - 2.0 * growth);
+        if (!simulation->is_integrated) {
+            beam_factors[i][0] = (Real)(envelope * cos(phase));
+            beam_factors[i][1] = (Real)(envelope * sin(phase));
             continue;
         }
-        const AbsorbingLayer* layer = &simulation->layers[!is_in_row ? (grid_row <= simulation->first_row ? EDGE_BOTTOM : EDGE_TOP) : part == 0 ? EDGE_LEFT : EDGE_RIGHT];
-        const Real left_open = is_in_row ? (i == 1 && !simulation->is_periodic[0] ? (Real)0 : layer->across[grid_row]) : layer->along[i];
-        const Real right_open = is_in_row ? (i == simulation->columns && !simulation->is_periodic[0] ? (Real)0 : layer->across[grid_row]) : layer->along[i + 1];
-        const Real bottom_open = is_in_row ? layer->along[grid_row] : grid_row == 1 ? (Real)0 : layer->across[i];
-        const Real top_open = is_in_row ? layer->along[grid_row + 1] : grid_row == rows ? (Real)0 : layer->across[i];
-        const Real factor = layer->factors[is_in_row ? grid_row : i];
-        Real slopes[4] = {left[i], left[i + 1], bottom[i], top[i]};
-        if (is_in_row && i == simulation->first_column + n + 1) slopes[0] -= simulation->edge_slopes[EDGE_RIGHT][grid_row - simulation->first_row - 1];
-        if (is_in_row && i == simulation->first_column) slopes[1] -= simulation->edge_slopes[EDGE_LEFT][grid_row - simulation->first_row - 1];
-        if (part == 1 && grid_row == simulation->first_row + n + 1) slopes[2] -= simulation->edge_slopes[EDGE_TOP][i - simulation->first_column - 1];
-        if (part == 1 && grid_row == simulation->first_row) slopes[3] -= simulation->edge_slopes[EDGE_BOTTOM][i - simulation->first_column - 1];
-        const Real left_flux = left_open * slopes[0], bottom_flux = bottom_open * slopes[2];
-        next_v[i] += step * factor * ((right_open * slopes[1] - left_flux) + (top_open * slopes[3] - bottom_flux));
-        const Real absorption = simulation->column_absorptions[i], face_absorption = simulation->column_face_absorptions[i];
-        const Real row_absorption = simulation->row_absorptions[grid_row], row_face_absorption = simulation->row_face_absorptions[grid_row];
-        Real* results[2];
-        for (int field = 0; field < 2; field++) {
-            results[field] = stage == context->stage_count - 1 ? context->result.layer_fluxes[field] + layerRowOffset(simulation, grid_row) + i + (is_in_row && part == 2 ? rightLayerShift(simulation) : 0)
-                : layerInputRow(context, stage + 1, field, row, part, i);
-        }
-        *results[0] += step * (row_absorption - face_absorption) * left_flux;
-        *results[1] += step * (absorption - row_face_absorption) * bottom_flux;
-        // The face after the last cell is the first one
-        if (simulation->is_periodic[0] && i == columns && first == 1) *(results[0] + 1) = *(results[0] + 1 - columns);
+        // By parts, with the derivatives of the envelope. Then it only oscillates
+        const double c = cos(growing_phase), s = sin(growing_phase);
+        const double first = 6.0 * growth * (1.0 - growth) / last_growing_phase, second = 6.0 * (1.0 - 2.0 * growth) / (last_growing_phase * last_growing_phase);
+        const double second_at_start = 6.0 / (last_growing_phase * last_growing_phase), third = -2.0 * second_at_start / last_growing_phase;
+        beam_factors[i][0] = (Real)((envelope * s + first * c - second * s - third * c + third + sin(phase) - s) / frequency);
+        beam_factors[i][1] = (Real)((-envelope * c + first * s + second * c - third * s - second_at_start - cos(phase) + c) / frequency);
     }
 }
 
-// What the charges leave during a pass, in the rows of a thread. The first and the last ones also do the rows out of the grid
-static void storeTrail(const StepContext* context) {
-    Simulation* simulation = (Simulation*)context->simulation;
-    const int columns = simulation->columns, rows = simulation->rows;
-    const int first_row = context->first_row == 1 ? 0 : context->first_row, last_row = context->last_row == rows ? rows + 1 : context->last_row;
-    for (int row = first_row; row <= last_row; row++) {
-        int first = columns + 1, last = 0;
-        findCurrents(simulation, context->charge_moments, 3 * context->stage_count / 4, row, &first, &last);
-        if (first > last) continue;
-        first = first > 1 ? first : 1;
-        last = last < columns ? last : columns;
-        const size_t row_start = (size_t)row * simulation->stride;
-        for (int step = 0; step < context->stage_count / 4; step++) {
-            addCurrents(simulation, context->charge_moments + 3 * step, context->step_weights, 3, row, first - 1, last + 1, simulation->trail[0] + row_start, simulation->trail[1] + row_start);
-        }
-        if (simulation->trail_row_ends[row] == 0 || first < simulation->trail_row_starts[row]) simulation->trail_row_starts[row] = first;
-        if (last > simulation->trail_row_ends[row]) simulation->trail_row_ends[row] = last;
-    }
-}
-
-// Adds what moving lenses drag to some cells of a row, that have the rest already
-static inline __attribute__((always_inline)) void addDrag(const StepContext* context, int stage, int row, int first_column, int last_column, const Real* __restrict start_v, Real* __restrict next_v) {
-    const Simulation* simulation = context->simulation;
-    const int rows = simulation->rows, grid_row = row < 1 ? row + rows : row > rows ? row - rows : row;
-    if (simulation->drag_row_ends[grid_row] == 0) return;
-    const int first = first_column > simulation->drag_row_starts[grid_row] ? first_column : simulation->drag_row_starts[grid_row];
-    const int last = last_column < simulation->drag_row_ends[grid_row] ? last_column : simulation->drag_row_ends[grid_row];
-    const Real *u = stageInputRow(context, stage, 0, row), *below = stageInputRow(context, stage, 0, row - 1), *above = stageInputRow(context, stage, 0, row + 1);
-    const Real *v = stageInputRow(context, stage, 1, row), *v_below = stageInputRow(context, stage, 1, row - 1), *v_above = stageInputRow(context, stage, 1, row + 1);
-    const size_t row_start = (size_t)grid_row * simulation->stride, stride = simulation->stride;
-    const Real *left = simulation->drag_fluxes[0] + row_start, *bottom = simulation->drag_fluxes[1] + row_start, *top = bottom + stride;
-    const Real *xx = simulation->drag_corners[0] + row_start, *xy = simulation->drag_corners[1] + row_start, *yy = simulation->drag_corners[2] + row_start;
-    const Real *xx_above = xx + stride, *xy_above = xy + stride, *yy_above = yy + stride;
-    const Real *ratios = simulation->drag_ratios + row_start, *inverse_masses = simulation->drag_inverse_masses + row_start;
-    const Real step = context->steps[stage];
-#pragma GCC ivdep
-    for (int i = first; i <= last; i++) {
-        // Slopes in the four corners, of the two pairs of cells in each direction
-        const Real right = u[i + 1] - u[i], left_side = u[i] - u[i - 1], up = above[i] - u[i], down = u[i] - below[i];
-        const Real x0 = left_side + (below[i] - below[i - 1]), y0 = down + (u[i - 1] - below[i - 1]);
-        const Real x1 = right + (below[i + 1] - below[i]), y1 = down + (u[i + 1] - below[i + 1]);
-        const Real x2 = left_side + (above[i] - above[i - 1]), y2 = up + (above[i - 1] - u[i - 1]);
-        const Real x3 = right + (above[i + 1] - above[i]), y3 = up + (above[i + 1] - u[i + 1]);
-        Real force = (xx[i] + xy[i]) * x0 + (xy[i] + yy[i]) * y0;
-        force += (xy[i + 1] - xx[i + 1]) * x1 + (yy[i + 1] - xy[i + 1]) * y1;
-        force += (xx_above[i] - xy_above[i]) * x2 + (xy_above[i] - yy_above[i]) * y2;
-        force -= (xx_above[i + 1] + xy_above[i + 1]) * x3 + (xy_above[i + 1] + yy_above[i + 1]) * y3;
-        force += (left[i] * v[i - 1] - left[i + 1] * v[i + 1]) + (bottom[i] * v_below[i] - top[i] * v_above[i]);
-        next_v[i] = start_v[i] + (ratios[i] * (next_v[i] - start_v[i]) + step * inverse_masses[i] * force);
-    }
-}
-
-static inline __attribute__((always_inline)) void computeStageRow(const StepContext* context, int stage, int row, int first_column, int last_column) {
-    const Simulation* simulation = context->simulation;
-    const int columns = simulation->columns, rows = simulation->rows;
-    const Real step = context->steps[stage], step_damping = context->step_dampings[stage];
-
-    // All of these are indexed by the column, starting at 1
-    const Real* u = stageInputRow(context, stage, 0, row);
-    const Real* v = stageInputRow(context, stage, 1, row);
-    const Real* below = stageInputRow(context, stage, 0, row - 1);
-    const Real* above = stageInputRow(context, stage, 0, row + 1);
-
-    const int grid_row = row < 1 ? row + rows : row > rows ? row - rows : row;
-    const int first_cell = grid_row * simulation->stride;
-    const int last_stage = context->stage_count - 1, first_stage_of_step = stage / 4 * 4;
-    const Real* __restrict start_u = stageInputRow(context, first_stage_of_step, 0, row);
-    const Real* __restrict start_v = stageInputRow(context, first_stage_of_step, 1, row);
-    Real* result_u = context->result.displacement + first_cell;
-    Real* result_v = context->result.velocity + first_cell;
-    // The input of the next stage or, in the last one, the result
-    Real* __restrict next_u = stage < last_stage ? stageInputRow(context, stage + 1, 0, row) : context->uses_result_rows ? context->result_rows : result_u;
-    Real* __restrict next_v = stage < last_stage ? stageInputRow(context, stage + 1, 1, row) : context->uses_result_rows ? context->result_rows + simulation->row_buffer_stride : result_v;
-
-    // What the previous block computed in this row, that has been reused since then
-    const bool has_previous_block = first_column > 1;
-    const bool has_next_block = last_column < columns;
-    Real* input_edges = context->block_edges + row * BLOCK_EDGE_STRIDE + stage * (2 + LAYER_FIELDS) * BLOCK_EDGE_INPUTS;
-    // The side layers are always complete in one block, only the rows of the other ones are divided
-    const bool is_layer_row = grid_row <= simulation->first_row || grid_row > simulation->first_row + simulation->cells_per_side;
-    if (has_previous_block && stage < last_stage) {
-        for (int i = 0; i < BLOCK_EDGE_INPUTS; i++) {
-            next_u[first_column - BLOCK_EDGE_INPUTS + i] = input_edges[i];
-            next_v[first_column - BLOCK_EDGE_INPUTS + i] = input_edges[BLOCK_EDGE_INPUTS + i];
-        }
-        for (int field = 0; field < LAYER_FIELDS && is_layer_row; field++) {
-            memcpy(layerInputRow(context, stage + 1, field, row, 0, first_column - BLOCK_EDGE_INPUTS), input_edges + (2 + field) * BLOCK_EDGE_INPUTS, BLOCK_EDGE_INPUTS * sizeof(Real));
-        }
-    }
-
-    if (simulation->has_layers) {
-        const int last_left = simulation->first_column, first_right = simulation->first_column + simulation->cells_per_side + 1;
-        if (first_column <= last_left) computeLayerCells(context, stage, row, 0, first_column, last_left, next_u + first_column, next_v + first_column);
-        if (is_layer_row) {
-            const int first = first_column > last_left ? first_column : last_left + 1, last = last_column < first_right ? last_column : first_right - 1;
-            computeLayerCells(context, stage, row, 1, first, last, next_u + first, next_v + first);
-        }
-        if (last_column >= first_right) {
-            const int first = first_column > first_right ? first_column : first_right;
-            computeLayerCells(context, stage, row, 2, first, last_column, next_u + first, next_v + first);
-        }
-    }
-
-    for (int run = simulation->row_first_run[grid_row]; run < simulation->row_end_run[grid_row]; run++) {
-        const Real step_coefficient = step * simulation->regular_runs[run].coefficient;
-        const int run_start = simulation->regular_runs[run].first_cell - first_cell;
-        const int run_end = run_start + simulation->regular_runs[run].cell_count;
-        const int first = run_start > first_column ? run_start : first_column;
-        const int last = run_end < last_column + 1 ? run_end : last_column + 1;
-        // Type is a vector or a single number. The first stage starts from its own input,
-        // so it reads less.
-        #define REGULAR_CELLS(Type, start_u, start_v)                                                                                       \
-            {                                                                                                                               \
-                const Type center_u = *(const Type*)(u + i), center_v = *(const Type*)(v + i);                                              \
-                const Type neighbors = *(const Type*)(u + i - 1) + *(const Type*)(u + i + 1) + *(const Type*)(below + i) + *(const Type*)(above + i); \
-                *(Type*)(next_u + i) = start_u + step * center_v;                                                                           \
-                *(Type*)(next_v + i) = start_v + (step_coefficient * (neighbors - (Real)4 * center_u) - step_damping * center_v);           \
-            }
-        // The last cells of a run are done with a whole vector too, that repeats some of
-        // the previous ones. Most of the runs of small grids are short.
-        #define REGULAR_RUN(start_u_vector, start_v_vector, start_u_cell, start_v_cell)      \
-            if (last - first >= VECTOR_CELLS) {                                              \
-                int i = first;                                                               \
-                for (; i < last - VECTOR_CELLS; i += VECTOR_CELLS) REGULAR_CELLS(RealVector, start_u_vector, start_v_vector) \
-                i = last - VECTOR_CELLS;                                                     \
-                REGULAR_CELLS(RealVector, start_u_vector, start_v_vector)                    \
-            } else {                                                                         \
-                for (int i = first; i < last; i++) REGULAR_CELLS(Real, start_u_cell, start_v_cell) \
-            }
-        if (stage % 4 == 0) {
-            REGULAR_RUN(center_u, center_v, center_u, center_v)
-        } else {
-            REGULAR_RUN(*(const RealVector*)(start_u + i), *(const RealVector*)(start_v + i), start_u[i], start_v[i])
-        }
-        #undef REGULAR_RUN
-        #undef REGULAR_CELLS
-    }
-    for (int j = simulation->row_first_irregular[grid_row]; j < simulation->row_end_irregular[grid_row]; j++) {
-        const IrregularCell* irregular = &simulation->irregular_cells[j];
-        const int i = irregular->cell - first_cell;
-        if (i < first_column) continue;
-        if (i > last_column) break;
-        const Real* coefficients = irregular->neighbor_coefficients;
-        Real acceleration = coefficients[EDGE_LEFT] * u[i - 1] + coefficients[EDGE_RIGHT] * u[i + 1]
-            + coefficients[EDGE_BOTTOM] * below[i] + coefficients[EDGE_TOP] * above[i]
-            - irregular->diagonal * u[i] - irregular->damping * v[i];
-        if (simulation->has_slope_jumps) {
-            const Real* corners = irregular->corner_coefficients;
-            acceleration += corners[0] * below[i - 1] + corners[1] * below[i + 1] + corners[2] * above[i - 1] + corners[3] * above[i + 1];
-        }
-        for (int k = 0; k < irregular->source_count; k++) {
-            const BoundarySource* source = &simulation->sources[irregular->first_source + k];
-            acceleration += source->coefficient * context->boundary_values[stage][source->boundary_condition];
-        }
-        // Moving walls are only in the right place at wall_time. Before it and after it their value is not there
-        // yet, or not any more
-        if (simulation->preparation) acceleration += irregular->wall_push * context->wall_times[stage];
-        next_u[i] = start_u[i] + step * v[i];
-        next_v[i] = start_v[i] + step * acceleration;
-    }
-    // The beams add their acceleration after the rest. Their values are zero in the solid
-    for (int run = simulation->row_first_beam_run ? simulation->row_first_beam_run[grid_row] : 0; simulation->row_first_beam_run && run < simulation->row_first_beam_run[grid_row + 1]; run++) {
-        const BeamRun* beam = &simulation->beam_runs[run];
-        const int run_start = beam->first_cell - first_cell, run_end = run_start + beam->cell_count;
-        const int first = run_start > first_column ? run_start : first_column;
-        const int last = run_end < last_column + 1 ? run_end : last_column + 1;
-        const Real* values = simulation->beam_values + beam->first_value;
-        const Real cosine = context->beam_factors[stage][beam->pulse][0], sine = context->beam_factors[stage][beam->pulse][1];
-        for (int i = first; i < last; i++) {
-            const Real acceleration = cosine * values[2 * (i - run_start)] + sine * values[2 * (i - run_start) + 1];
-            next_v[i] += step * acceleration;
-        }
-    }
-
-    if (simulation->trail[0]) addCharges(context, stage, row, first_column, last_column, next_v);
-    if (simulation->drag_ratios) addDrag(context, stage, row, first_column, last_column, start_v, next_v);
-
-    if (simulation->is_periodic[0]) {
-        next_u[0] = next_u[columns];
-        next_u[columns + 1] = next_u[1];
-        if (simulation->drag_ratios) {
-            next_v[0] = next_v[columns];
-            next_v[columns + 1] = next_v[1];
-        }
-    }
-    if (stage < last_stage) {
-        for (int i = 0; has_next_block && i < BLOCK_EDGE_INPUTS; i++) {
-            input_edges[i] = next_u[last_column + 1 - BLOCK_EDGE_INPUTS + i];
-            input_edges[BLOCK_EDGE_INPUTS + i] = next_v[last_column + 1 - BLOCK_EDGE_INPUTS + i];
-        }
-        for (int field = 0; field < LAYER_FIELDS && is_layer_row && has_next_block; field++) {
-            memcpy(input_edges + (2 + field) * BLOCK_EDGE_INPUTS, layerInputRow(context, stage + 1, field, row, 0, last_column + 1 - BLOCK_EDGE_INPUTS), BLOCK_EDGE_INPUTS * sizeof(Real));
-        }
-        return;
-    }
-    if (!context->uses_result_rows) return;
-    if (simulation->is_periodic[0]) {
-        result_u[0] = next_u[0];
-        result_u[columns + 1] = next_u[columns + 1];
-        if (simulation->drag_ratios) {
-            result_v[0] = next_v[0];
-            result_v[columns + 1] = next_v[columns + 1];
-        }
-    }
-    for (int run = simulation->row_first_fluid_run[grid_row]; run < simulation->row_end_fluid_run[grid_row]; run++) {
-        const int run_start = simulation->fluid_runs[run].first_cell - first_cell;
-        const int run_end = run_start + simulation->fluid_runs[run].cell_count;
-        const int first = run_start > first_column ? run_start : first_column;
-        const int last = run_end < last_column + 1 ? run_end : last_column + 1;
-        for (int field = 0; field < 2; field++) {
-            const Real* source = field == 0 ? next_u : next_v;
-            Real* destination = field == 0 ? result_u : result_v;
-            int i = first;
-            if (!context->is_streaming) {
-                if (first < last) memcpy(destination + first, source + first, (last - first) * sizeof(Real));
-                continue;
-            }
-            for (; i < last && (uintptr_t)(destination + i) % 16 != 0; i++) destination[i] = source[i];
-            const int count = 16 / sizeof(Real);
-            for (; i + count <= last; i += count) _mm_stream_si128((__m128i*)(destination + i), _mm_loadu_si128((const __m128i*)(source + i)));
-            for (; i < last; i++) destination[i] = source[i];
-        }
-    }
-}
-
-// The same code compiled for different processors. Without fused multiply-add,
-// which rounds in a different way, so the results are identical.
-typedef void ComputeStageRowFunction(const StepContext* context, int stage, int row, int first_column, int last_column);
-
-static void computeStageRowSse2(const StepContext* context, int stage, int row, int first_column, int last_column) {
-    computeStageRow(context, stage, row, first_column, last_column);
-}
-
-__attribute__((target("avx2"))) static void computeStageRowAvx2(const StepContext* context, int stage, int row, int first_column, int last_column) {
-    computeStageRow(context, stage, row, first_column, last_column);
-}
-
-static void advanceTask(ThreadPool* pool, int thread_index, int thread_count, void* data) {
-    AdvanceTask* task = (AdvanceTask*)data;
-    Simulation* simulation = task->simulation;
-    const double time_step = task->time_step;
-    struct timespec start_time;
-    clock_gettime(CLOCK_MONOTONIC, &start_time);
-
-    const int first_row = task->band_starts[thread_index], last_row = task->band_starts[thread_index + 1] - 1;
-
-    // Every thread has its own context, and all of them swap the fields in the same way
-    StepContext context;
-    context.simulation = simulation;
-    context.is_streaming = task->is_streaming;
-    context.start = simulation->fields;
-    context.result = simulation->next_fields;
-    context.is_in_place = simulation->updates_in_place;
-    context.thread_index = thread_index;
-    context.thread_count = thread_count;
-    context.first_row = first_row;
-    context.last_row = last_row;
-    context.band_edge_side = 0;
-    if (context.is_in_place) {
-        // The layers go on having two
-        context.result.displacement = context.start.displacement;
-        context.result.velocity = context.start.velocity;
-        // The fields may have changed since the last call
-        storeBandEdges(&context, 0);
-        threadPoolBarrier(pool);
-    }
-    {
-        const size_t rows_size = BUFFERED_STAGES * 2 * START_RING_ROWS * simulation->row_buffer_stride;
-        const double step_fractions[4] = {1.0 / 4.0, 1.0 / 3.0, 1.0 / 2.0, 1.0};
-        for (int stage = 0; stage < MAX_STAGES; stage++) {
-            context.steps[stage] = step_fractions[stage % 4] * time_step;
-            context.step_dampings[stage] = context.steps[stage] * (Real)simulation->damping;
-            context.ring_row_masks[stage] = (stage % 4 == 0 ? START_RING_ROWS : RING_ROWS) - 1;
-            for (int field = 0; field < 2 && stage > 0; field++) {
-                context.ring_rows[stage][field] = simulation->thread_rows + thread_index * rows_size + ((stage - 1) * 2 + field) * START_RING_ROWS * simulation->row_buffer_stride;
-            }
-            for (int field = 0; field < LAYER_FIELDS && stage > 0 && simulation->has_layers; field++) {
-                const size_t rows_before = (size_t)(thread_index * BUFFERED_STAGES + stage - 1) * LAYER_FIELDS + field;
-                context.ring_rows[stage][2 + field] = simulation->layer_rows + rows_before * START_RING_ROWS * simulation->row_buffer_stride;
-            }
-        }
-        context.result_rows = simulation->result_rows + thread_index * 2 * simulation->row_buffer_stride;
-        context.block_edges = simulation->block_edges + (size_t)(2 * thread_index + 1) * MAX_STAGES * BLOCK_EDGE_STRIDE;
-    }
-    const int columns = simulation->columns, rows = simulation->rows;
-    int block_count = 1;
-    if (!simulation->is_periodic[0]) {
-        const int columns_per_block = simulation->columns_per_block > MIN_BLOCK_COLUMNS ? simulation->columns_per_block : MIN_BLOCK_COLUMNS;
-        block_count = columns > columns_per_block ? (columns + columns_per_block / 2) / columns_per_block : 1;
-    }
-    ComputeStageRowFunction* const compute_stage_row = simulation->uses_avx2 ? computeStageRowAvx2 : computeStageRowSse2;
-    double time = simulation->time;
-    Real *const charge_values = simulation->charge_values + thread_index * (simulation->charge_value_count + CHARGE_ROWS * simulation->row_buffer_stride), *next_charge_value = charge_values;
-    context.charge_moments = simulation->charge_moments + (size_t)thread_index * simulation->charge_count * CHARGE_MOMENTS;
-    context.charge_rows = charge_values + simulation->charge_value_count;
-
-    for (int step = 0, pass = 0;; pass++) {
-        const int steps_left = task->max_step_count - step;
-        const int pass_steps = steps_left < simulation->steps_per_pass ? steps_left : simulation->steps_per_pass;
-        const int stage_count = 4 * pass_steps;
-        context.stage_count = stage_count;
-        context.uses_result_rows = context.is_streaming || (context.is_in_place && pass_steps == 1);
-        step += pass_steps;
-        for (int pass_step = 0; pass_step < pass_steps; pass_step++) {
-            simulationStageValues(simulation, time, time_step, &context.boundary_values[4 * pass_step], &context.beam_factors[4 * pass_step]);
-            // The density of a charge is the product of a function of the column and another one of the row
-            for (int i = 0; i < CHARGE_MOMENTS / 2 * simulation->charge_count; i++) {
-                const Charge* charge = &simulation->charges[i / 3];
-                const int moment = i % 3;
-                const Placement placement = motionPlacement(&charge->motion, charge->center, time + 0.5 * moment * time_step);
-                const Vector2 position = placementPoint(&placement, charge->position), velocity = placementVelocity(&placement, charge->position);
-                // Where a cell has its center in its index
-                double column = (position.x + 1.0) / simulation->cell_size + 0.5, row = (position.y + 1.0) / simulation->cell_size + 0.5;
-                const int n = simulation->cells_per_side;
-                if (simulation->is_periodic[0]) column -= n * floor((column - 0.5) / n);
-                if (simulation->is_periodic[1]) row -= n * floor((row - 0.5) / n);
-                // Also far away they fit in an int
-                column = fmin(fmax(column, -1e8), 1e8) + simulation->first_column;
-                row = fmin(fmax(row, -1e8), 1e8) + simulation->first_row;
-                const double radius = charge->radius / simulation->cell_size;
-                const int reach = (int)ceil(CHARGE_REACH * radius);
-                ChargeMoment* result = &context.charge_moments[CHARGE_MOMENTS * (i / 3) + 3 * pass_step + moment];
-                result->first_column = (int)floor(column) - reach;
-                result->first_row = (int)floor(row) - reach;
-                result->count = 2 * reach + 3;
-                const double factor = chargePresence(simulation, position) * charge->charge / (M_PI * charge->radius * charge->radius * sqrt(simulation->regular_coefficient));
-                result->push = {(Real)(factor * velocity.y), (Real)(-factor * velocity.x)};
-                if (i == 0 && pass_step == 0) next_charge_value = charge_values;
-                Real* const tables[4] = {next_charge_value, next_charge_value + result->count, next_charge_value + 2 * result->count, next_charge_value + 3 * result->count};
-                next_charge_value += 4 * result->count;
-                for (int k = 0; k < result->count; k++) {
-                    const double distances[4] = {result->first_column + k - column, result->first_column + k - 0.5 - column, result->first_row + k - row, result->first_row + k - 0.5 - row};
-                    for (int table = 0; table < 4; table++) tables[table][k] = (Real)exp(-distances[table] * distances[table] / (radius * radius));
-                }
-                result->column_centers = tables[0];
-                result->column_faces = tables[1];
-                result->row_centers = tables[2];
-                result->row_faces = tables[3];
-            }
-            for (int stage = 0; stage < 4; stage++) {
-                const double* weights = STAGE_WEIGHTS[stage];
-                context.wall_times[4 * pass_step + stage] = (Real)(time - simulation->wall_time + time_step * (0.5 * weights[1] + weights[2]));
-            }
-            time += time_step;
-        }
-        // What the current of a step has left until each stage, by the parabola of the three moments
-        for (int moment = 0; moment < 3; moment++) {
-            const double until_middle[3] = {5.0 / 24.0, 8.0 / 24.0, -1.0 / 24.0}, until_end[3] = {1.0 / 6.0, 4.0 / 6.0, 1.0 / 6.0};
-            context.step_weights[moment] = time_step * until_end[moment];
-            for (int stage = 0; stage < 4; stage++) context.charge_weights[stage][moment] = time_step * (STAGE_WEIGHTS[stage][1] * until_middle[moment] + STAGE_WEIGHTS[stage][2] * until_end[moment]);
-        }
-
-        for (int block = 0; block < block_count; block++) {
-            const int block_start = 1 + (int)((int64_t)columns * block / block_count), block_end = (int)((int64_t)columns * (block + 1) / block_count);
-            for (int front = first_row - stage_count + 1; front < last_row + stage_count; front++) {
-                for (int stage = 0; stage < stage_count; stage++) {
-                    const int row = front - stage;
-                    const int extra_rows = stage_count - 1 - stage;
-                    if (row < first_row - extra_rows || row > last_row + extra_rows) continue;
-                    if (!simulation->is_periodic[1] && (row < 1 || row > rows)) continue;
-                    compute_stage_row(&context, stage, row, block == 0 ? 1 : block_start - stage, block == block_count - 1 ? columns : block_end - stage);
-                }
-            }
-        }
-        if (context.is_in_place) {
-            context.band_edge_side ^= 1;
-            storeBandEdges(&context, context.band_edge_side);
-        }
-        if (thread_index == 0) {
-            struct timespec now;
-            clock_gettime(CLOCK_MONOTONIC, &now);
-            double seconds = (double)(now.tv_sec - start_time.tv_sec) + (double)(now.tv_nsec - start_time.tv_nsec) * 1e-9;
-            task->step_count = step;
-            task->is_finished[pass % 2] = step >= task->max_step_count || seconds >= task->max_seconds;
-        }
-        if (task->is_streaming) _mm_sfence(); // streamed data has its own order
-        threadPoolBarrier(pool);
-        if (simulation->trail[0]) {
-            storeTrail(&context);
-            threadPoolBarrier(pool);
-        }
-
-        SimulationFields previous_fields = context.start;
-        context.start = context.result;
-        context.result = previous_fields;
-        if (task->is_finished[pass % 2]) break;
-    }
-
-    // The other threads don't read these again
-    if (thread_index != 0) return;
-    if (context.is_in_place) {
-        // Both have the same grid here
-        context.result.displacement = simulation->next_fields.displacement;
-        context.result.velocity = simulation->next_fields.velocity;
-    }
-    simulation->fields = context.start;
-    simulation->next_fields = context.result;
-    simulation->time = time;
-}
-
-struct FoldTrailTask {
-    Simulation* simulation;
-    int next_row[2];
-};
-
-// Only the slope of the displacement plus the trail matters, so the slope of any function can go from one to the other. This
-// takes what the displacement has over a limit, and then none of them grows forever nor loses precision. The trail only gets
-// something where that changes. Not next to a wall with a fixed value, nor in the layers, where the displacement itself matters
-static void foldTrailTask(ThreadPool* pool, int, int, void* data) {
-    FoldTrailTask* task = (FoldTrailTask*)data;
-    Simulation* simulation = task->simulation;
-    const int columns = simulation->columns, rows = simulation->rows, stride = simulation->stride;
-    const Real limit = simulation->max_displacement;
-    Real* u = simulation->fields.displacement;
-    const uint8_t* is_kept = simulation->displacement_is_kept;
-    auto excess = [&](size_t cell) { return is_kept[cell] ? (Real)0 : u[cell] > limit ? u[cell] - limit : u[cell] < -limit ? u[cell] + limit : (Real)0; };
-    int first_row, last_row;
-    while (threadPoolNextItems(&task->next_row[0], rows + 2, 16, &first_row, &last_row)) {
-        for (int row = first_row; row < last_row; row++) {
-            // The rows and columns out of the grid are the ones of the other side if it is periodic
-            const int wrapped_row = !simulation->is_periodic[1] ? row : row == 0 ? rows : row == rows + 1 ? 1 : row;
-            const int lower_row = simulation->is_periodic[1] && wrapped_row == 1 ? rows : wrapped_row - 1;
-            Real *left = simulation->trail[0] + (size_t)row * stride, *bottom = simulation->trail[1] + (size_t)row * stride;
-            int first = columns + 1, last = 0;
-            for (int i = 1; i <= columns && lower_row >= 0; i++) {
-                const size_t cell = (size_t)wrapped_row * stride + i, below = (size_t)lower_row * stride + i;
-                const Real own = excess(cell), below_excess = excess(below), left_excess = excess(i == 1 && simulation->is_periodic[0] ? cell + columns - 1 : cell - 1);
-                if (own == below_excess && own == left_excess) continue;
-                bottom[i] += own - below_excess;
-                left[i] += own - left_excess;
-                first = first < i ? first : i;
-                last = i;
-            }
-            if (simulation->is_periodic[0]) {
-                left[columns + 1] = left[1];
-                bottom[columns + 1] = bottom[1];
-                left[0] = left[columns];
-                bottom[0] = bottom[columns];
-                if (first == 1 || last == columns) first = 1, last = columns;
-            }
-            simulation->fold_row_starts[row] = first;
-            simulation->fold_row_ends[row] = last;
-        }
-    }
-    threadPoolBarrier(pool);
-    while (threadPoolNextItems(&task->next_row[1], rows, 16, &first_row, &last_row)) {
-        for (int row = first_row + 1; row <= last_row; row++) {
-            for (size_t cell = (size_t)row * stride + 1; cell <= (size_t)row * stride + columns; cell++) u[cell] -= excess(cell);
-            // The cells around those faces
-            for (int face_row = row - 1; face_row <= row + 1; face_row++) {
-                if (simulation->fold_row_ends[face_row] == 0) continue;
-                const int start = simulation->fold_row_starts[face_row] - 1, end = simulation->fold_row_ends[face_row] + 1;
-                if (simulation->trail_row_ends[row] == 0 || start < simulation->trail_row_starts[row]) simulation->trail_row_starts[row] = start > 1 ? start : 1;
-                if (end > simulation->trail_row_ends[row]) simulation->trail_row_ends[row] = end < columns ? end : columns;
-            }
+// Adds the currents of the charges in one instant, multiplied by a time, to the left and the lower faces of a row of cells
+template <typename T> static inline __attribute__((always_inline)) void addCurrents(const Simulation* simulation, const ChargeMoment* moments, double duration, int row, int first_column, int last_column,
+                                                                                    T* __restrict left, T* __restrict bottom) {
+    const int n = simulation->cells_per_side;
+    for (int i = 0; i < simulation->charge_count; i++) {
+        const ChargeMoment* charge = &moments[i];
+        const Real push_x = (Real)(duration * charge->push.x), push_y = (Real)(duration * charge->push.y);
+        // With periodic edges it is also at both sides of the domain
+        for (int image = 0; image < 9; image++) {
+            const int columns_away = image % 3 - 1, rows_away = image / 3 - 1;
+            if ((columns_away != 0 && !simulation->is_periodic[0]) || (rows_away != 0 && !simulation->is_periodic[1])) continue;
+            const int start = charge->first_column + columns_away * n, j = row - charge->first_row - rows_away * n;
+            if (j < 0 || j >= charge->count) continue;
+            const int low = first_column > start ? first_column : start, high = last_column < start + charge->count - 1 ? last_column : start + charge->count - 1;
+            const Real factor_x = push_x * charge->row_centers[j], factor_y = push_y * charge->row_faces[j];
+            const Real *__restrict centers = charge->column_centers, *__restrict faces = charge->column_faces;
+            for (int column = low; column <= high; column++) left[column] += (T)(factor_x * faces[column - start]);
+            for (int column = low; column <= high; column++) bottom[column] += (T)(factor_y * centers[column - start]);
         }
     }
 }
@@ -3492,8 +2542,8 @@ static void computeFreeAccelerations(Simulation* simulation, uint64_t shapes, Ve
             const double rate = fieldAt(simulation, v, point);
             Vector2 slope = {(fieldAt(simulation, u, {point.x + 0.5, point.y}) - fieldAt(simulation, u, {point.x - 0.5, point.y})) / cell_size,
                                    (fieldAt(simulation, u, {point.x, point.y + 0.5}) - fieldAt(simulation, u, {point.x, point.y - 0.5})) / cell_size};
-            // Each face of the trail is half a cell before its center
-            if (simulation->trail[0]) slope = {slope.x + fieldAt(simulation, simulation->trail[0], {point.x + 0.5, point.y}) / cell_size, slope.y + fieldAt(simulation, simulation->trail[1], {point.x, point.y + 0.5}) / cell_size};
+            // Each face is half a cell before its center
+            if (simulation->slopes[0]) slope = {slope.x + fieldAt(simulation, simulation->slopes[0], {point.x + 0.5, point.y}) / cell_size, slope.y + fieldAt(simulation, simulation->slopes[1], {point.x, point.y + 0.5}) / cell_size};
             int position[2] = {(int)floor(point.x), (int)floor(point.y)};
             for (int axis = 0; axis < 2; axis++) position[axis] = simulation->is_periodic[axis] ? (position[axis] % n + n) % n : position[axis] < 0 ? 0 : position[axis] >= n ? n - 1 : position[axis];
             const int cell = (position[1] + 1) * cells->stride + position[0] + 1;
@@ -3540,8 +2590,8 @@ static void computeFreeAccelerations(Simulation* simulation, uint64_t shapes, Ve
                         is_valid = false;
                         break;
                     }
-                    const double sign = side % 2 ? 0.5 : -0.5, other_volume = cells->volume[neighbor], trail_slope = simulation->trail[0] ? (double)simulation->trail[side / 2][side == 1 ? own + 1 : side == 3 ? own + simulation->stride : own] : 0.0;
-                    const double difference = ((double)(u[other] - u[own]) + (side % 2 ? trail_slope : -trail_slope)) / cell_size;
+                    const double sign = side % 2 ? 0.5 : -0.5, other_volume = cells->volume[neighbor], face_slope = simulation->slopes[0] ? (double)simulation->slopes[side / 2][side == 1 ? own + 1 : side == 3 ? own + simulation->stride : own] : 0.0;
+                    const double difference = ((double)(u[other] - u[own]) + (side % 2 ? face_slope : -face_slope)) / cell_size;
                     const double other_inverse = cells->stiffness ? other_volume / cells->stiffness[neighbor] : 1.0, face_stiffness = 2.0 / (inverse_stiffness + other_inverse);
                     slopes[side / 2] += sign * difference;
                     density_slopes[side / 2] += sign * (cells->mass[neighbor] / other_volume - cells->mass[cell] / volume) / cell_size;
@@ -3574,7 +2624,7 @@ static void computeFreeAccelerations(Simulation* simulation, uint64_t shapes, Ve
 
 // Takes the moving shapes to where they will be at the middle of the next steps. What is around them is
 // computed again, and the cells that they cover or uncover are put right.
-static void moveShapes(Simulation* simulation, ThreadPool* pool, int thread_count, double time_step) {
+[[maybe_unused]] static void moveShapes(Simulation* simulation, ThreadPool* pool, int thread_count, double time_step) {
     PrepareTask* task = simulation->preparation;
     CutCells* cells = task->cells;
     const Scene* scene = task->scene;
@@ -3665,7 +2715,6 @@ static void moveShapes(Simulation* simulation, ThreadPool* pool, int thread_coun
         }
         // What a covered cell had is not lost: the equations of the cells with a moving wall have already moved it, see growth
         u[cell] = v[cell] = 0;
-        simulation->next_fields.displacement[cell] = simulation->next_fields.velocity[cell] = 0;
     }
     for (int changed = 0; changed < task->changed_cell_count; changed++) {
         const int cell = task->changed_cells[changed], column = cell % stride - 1, row = cell / stride - 1;
@@ -3694,12 +2743,12 @@ static void moveShapes(Simulation* simulation, ThreadPool* pool, int thread_coun
         for (int i = 0; i < 4; i++) {
             uncovered->neighbors[i] = neighbors[i];
             uncovered->fluxes[i] = fmax(fluxes.neighbors[i], 0.0);
-            if (simulation->trail[0]) uncovered->trail_slopes[i] = (i % 2 ? 1.0 : -1.0) * simulation->trail[i / 2][grid_cell + (i == 1 ? 1 : i == 3 ? simulation->stride : 0)];
+            if (simulation->slopes[0]) uncovered->face_slopes[i] = (i % 2 ? 1.0 : -1.0) * simulation->slopes[i / 2][grid_cell + (i == 1 ? 1 : i == 3 ? simulation->stride : 0)];
             sum -= fluxes.neighbors[i] + fluxes.corners[i];
             if (uncovered->fluxes[i] == 0.0) continue;
             if (simulation->has_fluid[neighbors[i]] == just_uncovered) continue;
             sum += uncovered->fluxes[i];
-            uncovered->displacement += uncovered->fluxes[i] * (u[neighbors[i]] + uncovered->trail_slopes[i]);
+            uncovered->displacement += uncovered->fluxes[i] * (u[neighbors[i]] + uncovered->face_slopes[i]);
             uncovered->velocity += uncovered->fluxes[i] * v[neighbors[i]];
         }
         uncovered->flux_sum = fmax(uncovered->flux_sum, 1e-9);
@@ -3726,7 +2775,7 @@ static void moveShapes(Simulation* simulation, ThreadPool* pool, int thread_coun
             for (int j = 0; j < 4; j++) {
                 const double flux = uncovered->fluxes[j];
                 if (flux == 0.0) continue;
-                u_sum += flux * (u[uncovered->neighbors[j]] + uncovered->trail_slopes[j]);
+                u_sum += flux * (u[uncovered->neighbors[j]] + uncovered->face_slopes[j]);
                 v_sum += flux * v[uncovered->neighbors[j]];
                 const double difference = (j % 2 ? 1.0 : -1.0) * (u[uncovered->neighbors[j]] - center_u) / cell_size;
                 const double weight = uncovered->fluxes[j ^ 1] > 0.0 ? 0.5 : 1.0;
@@ -3765,103 +2814,414 @@ static void moveShapes(Simulation* simulation, ThreadPool* pool, int thread_coun
     threadPoolRun(pool, thread_count, pushWallsTask, &push_task);
 }
 
-static int advanceSteps(Simulation* simulation, ThreadPool* pool, int thread_count, double time_step, int max_step_count, double max_seconds) {
+// The main loop is a leapfrog. In each step the wave goes from one instant to the next one with the slopes of the middle, and then
+// the slopes go from there to the middle of the next step with the new wave:
+//
+//     v += time_step * (div(stiffness * slope) / density + sources)      slope += time_step * (grad(v) + p)
+//
+// Each one is written over its previous values, that nothing needs again. Without charges the slopes are the ones of the
+// displacement, and it is enough to have this: u += time_step * v. What is proportional to v has the average of both instants.
+//
+// Reading the memory of big grids is much slower than computing, so a pass over the grid does several steps. The rows of
+// each step go two behind the ones of the previous step, that are still in the cache. The threads can't do that across the limits
+// of their bands. First each one leaves there the rows that need some of its neighbors, two more in each step, and when all of
+// them have finished they do what is left around the first row of their band:
+//
+//     step 3   | . . . . . . A A A . . . . . . |
+//     step 2   | . . . . A A A A A A A . . . . |
+//     step 1   | . . A A A A A A A A A A A . . |
+//     step 0   | A A A A A A A A A A A A A A A |
+
+static const int MIN_BAND_ROWS = 8; // for one step in each pass, and 4 more for each of the others
+
+struct LeapfrogTask {
+    Simulation* simulation;
+    double time_step;
+    int max_step_count;
+    double max_seconds;
+    int steps_per_pass;
+    int band_starts[MAX_THREADS + 1]; // first row of the band of each thread
+    int step_count;                   // result
+    // Of each step of a pass, in its middle
+    double boundary_values[MAX_STEPS_PER_PASS][MAX_BOUNDARY_CONDITIONS];
+    Real beam_factors[MAX_STEPS_PER_PASS][MAX_PULSES][2];
+    // After even and odd passes. Written by thread 0 before the barrier and read by all after
+    // it, when thread 0 may already be in the next pass
+    bool is_finished[2];
+    // Of shiftSlopesTask
+    Real shift;
+    int next_row;
+};
+
+// The density of a charge is the product of a function of the column and another one of the row
+static ChargeMoment* computeChargeMoments(const Simulation* simulation, double time, int slot) {
+    ChargeMoment* const moments = simulation->charge_moments + (size_t)slot * simulation->charge_count;
+    Real* values = simulation->charge_values + (size_t)slot * simulation->charge_value_count;
+    const int n = simulation->cells_per_side;
+    for (int i = 0; i < simulation->charge_count; i++) {
+        const Charge* charge = &simulation->charges[i];
+        const Placement placement = motionPlacement(&charge->motion, charge->center, time);
+        const Vector2 position = placementPoint(&placement, charge->position), velocity = placementVelocity(&placement, charge->position);
+        // Where a cell has its center in its index
+        double column = (position.x + 1.0) / simulation->cell_size + 0.5, row = (position.y + 1.0) / simulation->cell_size + 0.5;
+        if (simulation->is_periodic[0]) column -= n * floor((column - 0.5) / n);
+        if (simulation->is_periodic[1]) row -= n * floor((row - 0.5) / n);
+        // Also far away they fit in an int
+        column = fmin(fmax(column, -1e8), 1e8) + simulation->first_column;
+        row = fmin(fmax(row, -1e8), 1e8) + simulation->first_row;
+        const double radius = charge->radius / simulation->cell_size;
+        const int reach = (int)ceil(CHARGE_REACH * radius);
+        ChargeMoment* result = &moments[i];
+        result->first_column = (int)floor(column) - reach;
+        result->first_row = (int)floor(row) - reach;
+        result->count = 2 * reach + 3;
+        const double factor = chargePresence(simulation, position) * charge->charge / (M_PI * charge->radius * charge->radius * sqrt(simulation->regular_coefficient));
+        result->push = {(Real)(factor * velocity.y), (Real)(-factor * velocity.x)};
+        Real* const tables[4] = {values, values + result->count, values + 2 * result->count, values + 3 * result->count};
+        values += 4 * result->count;
+        for (int k = 0; k < result->count; k++) {
+            const double distances[4] = {result->first_column + k - column, result->first_column + k - 0.5 - column, result->first_row + k - row, result->first_row + k - 0.5 - row};
+            for (int table = 0; table < 4; table++) tables[table][k] = (Real)exp(-distances[table] * distances[table] / (radius * radius));
+        }
+        result->column_centers = tables[0];
+        result->column_faces = tables[1];
+        result->row_centers = tables[2];
+        result->row_faces = tables[3];
+    }
+    return moments;
+}
+
+// A step of some cells of a layer, all of them in the same row and the same part of it. Each cell has what is added to its lower face and
+// to its upper one, and then no row needs the ones of others. What is added has the times of the wave
+static inline __attribute__((always_inline)) void leapfrogLayerCells(const LeapfrogTask* task, Real* thread_rows, int step, int row, int first_column, int last_column, bool uses_slopes) {
+    if (first_column > last_column) return;
+    const Simulation* simulation = task->simulation;
+    const int rows = simulation->rows, n = simulation->cells_per_side, count = last_column - first_column + 1;
+    const size_t stride = simulation->stride, row_start = row * stride + first_column;
+    const size_t below = simulation->is_periodic[1] && row == 1 ? rows * stride + first_column : row_start - stride, above = simulation->is_periodic[1] && row == rows ? stride + first_column : row_start + stride;
+    const bool is_in_domain = row > simulation->first_row && row <= simulation->first_row + n, is_left = first_column <= simulation->first_column;
+    const AbsorbingLayer* layer = &simulation->layers[!is_in_domain ? (row <= simulation->first_row ? EDGE_BOTTOM : EDGE_TOP) : is_left ? EDGE_LEFT : EDGE_RIGHT];
+    const Real time_step = (Real)task->time_step, half_step = (Real)(0.5 * task->time_step);
+    const Real *__restrict u = simulation->fields.displacement + row_start;
+    Real* __restrict v = simulation->fields.velocity + row_start;
+    Real* added[LAYER_FIELDS];
+    for (int field = 0; field < LAYER_FIELDS; field++) added[field] = simulation->fields.layer_fluxes[field] + layerRowOffset(simulation, row) + first_column + (is_in_domain && !is_left ? rightLayerShift(simulation) : 0);
+
+    // Slopes across the left faces, one more than cells, the lower ones and the upper ones
+    const size_t row_stride = threadRowStride(simulation);
+    Real *__restrict left_slopes = thread_rows, *__restrict bottom_slopes = thread_rows + row_stride, *__restrict top_slopes = thread_rows + 2 * row_stride;
+    if (uses_slopes) {
+        memcpy(left_slopes, simulation->slopes[0] + row_start, (count + 1) * sizeof(Real));
+        memcpy(bottom_slopes, simulation->slopes[1] + row_start, count * sizeof(Real));
+        memcpy(top_slopes, simulation->slopes[1] + above, count * sizeof(Real));
+        // The layers don't see the static field that there is at their edge
+        const int domain_row = row - simulation->first_row - 1;
+        if (is_in_domain && is_left) left_slopes[count] -= simulation->edge_slopes[EDGE_LEFT][domain_row];
+        if (is_in_domain && !is_left) left_slopes[0] -= simulation->edge_slopes[EDGE_RIGHT][domain_row];
+        for (int i = 0; i < n && domain_row == n; i++) bottom_slopes[simulation->first_column + i] -= simulation->edge_slopes[EDGE_TOP][i];
+        for (int i = 0; i < n && domain_row == -1; i++) top_slopes[simulation->first_column + i] -= simulation->edge_slopes[EDGE_BOTTOM][i];
+    } else {
+        const Real *lower = simulation->fields.displacement + below, *upper = simulation->fields.displacement + above;
+        for (int i = 0; i <= count; i++) left_slopes[i] = u[i] - u[i - 1];
+        for (int i = 0; i < count; i++) bottom_slopes[i] = u[i] - lower[i];
+        for (int i = 0; i < count; i++) top_slopes[i] = upper[i] - u[i];
+    }
+
+    // The fluxes across the faces at the left
+    const Real row_absorption = simulation->row_absorptions[row];
+    {
+        const Real* __restrict face_absorptions = simulation->column_face_absorptions + first_column;
+        const Real* __restrict fluxes = is_in_domain ? nullptr : layer->along + first_column;
+        const Real across = layer->across[is_in_domain ? row : 0];
+        Real* __restrict left_added = added[0];
+        for (int i = 0; i <= count; i++) {
+            const Real flux = (is_in_domain ? across : fluxes[i]) * left_slopes[i], previous = left_added[i], half_absorption = half_step * face_absorptions[i];
+            const Real next = ((1 - half_absorption) * previous + time_step * (row_absorption - face_absorptions[i]) * flux) / (1 + half_absorption);
+            left_added[i] = next;
+            left_slopes[i] = flux + (Real)0.5 * (previous + next);
+        }
+        // Nothing comes from the end of the layer
+        if (is_in_domain) left_slopes[is_left ? 0 : count] = left_added[is_left ? 0 : count] = 0;
+    }
+
+    // The walls that oscillate are the same with the difference to their value
+    Real* __restrict wall_sources = thread_rows + 3 * row_stride;
+    memset(wall_sources, 0, count * sizeof(Real));
+    for (int j = 0; j < layer->source_count; j++) {
+        const LayerSource* source = &layer->sources[j];
+        if (is_in_domain && source->position != row) continue;
+        const int first = is_in_domain ? 0 : source->position - first_column, last = is_in_domain ? count - 1 : first;
+        if (first < 0 || last >= count) continue;
+        const Real flux = (Real)(source->coefficient * task->boundary_values[step][source->boundary_condition]);
+        for (int i = first; i <= last; i++) wall_sources[i] += flux;
+    }
+
+    const Real *__restrict absorptions = simulation->column_absorptions + first_column;
+    const Real lower_absorption = simulation->row_face_absorptions[row], upper_absorption = row == rows ? (Real)0 : simulation->row_face_absorptions[row + 1];
+    const Real lower_kept = (1 - half_step * lower_absorption) / (1 + half_step * lower_absorption), lower_step = time_step / (1 + half_step * lower_absorption);
+    const Real upper_kept = (1 - half_step * upper_absorption) / (1 + half_step * upper_absorption), upper_step = time_step / (1 + half_step * upper_absorption);
+    const Real side_bottom = layer->along[is_in_domain ? row : 0], side_top = layer->along[is_in_domain ? row + 1 : 0], side_walls = layer->walls[is_in_domain ? row : 0];
+    const Real side_factor = layer->factors[is_in_domain ? row : 0], side_damping = layer->dampings[is_in_domain ? row : 0];
+    const Real has_bottom = row > 1, has_top = row < rows;
+    const Real *__restrict across = layer->across + (is_in_domain ? 0 : first_column), *__restrict walls = layer->walls + (is_in_domain ? 0 : first_column);
+    const Real *__restrict factors = layer->factors + (is_in_domain ? 0 : first_column), *__restrict dampings = layer->dampings + (is_in_domain ? 0 : first_column);
+    Real *__restrict bottom_added = added[1], *__restrict wall_added = added[2], *__restrict top_added = added[3];
+#pragma GCC ivdep
+    for (int i = 0; i < count; i++) {
+        const Real bottom = (is_in_domain ? side_bottom : has_bottom * across[i]) * bottom_slopes[i], top = (is_in_domain ? side_top : has_top * across[i]) * top_slopes[i];
+        const Real wall = (is_in_domain ? side_walls : walls[i]) * u[i] - wall_sources[i], absorption = absorptions[i];
+        const Real next_bottom = lower_kept * bottom_added[i] + lower_step * (absorption - lower_absorption) * bottom;
+        const Real next_top = upper_kept * top_added[i] + upper_step * (absorption - upper_absorption) * top;
+        const Real next_wall = wall_added[i] + time_step * (absorption + row_absorption) * wall;
+        const Real force = (left_slopes[i + 1] - left_slopes[i]) + (top - bottom) - wall + (Real)0.5 * ((top_added[i] + next_top) - (bottom_added[i] + next_bottom) - (wall_added[i] + next_wall));
+        const Real damping = half_step * (absorption + row_absorption + (is_in_domain ? side_damping : dampings[i]));
+        v[i] = ((1 - damping) * v[i] + time_step * ((is_in_domain ? side_factor : factors[i]) * force - absorption * row_absorption * u[i])) / (1 + damping);
+        bottom_added[i] = next_bottom;
+        top_added[i] = next_top;
+        wall_added[i] = next_wall;
+    }
+}
+
+static inline __attribute__((always_inline)) void leapfrogWaveRow(const LeapfrogTask* task, Real* thread_rows, int step, int row, bool uses_slopes) {
+    const Simulation* simulation = task->simulation;
+    const int columns = simulation->columns, rows = simulation->rows, n = simulation->cells_per_side;
+    if (simulation->is_periodic[1]) row = row < 1 ? row + rows : row > rows ? row - rows : row;
+    const size_t stride = simulation->stride, row_start = row * stride, below = simulation->is_periodic[1] && row == 1 ? rows * stride : row_start - stride, above = simulation->is_periodic[1] && row == rows ? stride : row_start + stride;
+    const Real time_step = (Real)task->time_step, half_step = (Real)(0.5 * task->time_step);
+    Real* __restrict v = simulation->fields.velocity + row_start;
+    const Real *u = simulation->fields.displacement + row_start, *lower = simulation->fields.displacement + below, *upper = simulation->fields.displacement + above;
+    const Real *left = uses_slopes ? simulation->slopes[0] + row_start : nullptr, *bottom = uses_slopes ? simulation->slopes[1] + row_start : nullptr, *top = uses_slopes ? simulation->slopes[1] + above : nullptr;
+    const double half_damping = 0.5 * task->time_step * simulation->damping;
+    const Real kept = (Real)((1.0 - half_damping) / (1.0 + half_damping)), regular_step = (Real)(task->time_step / (1.0 + half_damping));
+    for (int run = simulation->row_first_run[row]; run < simulation->row_end_run[row]; run++) {
+        const RegularRun* regular = &simulation->regular_runs[run];
+        const Real factor = regular_step * regular->coefficient;
+        const int first = (int)(regular->first_cell - row_start), last = first + regular->cell_count - 1;
+        if (uses_slopes) {
+#pragma GCC ivdep
+            for (int i = first; i <= last; i++) v[i] = kept * v[i] + factor * ((left[i + 1] - left[i]) + (top[i] - bottom[i]));
+        } else {
+#pragma GCC ivdep
+            for (int i = first; i <= last; i++) v[i] = kept * v[i] + factor * ((u[i - 1] + u[i + 1]) + (lower[i] + upper[i]) - 4 * u[i]);
+        }
+    }
+    for (int j = simulation->row_first_irregular[row]; j < simulation->row_end_irregular[row]; j++) {
+        const IrregularCell* irregular = &simulation->irregular_cells[j];
+        const int i = (int)(irregular->cell - row_start);
+        const Real *coefficients = irregular->neighbor_coefficients, *corners = irregular->corner_coefficients;
+        Real acceleration;
+        if (uses_slopes) {
+            acceleration = coefficients[EDGE_RIGHT] * left[i + 1] - coefficients[EDGE_LEFT] * left[i] + coefficients[EDGE_TOP] * top[i] - coefficients[EDGE_BOTTOM] * bottom[i] - irregular->wall_coefficient * u[i];
+            if (simulation->has_slope_jumps) {
+                double slopes[4];
+                cornerSlopes(slopes, simulation->slopes[0] + below, left, simulation->slopes[0] + above, bottom, top, i);
+                for (int k = 0; k < 4; k++) acceleration += corners[k] * (Real)slopes[k];
+            }
+        } else {
+            acceleration = coefficients[EDGE_LEFT] * u[i - 1] + coefficients[EDGE_RIGHT] * u[i + 1] + coefficients[EDGE_BOTTOM] * lower[i] + coefficients[EDGE_TOP] * upper[i] - irregular->diagonal * u[i];
+            if (simulation->has_slope_jumps) acceleration += corners[0] * lower[i - 1] + corners[1] * lower[i + 1] + corners[2] * upper[i - 1] + corners[3] * upper[i + 1];
+        }
+        for (int k = 0; k < irregular->source_count; k++) {
+            const BoundarySource* source = &simulation->sources[irregular->first_source + k];
+            acceleration += (Real)(source->coefficient * task->boundary_values[step][source->boundary_condition]);
+        }
+        const Real damping = half_step * irregular->damping;
+        v[i] = ((1 - damping) * v[i] + time_step * acceleration) / (1 + damping);
+    }
+    for (int run = simulation->row_first_beam_run ? simulation->row_first_beam_run[row] : 0; simulation->row_first_beam_run && run < simulation->row_first_beam_run[row + 1]; run++) {
+        const BeamRun* beam = &simulation->beam_runs[run];
+        const Real* __restrict values = simulation->beam_values + beam->first_value;
+        const Real cosine = time_step * task->beam_factors[step][beam->pulse][0], sine = time_step * task->beam_factors[step][beam->pulse][1];
+        Real* __restrict pushed = simulation->fields.velocity + beam->first_cell;
+        for (int k = 0; k < beam->cell_count; k++) pushed[k] += cosine * values[2 * k] + sine * values[2 * k + 1];
+    }
+    if (simulation->has_layers) {
+        const bool is_in_domain = row > simulation->first_row && row <= simulation->first_row + n;
+        leapfrogLayerCells(task, thread_rows, step, row, 1, is_in_domain ? simulation->first_column : columns, uses_slopes);
+        if (is_in_domain) leapfrogLayerCells(task, thread_rows, step, row, simulation->first_column + n + 1, columns, uses_slopes);
+    }
+    // Copies of the cells of the other side
+    if (simulation->is_periodic[0]) v[0] = v[columns], v[columns + 1] = v[1];
+}
+
+// Adds to the slopes of a row what they change in some time, with the wave and the currents in its middle
+static inline __attribute__((always_inline)) void advanceSlopes(const Simulation* simulation, const ChargeMoment* moments, double duration, int row, bool uses_slopes) {
     const int columns = simulation->columns, rows = simulation->rows;
+    if (simulation->is_periodic[1]) row = row < 1 ? row + rows : row > rows ? row - rows : row;
+    const size_t stride = simulation->stride, row_start = row * stride, below = simulation->is_periodic[1] && row == 1 ? rows * stride : row_start - stride;
+    const Real step = (Real)duration;
+    const Real *__restrict v = simulation->fields.velocity + row_start, *__restrict lower_v = simulation->fields.velocity + below;
+    Real* __restrict u = simulation->fields.displacement + row_start;
+    if (!uses_slopes) {
+        if (row > rows) return;
+        for (int i = 1; i <= columns; i++) u[i] += step * v[i];
+        if (simulation->is_periodic[0]) u[0] = u[columns], u[columns + 1] = u[1];
+        return;
+    }
+    Real *__restrict left = simulation->slopes[0] + row_start, *__restrict bottom = simulation->slopes[1] + row_start;
+    for (int i = 1; i <= columns + 1; i++) {
+        left[i] += step * (v[i] - v[i - 1]);
+        bottom[i] += step * (v[i] - lower_v[i]);
+    }
+    addCurrents(simulation, moments, duration, row, 1, columns + 1, left, bottom);
+    if (simulation->is_periodic[0]) left[0] = left[columns], left[columns + 1] = left[1], bottom[0] = bottom[columns], bottom[columns + 1] = bottom[1];
+    if (row > rows) return;
+    // The displacement only matters next to walls with a fixed value and in the layers
+    for (int j = simulation->row_first_irregular[row]; j < simulation->row_end_irregular[row]; j++) {
+        const IrregularCell* irregular = &simulation->irregular_cells[j];
+        if (irregular->wall_coefficient != 0) u[irregular->cell - row_start] += step * v[irregular->cell - row_start];
+    }
+    if (!simulation->has_layers) return;
+    const bool is_in_domain = row > simulation->first_row && row <= simulation->first_row + simulation->cells_per_side;
+    for (int i = 1, last = is_in_domain ? simulation->first_column : columns; i <= last; i++) u[i] += step * v[i];
+    for (int i = simulation->first_column + simulation->cells_per_side + 1; i <= columns && is_in_domain; i++) u[i] += step * v[i];
+}
+
+// The same code compiled for different processors. Without fused multiply-add,
+// which rounds in a different way, so the results are identical.
+typedef void LeapfrogRowFunction(const LeapfrogTask* task, Real* thread_rows, int step, int row, bool is_wave);
+
+static inline __attribute__((always_inline)) void leapfrogRow(const LeapfrogTask* task, Real* thread_rows, int step, int row, bool is_wave) {
+    const Simulation* simulation = task->simulation;
+    const ChargeMoment* moments = simulation->charge_moments + (size_t)step * simulation->charge_count;
+    if (is_wave && simulation->slopes[0]) leapfrogWaveRow(task, thread_rows, step, row, true);
+    else if (is_wave) leapfrogWaveRow(task, thread_rows, step, row, false);
+    else if (simulation->slopes[0]) advanceSlopes(simulation, moments, task->time_step, row, true);
+    else advanceSlopes(simulation, moments, task->time_step, row, false);
+}
+
+static void leapfrogRowSse2(const LeapfrogTask* task, Real* thread_rows, int step, int row, bool is_wave) {
+    leapfrogRow(task, thread_rows, step, row, is_wave);
+}
+
+__attribute__((target("avx2"))) static void leapfrogRowAvx2(const LeapfrogTask* task, Real* thread_rows, int step, int row, bool is_wave) {
+    leapfrogRow(task, thread_rows, step, row, is_wave);
+}
+
+static void leapfrogTask(ThreadPool* pool, int thread_index, int thread_count, void* data) {
+    LeapfrogTask* task = (LeapfrogTask*)data;
+    Simulation* simulation = task->simulation;
+    struct timespec start_time;
+    clock_gettime(CLOCK_MONOTONIC, &start_time);
+    Real* const thread_rows = simulation->thread_rows + (size_t)thread_index * THREAD_ROWS * threadRowStride(simulation);
+    LeapfrogRowFunction* const compute_row = simulation->uses_avx2 ? leapfrogRowAvx2 : leapfrogRowSse2;
+    const int rows = simulation->rows, start = task->band_starts[thread_index], end = task->band_starts[thread_index + 1];
+    const bool has_neighbor_below = thread_index > 0 || simulation->is_periodic[1], has_neighbor_above = thread_index < thread_count - 1 || simulation->is_periodic[1];
+    for (int step_count = 0, pass = 0;; pass++) {
+        const int steps_left = task->max_step_count - step_count, steps = steps_left < task->steps_per_pass ? steps_left : task->steps_per_pass;
+        step_count += steps;
+        for (int step = 0; step < steps && thread_index == 0; step++) {
+            simulationSourceValues(simulation, simulation->time + 0.5 * task->time_step, task->boundary_values[step], task->beam_factors[step]);
+            simulation->time += task->time_step;
+            computeChargeMoments(simulation, simulation->time, step);
+        }
+        threadPoolBarrier(pool);
+        for (int front = start; front < end + 2 * steps + 2; front++) {
+            for (int step = 0; step < steps; step++) {
+                const int row = front - 2 * step;
+                const int first_wave = has_neighbor_below ? start + 2 * step : 1, last_wave = has_neighbor_above ? end - 1 - 2 * step : rows;
+                if (row >= first_wave && row <= last_wave) compute_row(task, thread_rows, step, row, true);
+                const int first_slope = has_neighbor_below ? start + 1 + 2 * step : 1, last_slope = has_neighbor_above ? end - 2 - 2 * step : rows + 1;
+                if (row - 1 >= first_slope && row - 1 <= last_slope) compute_row(task, thread_rows, step, row - 1, false);
+            }
+        }
+        threadPoolBarrier(pool);
+        for (int step = 0; step < steps && has_neighbor_below; step++) {
+            for (int row = start - 2 * step; row < start + 2 * step; row++) compute_row(task, thread_rows, step, row, true);
+            for (int row = start - 1 - 2 * step; row <= start + 2 * step; row++) compute_row(task, thread_rows, step, row, false);
+        }
+        if (thread_index == 0) {
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            const double seconds = (double)(now.tv_sec - start_time.tv_sec) + (double)(now.tv_nsec - start_time.tv_nsec) * 1e-9;
+            task->step_count = step_count;
+            task->is_finished[pass % 2] = step_count >= task->max_step_count || seconds >= task->max_seconds;
+        }
+        threadPoolBarrier(pool);
+        if (task->is_finished[pass % 2]) break;
+    }
+}
+
+static void shiftSlopesTask(ThreadPool*, int, int, void* data) {
+    LeapfrogTask* task = (LeapfrogTask*)data;
+    const Simulation* simulation = task->simulation;
+    int first, last;
+    // With slopes there is one row more of faces
+    while (threadPoolNextItems(&task->next_row, simulation->is_periodic[1] ? simulation->rows : simulation->rows + 1, 16, &first, &last)) {
+        for (int row = first + 1; row <= last; row++) advanceSlopes(simulation, simulation->charge_moments, task->time_step, row, simulation->slopes[0] != nullptr);
+    }
+}
+
+// Takes the slopes to some time after the wave, or before it
+static void setSlopeLead(Simulation* simulation, ThreadPool* pool, int thread_count, double lead) {
+    if (simulation->slope_lead == lead) return;
+    static LeapfrogTask task;
+    task = {};
+    task.simulation = simulation;
+    task.time_step = lead - simulation->slope_lead;
+    computeChargeMoments(simulation, simulation->time + 0.5 * (lead + simulation->slope_lead), 0);
+    for (int row = 0; row <= simulation->rows + 1 && simulation->is_periodic[0]; row++) {
+        Real* v = simulation->fields.velocity + (size_t)row * simulation->stride;
+        v[0] = v[simulation->columns], v[simulation->columns + 1] = v[1];
+    }
+    threadPoolRun(pool, thread_count, shiftSlopesTask, &task);
+    simulation->slope_lead = lead;
+}
+
+void simulationSynchronize(Simulation* simulation, ThreadPool* pool, int thread_count) {
+    setSlopeLead(simulation, pool, thread_count < simulation->max_thread_count ? thread_count : simulation->max_thread_count, 0.0);
+}
+
+int simulationAdvance(Simulation* simulation, ThreadPool* pool, int thread_count, double time_step, int max_step_count, double max_seconds) {
+    const int rows = simulation->rows, columns = simulation->columns;
+    if (thread_count > pool->thread_count) thread_count = pool->thread_count;
+    if (thread_count > simulation->max_thread_count) thread_count = simulation->max_thread_count;
     if (thread_count > rows / MIN_BAND_ROWS) thread_count = rows / MIN_BAND_ROWS;
     if (thread_count < 1) thread_count = 1;
-    AdvanceTask task = {};
+    setSlopeLead(simulation, pool, thread_count, 0.5 * time_step);
+    static LeapfrogTask task;
+    task = {};
     task.simulation = simulation;
     task.time_step = time_step;
-    task.max_step_count = max_step_count;
+    task.max_step_count = max_step_count < 1 ? 1 : max_step_count;
     task.max_seconds = max_seconds;
-    task.is_streaming = !simulation->updates_in_place && columns >= simulation->min_streaming_cells && thread_count >= MIN_STREAMING_THREADS;
 
     // Bands with a similar amount of work. Relative to a regular cell, measured
     {
         const double irregular_cost = 12.0, layer_cost = 4.0, row_cost = 150.0;
-        // Each limit adds the rows that both bands compute, half of them for each one.
-        // This is the average of the stages
-        const double limit_cost = 0.5 * (4 * simulation->steps_per_pass - 1) * (columns + row_cost);
-        double total_work = 0.0, work = 0.0;
+        double total_work = 0.0;
         for (int round = 0; round < 2; round++) {
             // The first one only adds everything
             int band = 1;
-            work = simulation->is_periodic[1] ? limit_cost : 0.0;
+            double work = 0.0;
             task.band_starts[0] = 1;
             for (int row = 1; row <= rows; row++) {
                 if (round == 1 && band < thread_count) {
                     const int min_start = task.band_starts[band - 1] + MIN_BAND_ROWS, max_start = rows + 1 - (thread_count - band) * MIN_BAND_ROWS;
-                    if (row >= max_start || (row >= min_start && work + limit_cost >= total_work * band / thread_count)) {
-                        task.band_starts[band++] = row;
-                        work += 2.0 * limit_cost;
-                    }
+                    if (row >= max_start || (row >= min_start && work >= total_work * band / thread_count)) task.band_starts[band++] = row;
                 }
-                // Solid cells between others take almost as long as them
+                // Solid cells between others take almost as long as them. The slopes are computed in all of them
                 const int first_run = simulation->row_first_fluid_run[row], last_run = simulation->row_end_fluid_run[row] - 1;
-                if (first_run > last_run) continue;
-                const int span = simulation->fluid_runs[last_run].first_cell + simulation->fluid_runs[last_run].cell_count - simulation->fluid_runs[first_run].first_cell;
+                const int span = first_run > last_run ? 0 : simulation->fluid_runs[last_run].first_cell + simulation->fluid_runs[last_run].cell_count - simulation->fluid_runs[first_run].first_cell;
                 const bool is_layer_row = row <= simulation->first_row || row > simulation->first_row + simulation->cells_per_side;
                 work += (layer_cost - 1.0) * (is_layer_row ? columns : columns - simulation->cells_per_side);
-                work += row_cost + span + irregular_cost * (simulation->row_end_irregular[row] - simulation->row_first_irregular[row]);
+                work += row_cost + 0.5 * span + 0.5 * columns + irregular_cost * (simulation->row_end_irregular[row] - simulation->row_first_irregular[row]);
             }
-            if (round == 0) total_work = work + 2.0 * limit_cost * (thread_count - 1) + (simulation->is_periodic[1] ? limit_cost : 0.0);
+            total_work = work;
         }
         task.band_starts[thread_count] = rows + 1;
     }
-
-    // Passes leave these copies in their result, but the first one needs them too
-    if (simulation->is_periodic[0]) {
-        for (int row = 1; row <= rows; row++) {
-            Real* u = simulation->fields.displacement + (size_t)row * simulation->stride;
-            u[0] = u[columns];
-            u[columns + 1] = u[1];
-            Real* v = simulation->fields.velocity + (size_t)row * simulation->stride;
-            if (!simulation->drag_ratios) continue;
-            v[0] = v[columns];
-            v[columns + 1] = v[1];
-        }
+    task.steps_per_pass = simulation->steps_per_pass < MAX_STEPS_PER_PASS ? simulation->steps_per_pass : MAX_STEPS_PER_PASS;
+    for (int band = 0; band < thread_count && (thread_count > 1 || simulation->is_periodic[1]); band++) {
+        const int max_steps = (task.band_starts[band + 1] - task.band_starts[band] - 4) / 4;
+        if (task.steps_per_pass > max_steps) task.steps_per_pass = max_steps;
     }
-    threadPoolRun(pool, thread_count, advanceTask, &task);
+    threadPoolRun(pool, thread_count, leapfrogTask, &task);
+    computeChargeMoments(simulation, simulation->time + 0.5 * simulation->slope_lead, SHOWN_MOMENTS);
     return task.step_count;
 }
 
-int simulationAdvance(Simulation* simulation, ThreadPool* pool, int thread_count, double time_step, int max_step_count, double max_seconds) {
-    if (thread_count > pool->thread_count) thread_count = pool->thread_count;
-    if (thread_count > simulation->max_thread_count) thread_count = simulation->max_thread_count;
-    if (max_step_count < 1) max_step_count = 1;
-    if (!simulation->preparation && !simulation->trail[0]) return advanceSteps(simulation, pool, thread_count, time_step, max_step_count, max_seconds);
-    // If the shapes move once for every two steps, it is the same two when they are not asked for together, so
-    // that the result does not depend on it. The same with the trail
-    struct timespec start, now;
-    clock_gettime(CLOCK_MONOTONIC, &start);
-    PrepareTask* preparation = simulation->preparation;
-    for (int step_count = 0;;) {
-        if (simulation->trail[0] && simulation->steps_until_fold == 0) {
-            FoldTrailTask fold_task = {simulation, {}};
-            threadPoolRun(pool, thread_count, foldTrailTask, &fold_task);
-            simulation->steps_until_fold = STEPS_PER_FOLD;
-            if (preparation) {
-                updateStaticField(simulation, pool, thread_count);
-                includeStaticField(simulation);
-            }
-        }
-        if (preparation && preparation->steps_left == 0) {
-            if (!preparation->is_resting) moveShapes(simulation, pool, thread_count, time_step);
-            preparation->steps_left = preparation->is_resting ? max_step_count - step_count : preparation->steps_per_movement;
-        }
-        int wanted_steps = max_step_count - step_count;
-        if (preparation && preparation->steps_left < wanted_steps) wanted_steps = preparation->steps_left;
-        if (simulation->trail[0] && simulation->steps_until_fold < wanted_steps) wanted_steps = simulation->steps_until_fold;
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        const double seconds_left = max_seconds - ((double)(now.tv_sec - start.tv_sec) + (double)(now.tv_nsec - start.tv_nsec) * 1e-9);
-        const int done_steps = advanceSteps(simulation, pool, thread_count, time_step, wanted_steps, !preparation || preparation->is_resting ? seconds_left : INFINITY);
-        if (preparation) preparation->steps_left -= done_steps;
-        if (simulation->trail[0]) simulation->steps_until_fold -= done_steps;
-        step_count += done_steps;
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        if (step_count == max_step_count || (double)(now.tv_sec - start.tv_sec) + (double)(now.tv_nsec - start.tv_nsec) * 1e-9 >= max_seconds) return step_count;
-    }
-}
+// ---- What can be shown ----
 
 struct WriteVerticesTask {
     const Simulation* simulation;
@@ -3921,23 +3281,63 @@ struct WriteQuantityTask {
     float* electric_field; // if it isn't null only this is written
 };
 
-// The slopes of the trail from each cell of a row to the ones around it, that are added to the differences of the displacement.
-// Without charges they are zeros
-struct TrailRows {
-    const Real *left_below, *left, *left_above, *bottom, *top; // as in addCharges
+// All the slopes of a row of the domain, multiplied by the size of a cell, at the instant of the wave: from the differences of the displacement
+// or from the slopes, with the static field that is only shown. The columns start at 1, and left has one more
+static void readSlopes(const Simulation* simulation, int row, float* left, float* bottom) {
+    const int n = simulation->cells_per_side, rows = simulation->rows, first_column = simulation->first_column;
+    if (simulation->is_periodic[1]) row = row < 1 ? row + n : row > n ? row - n : row;
+    memset(left, 0, (n + 2) * sizeof(float));
+    memset(bottom, 0, (n + 2) * sizeof(float));
+    if (row < 1 || row > rows) return;
+    const size_t stride = simulation->stride, row_start = row * stride + first_column, below = simulation->is_periodic[1] && row == 1 ? rows * stride + first_column : row_start - stride;
+    const Real *v = simulation->fields.velocity + row_start, *lower_v = simulation->fields.velocity + below, lead = (Real)simulation->slope_lead;
+    if (!simulation->slopes[0]) {
+        const Real *u = simulation->fields.displacement + row_start, *lower = simulation->fields.displacement + below;
+        for (int i = 1; i <= n + 1; i++) left[i] = (float)((u[i] - u[i - 1]) - lead * (v[i] - v[i - 1]));
+        for (int i = 0; i <= n + 1; i++) bottom[i] = (float)((u[i] - lower[i]) - lead * (v[i] - lower_v[i]));
+        if (!simulation->is_periodic[0]) return;
+        // Before the first step there are no copies of the other side
+        left[1] = left[n + 1] = (float)((u[1] - u[n]) - lead * (v[1] - v[n]));
+        bottom[0] = bottom[n];
+        bottom[n + 1] = bottom[1];
+        return;
+    }
+    const Real *left_slopes = simulation->slopes[0] + row_start, *bottom_slopes = simulation->slopes[1] + row_start;
+    const Real *static_left = simulation->static_slopes[0] + row_start, *static_bottom = simulation->static_slopes[1] + row_start;
+    for (int i = 1; i <= n + 1; i++) left[i] = (float)(left_slopes[i] + static_left[i] - lead * (v[i] - v[i - 1]));
+    for (int i = 0; i <= n + 1; i++) bottom[i] = (float)(bottom_slopes[i] + static_bottom[i] - lead * (v[i] - lower_v[i]));
+    if (simulation->slope_lead != 0.0) addCurrents(simulation, simulation->charge_moments + (size_t)SHOWN_MOMENTS * simulation->charge_count, -simulation->slope_lead, row, first_column, first_column + n + 1, left - first_column, bottom - first_column);
+}
+
+// The slopes around the cells of a row, that move up with it
+struct ShownSlopes {
+    float* values[3][2];
+    int row; // 0 before the first one
+    const float *left_below, *left, *left_above, *bottom, *top;
 };
 
-static TrailRows trailRows(const Simulation* simulation, Real* const slopes[2], int row) {
-    static const Real zeros[MAX_CELLS_PER_SIDE + 2 * LAYER_CELLS + 2] = {};
-    if (!slopes[0]) return {zeros + 1, zeros + 1, zeros + 1, zeros + 1, zeros + 1};
-    const size_t stride = simulation->stride;
-    const Real *left = slopes[0] + row * stride + simulation->first_column, *bottom = slopes[1] + row * stride + simulation->first_column;
-    return {left - stride, left, left + stride, bottom, bottom + stride};
+static void initializeShownSlopes(ShownSlopes* slopes, const Simulation* simulation, int thread_index) {
+    const size_t stride = threadRowStride(simulation);
+    for (int i = 0; i < 6; i++) slopes->values[i / 2][i % 2] = (float*)(simulation->thread_rows + ((size_t)thread_index * THREAD_ROWS + i) * stride);
+    slopes->row = 0;
+}
+
+static void moveShownSlopes(ShownSlopes* slopes, const Simulation* simulation, int row) {
+    // Row i goes in the values i % 3
+    for (int i = slopes->row == row - 1 && slopes->row > 0 ? row + 1 : row - 1; i <= row + 1; i++) readSlopes(simulation, i, slopes->values[i % 3][0], slopes->values[i % 3][1]);
+    slopes->row = row;
+    slopes->left_below = slopes->values[(row + 2) % 3][0];
+    slopes->left = slopes->values[row % 3][0];
+    slopes->left_above = slopes->values[(row + 1) % 3][0];
+    slopes->bottom = slopes->values[row % 3][1];
+    slopes->top = slopes->values[(row + 1) % 3][1];
 }
 
 static void writeQuantityTask(ThreadPool*, int thread_index, int thread_count, void* data) {
+    ShownSlopes slopes;
     WriteQuantityTask* task = (WriteQuantityTask*)data;
     const Simulation* simulation = task->simulation;
+    initializeShownSlopes(&slopes, simulation, thread_index);
     const int vertices_per_side = task->vertices_per_side, n = simulation->cells_per_side, stride = simulation->stride;
     const int cells_per_vertex = n / vertices_per_side, first_column = simulation->first_column;
     const int first_row = vertices_per_side * thread_index / thread_count, last_row = vertices_per_side * (thread_index + 1) / thread_count;
@@ -3951,7 +3351,7 @@ static void writeQuantityTask(ThreadPool*, int thread_index, int thread_count, v
         memset(counts, 0, vertices_per_side * sizeof(int));
         for (int domain_row = row * cells_per_vertex + 1; domain_row <= (row + 1) * cells_per_vertex; domain_row++) {
             const int grid_row = domain_row + simulation->first_row, first_cell = grid_row * stride + first_column; // the columns start at 1
-            const Real *u = simulation->fields.displacement + first_cell, *wave = simulationWave(simulation) + first_cell;
+            const Real* wave = simulationWave(simulation) + first_cell;
             const bool is_electric = task->quantity == QUANTITY_ELECTRIC_FIELD;
             if (task->quantity == QUANTITY_ENERGY || is_electric) {
                 // Half of the energy of each flux belongs to each of its two cells. What is
@@ -3960,60 +3360,31 @@ static void writeQuantityTask(ThreadPool*, int thread_index, int thread_count, v
                 const Real* v = simulation->fields.velocity + first_cell;
                 const float field_factor = (float)(0.5 / sqrt(simulation->regular_coefficient));
                 const double* mass = simulation->mass + first_cell;
-                const int lower_row = simulation->is_periodic[1] && grid_row == 1 ? n : grid_row - 1;
-                const int upper_row = simulation->is_periodic[1] && grid_row == n ? 1 : grid_row + 1;
-                const Real* below = simulation->fields.displacement + lower_row * stride + first_column;
-                const Real* above = simulation->fields.displacement + upper_row * stride + first_column;
-                const int before_first = simulation->is_periodic[0] ? n : 0, after_last = simulation->is_periodic[0] ? 1 : n + 1;
-                const TrailRows trail = trailRows(simulation, simulation->trail, grid_row), start = trailRows(simulation, simulation->static_slopes, grid_row);
+                moveShownSlopes(&slopes, simulation, grid_row);
+                const float *left = slopes.left, *bottom = slopes.bottom, *top = slopes.top;
                 for (int j = simulation->row_first_run[grid_row]; j < simulation->row_end_run[grid_row]; j++) {
                     const RegularRun* run = &simulation->regular_runs[j];
                     const int first = run->first_cell - first_cell;
                     const float density = (float)mass[first], coefficient = 0.5f * (float)run->coefficient, field_coefficient = field_factor * density * (float)run->coefficient;
                     const int last = first + run->cell_count - 1;
                     for (int i = first; i <= last; i++) {
-                        const float left = (float)(u[i - 1] - u[i] - (trail.left[i] + start.left[i])), right = (float)(u[i + 1] - u[i] + (trail.left[i + 1] + start.left[i + 1]));
-                        const float bottom = (float)(below[i] - u[i] - (trail.bottom[i] + start.bottom[i])), top = (float)(above[i] - u[i] + (trail.top[i] + start.top[i])), velocity = (float)v[i];
-                        horizontal[i] = field_coefficient * (top - bottom);
-                        vertical[i] = field_coefficient * (left - right);
+                        const float velocity = (float)v[i];
+                        horizontal[i] = field_coefficient * (top[i] + bottom[i]);
+                        vertical[i] = -field_coefficient * (left[i + 1] + left[i]);
                         values[i] = is_electric ? sqrtf(horizontal[i] * horizontal[i] + vertical[i] * vertical[i])
-                                                : 0.5f * density * (velocity * velocity + coefficient * (left * left + right * right + bottom * bottom + top * top));
-                    }
-                    // The ones with a neighbor at the other side of the domain
-                    const int edge_cells[2] = {1, n}, neighbors_across[2] = {n, 1};
-                    for (int k = 0; k < 2 && simulation->is_periodic[0]; k++) {
-                        const int i = edge_cells[k];
-                        if (i < first || i > last) continue;
-                        const int inner = k == 0 ? i + 1 : i - 1;
-                        const float side = (float)(u[neighbors_across[k]] - u[i] + (k == 0 ? -(trail.left[i] + start.left[i]) : (trail.left[i + 1] + start.left[i + 1]))), other_side = (float)(u[inner] - u[i] + (k == 0 ? (trail.left[i + 1] + start.left[i + 1]) : -(trail.left[i] + start.left[i])));
-                        const float bottom = (float)(below[i] - u[i] - (trail.bottom[i] + start.bottom[i])), top = (float)(above[i] - u[i] + (trail.top[i] + start.top[i])), velocity = (float)v[i];
-                        horizontal[i] = field_coefficient * (top - bottom);
-                        vertical[i] = field_coefficient * (k == 0 ? side - other_side : other_side - side);
-                        values[i] = is_electric ? sqrtf(horizontal[i] * horizontal[i] + vertical[i] * vertical[i])
-                                                : 0.5f * density * (velocity * velocity + coefficient * (side * side + other_side * other_side + bottom * bottom + top * top));
+                                                : 0.5f * density * (velocity * velocity + coefficient * (left[i] * left[i] + left[i + 1] * left[i + 1] + bottom[i] * bottom[i] + top[i] * top[i]));
                     }
                 }
                 for (int j = simulation->row_first_irregular[grid_row]; j < simulation->row_end_irregular[grid_row]; j++) {
                     const IrregularCell* irregular = &simulation->irregular_cells[j];
                     const int i = irregular->cell - first_cell;
-                    const int left = i > 1 ? i - 1 : before_first, right = i < n ? i + 1 : after_last;
-                    const Real neighbors[4] = {u[left], u[right], below[i], above[i]};
-                    const Real corners[4] = {below[left], below[right], above[left], above[right]};
-                    const double slopes[4] = {-(trail.left[i] + start.left[i]), (trail.left[i + 1] + start.left[i + 1]), -(trail.bottom[i] + start.bottom[i]), (trail.top[i] + start.top[i])};
-                    double corner_slopes[4], start_corner_slopes[4], sum = 0.0;
-                    trailCornerSlopes(corner_slopes, trail.left_below, trail.left, trail.left_above, trail.bottom, trail.top, i);
-                    trailCornerSlopes(start_corner_slopes, start.left_below, start.left, start.left_above, start.bottom, start.top, i);
-                    for (int k = 0; k < 4; k++) {
-                        const double difference = neighbors[k] - u[i] + slopes[k], corner_difference = corners[k] - u[i] + corner_slopes[k] + start_corner_slopes[k];
-                        sum += irregular->neighbor_coefficients[k] * difference * difference + irregular->corner_coefficients[k] * corner_difference * corner_difference;
-                    }
+                    const double differences[4] = {-left[i], left[i + 1], -bottom[i], top[i]};
+                    double corner_differences[4], sum = 0.0;
+                    cornerSlopes(corner_differences, slopes.left_below, left, slopes.left_above, bottom, top, i);
+                    for (int k = 0; k < 4; k++) sum += irregular->neighbor_coefficients[k] * differences[k] * differences[k] + irregular->corner_coefficients[k] * corner_differences[k] * corner_differences[k];
                     if (is_electric) {
                         const Real *fluxes = irregular->neighbor_coefficients, *corner_fluxes = irregular->corner_coefficients;
-                        double differences[4], corner_differences[4], slope[2];
-                        for (int k = 0; k < 4; k++) {
-                            differences[k] = neighbors[k] - u[i] + slopes[k];
-                            corner_differences[k] = corners[k] - u[i] + corner_slopes[k] + start_corner_slopes[k];
-                        }
+                        double slope[2];
                         const bool has_corners = corner_fluxes[0] != 0 || corner_fluxes[1] != 0 || corner_fluxes[2] != 0 || corner_fluxes[3] != 0;
                         const double highest = fmax(fmax(fluxes[0], fluxes[1]), fmax(fluxes[2], fluxes[3]));
                         for (int axis = 0; axis < 2; axis++) {
@@ -4075,6 +3446,7 @@ static void writeQuantityTask(ThreadPool*, int thread_index, int thread_count, v
 
 float simulationWriteQuantity(const Simulation* simulation, ThreadPool* pool, int thread_count, Quantity quantity, float* averages, float average_weight,
                               float* vertices, int vertices_per_side, float solid_value) {
+    if (thread_count > simulation->max_thread_count) thread_count = simulation->max_thread_count;
     WriteQuantityTask task = {simulation, quantity, averages, average_weight, vertices, vertices_per_side, solid_value, {}, nullptr};
     threadPoolRun(pool, thread_count, writeQuantityTask, &task);
     float max_value = 0.0f;
@@ -4083,6 +3455,7 @@ float simulationWriteQuantity(const Simulation* simulation, ThreadPool* pool, in
 }
 
 void simulationElectricField(const Simulation* simulation, ThreadPool* pool, int thread_count, float* electric_field, int vertices_per_side) {
+    if (thread_count > simulation->max_thread_count) thread_count = simulation->max_thread_count;
     WriteQuantityTask task = {simulation, QUANTITY_ELECTRIC_FIELD, nullptr, 1.0f, nullptr, vertices_per_side, 0.0f, {}, electric_field};
     threadPoolRun(pool, thread_count, writeQuantityTask, &task);
 }
@@ -4098,8 +3471,10 @@ struct AverageFlowTask {
 };
 
 static void averageFlowTask(ThreadPool*, int thread_index, int thread_count, void* data) {
+    ShownSlopes slopes;
     AverageFlowTask* task = (AverageFlowTask*)data;
     const Simulation* simulation = task->simulation;
+    initializeShownSlopes(&slopes, simulation, thread_index);
     const int vertices_per_side = task->vertices_per_side, n = simulation->cells_per_side, stride = simulation->stride;
     const int cells_per_vertex = n / vertices_per_side, first_column = simulation->first_column;
     const int first_row = vertices_per_side * thread_index / thread_count, last_row = vertices_per_side * (thread_index + 1) / thread_count;
@@ -4117,9 +3492,10 @@ static void averageFlowTask(ThreadPool*, int thread_index, int thread_count, voi
             const int upper_row = simulation->is_periodic[1] && grid_row == n ? 1 : grid_row + 1;
             const int before_first = simulation->is_periodic[0] ? n : 0, after_last = simulation->is_periodic[0] ? 1 : n + 1;
             const int lower = (lower_row - grid_row) * stride, upper = (upper_row - grid_row) * stride;
-            const Real *u = simulation->fields.displacement + first_cell, *v = simulation->fields.velocity + first_cell;
+            const Real* v = simulation->fields.velocity + first_cell;
+            moveShownSlopes(&slopes, simulation, grid_row);
+            const float *left_slopes = slopes.left, *bottom_slopes = slopes.bottom, *top_slopes = slopes.top;
             const double* mass = simulation->mass + first_cell;
-            const TrailRows trail = trailRows(simulation, simulation->trail, grid_row), start = trailRows(simulation, simulation->static_slopes, grid_row);
             memset(flows_x, 0, (n + 2) * sizeof(float));
             memset(flows_y, 0, (n + 2) * sizeof(float));
             // With the energy of simulationWriteQuantity, a cell gives k * (u - u') * (v + v') / 2 to each neighbor,
@@ -4129,14 +3505,14 @@ static void averageFlowTask(ThreadPool*, int thread_index, int thread_count, voi
                 const int first = run->first_cell - first_cell, last = first + run->cell_count - 1;
                 const float factor = (float)(0.25 * simulation->cell_size * mass[first] * run->coefficient);
                 for (int i = first; i <= last; i++) {
-                    flows_x[i] = factor * (float)((u[i] - u[i + 1] - (trail.left[i + 1] + start.left[i + 1])) * (v[i] + v[i + 1]) - (u[i] - u[i - 1] + (trail.left[i] + start.left[i])) * (v[i] + v[i - 1]));
-                    flows_y[i] = factor * (float)((u[i] - u[i + upper] - (trail.top[i] + start.top[i])) * (v[i] + v[i + upper]) - (u[i] - u[i + lower] + (trail.bottom[i] + start.bottom[i])) * (v[i] + v[i + lower]));
+                    flows_x[i] = -factor * (left_slopes[i + 1] * (float)(v[i] + v[i + 1]) + left_slopes[i] * (float)(v[i] + v[i - 1]));
+                    flows_y[i] = -factor * (top_slopes[i] * (float)(v[i] + v[i + upper]) + bottom_slopes[i] * (float)(v[i] + v[i + lower]));
                 }
                 // The ones with a neighbor at the other side of the domain
                 for (int i = 1; i <= n && simulation->is_periodic[0]; i += n - 1) {
                     if (i < first || i > last) continue;
                     const int left = i > 1 ? i - 1 : before_first, right = i < n ? i + 1 : after_last;
-                    flows_x[i] = factor * (float)((u[i] - u[right] - (trail.left[i + 1] + start.left[i + 1])) * (v[i] + v[right]) - (u[i] - u[left] + (trail.left[i] + start.left[i])) * (v[i] + v[left]));
+                    flows_x[i] = -factor * (left_slopes[i + 1] * (float)(v[i] + v[right]) + left_slopes[i] * (float)(v[i] + v[left]));
                 }
             }
             for (int j = simulation->row_first_irregular[grid_row]; j < simulation->row_end_irregular[grid_row]; j++) {
@@ -4144,13 +3520,12 @@ static void averageFlowTask(ThreadPool*, int thread_index, int thread_count, voi
                 const int i = irregular->cell - first_cell;
                 const int left = i > 1 ? i - 1 : before_first, right = i < n ? i + 1 : after_last;
                 const int neighbors[4] = {left, right, i + lower, i + upper}, corners[4] = {left + lower, right + lower, left + upper, right + upper};
-                const double slopes[4] = {-(trail.left[i] + start.left[i]), (trail.left[i + 1] + start.left[i + 1]), -(trail.bottom[i] + start.bottom[i]), (trail.top[i] + start.top[i])};
-                double powers[4], corner_powers[4], corner_slopes[4], start_corner_slopes[4];
-                trailCornerSlopes(corner_slopes, trail.left_below, trail.left, trail.left_above, trail.bottom, trail.top, i);
-                    trailCornerSlopes(start_corner_slopes, start.left_below, start.left, start.left_above, start.bottom, start.top, i);
+                const double differences[4] = {-left_slopes[i], left_slopes[i + 1], -bottom_slopes[i], top_slopes[i]};
+                double powers[4], corner_powers[4], corner_differences[4];
+                cornerSlopes(corner_differences, slopes.left_below, left_slopes, slopes.left_above, bottom_slopes, top_slopes, i);
                 for (int k = 0; k < 4; k++) {
-                    powers[k] = irregular->neighbor_coefficients[k] * (u[i] - u[neighbors[k]] - slopes[k]) * (v[i] + v[neighbors[k]]);
-                    corner_powers[k] = irregular->corner_coefficients[k] * (u[i] - u[corners[k]] - corner_slopes[k] - start_corner_slopes[k]) * (v[i] + v[corners[k]]);
+                    powers[k] = irregular->neighbor_coefficients[k] * -differences[k] * (v[i] + v[neighbors[k]]);
+                    corner_powers[k] = irregular->corner_coefficients[k] * -corner_differences[k] * (v[i] + v[corners[k]]);
                 }
                 const double factor = 0.25 * simulation->cell_size * mass[i];
                 flows_x[i] = (float)(factor * (powers[1] - powers[0] + corner_powers[1] + corner_powers[3] - corner_powers[0] - corner_powers[2]));
@@ -4188,6 +3563,7 @@ static void averageFlowTask(ThreadPool*, int thread_index, int thread_count, voi
 
 float simulationAverageFlow(const Simulation* simulation, ThreadPool* pool, int thread_count, float* flows, float average_weight,
                             float* vertices, int vertices_per_side, float solid_value) {
+    if (thread_count > simulation->max_thread_count) thread_count = simulation->max_thread_count;
     AverageFlowTask task = {simulation, flows, average_weight, vertices, vertices_per_side, solid_value, {}};
     threadPoolRun(pool, thread_count, averageFlowTask, &task);
     float max_value = 0.0f;

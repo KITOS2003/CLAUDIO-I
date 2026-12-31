@@ -1231,9 +1231,11 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         if (settings->view_mode == VIEW_MODE_2D) {
             ImGui::SliderFloat("Zoom", &settings->top_down_view.zoom, 0.2f, 50.0f, "%.2f", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
             if (ImGui::Button("Reset view")) settings->top_down_view = {0.0f, 0.0f, 1.0f};
-            ImGui::SameLine();
-            ImGui::Checkbox("Drag shapes", &interface->shape_drag_enabled);
-            ImGui::SetItemTooltip("With the mouse, while the waves go on. They follow it at up to half of the speed\nof the waves. The scene does not change, and Restart takes them back");
+            if (MOVING_SHAPES_ENABLED) {
+                ImGui::SameLine();
+                ImGui::Checkbox("Drag shapes", &interface->shape_drag_enabled);
+                ImGui::SetItemTooltip("With the mouse, while the waves go on. They follow it at up to half of the speed\nof the waves. The scene does not change, and Restart takes them back");
+            }
         } else {
             ImGui::SliderFloat("Wave height", &interface->height_scale, 0.005f, 1.0f, "%.3f", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
             float degrees = settings->camera.vertical_field_of_view * 180.0f / (float)M_PI;
@@ -2212,7 +2214,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         SelectionType picked = SELECTION_NONE;
         int picked_index = 0, picked_curve = 0, picked_copy = 0;
         double picked_position = -1.0; // in the curve, from 0 to 1. Negative if it is not over an outline
-        const bool can_drag_shapes = !interface->is_editing && interface->shape_drag_enabled && interface->measure_tool == MEASURE_NONE && interface->status.is_valid;
+        const bool can_drag_shapes = MOVING_SHAPES_ENABLED && !interface->is_editing && interface->shape_drag_enabled && interface->measure_tool == MEASURE_NONE && interface->status.is_valid;
         if (view_is_hovered && ((interface->is_editing && interface->tool == TOOL_SELECT && (opens_menu || (hovered_handle < 0 && interface->drag == DRAG_NONE))) || (can_drag_shapes && interface->drag == DRAG_NONE))) {
             for (int i = 0; i < scene->pulse_count && interface->is_editing; i++) {
                 const Pulse* pulse = &scene->pulses[i];

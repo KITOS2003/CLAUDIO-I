@@ -7,6 +7,9 @@
 // The simulation in the graphics device. The one of the processor gives the start and the cells, and then it stays there
 // until this one gives it back. The steps go in the commands of each frame, before drawing.
 
+// Until it has the new equations. The processor does all the scenes
+const bool GRAPHICS_DEVICE_ENABLED = false;
+
 const int GPU_MAX_STEPS_PER_FRAME = 64;
 const int GPU_MAX_STEPS_PER_PASS = 3;
 const int GPU_BINDINGS = 13;

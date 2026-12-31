@@ -51,6 +51,7 @@ struct IrregularCell {
     Real corner_coefficients[4];     // lower left, lower right, upper left and upper right. Zero except where the slope jumps
     Real diagonal;                   // sum of all fluxes that leave the cell
     Real damping;
+    Real wall_coefficient;           // the part of diagonal that goes to walls with a fixed value
     Real wall_push; // acceleration for each unit of time since wall_time, only next to a moving Dirichlet boundary
 };
 
@@ -84,9 +85,8 @@ struct BeamRun {
 };
 
 // A copy of a charge. Being J the current that it carries, its density times its velocity, Maxwell's equations for the wave H
-// give  density * H_tt = div(stiffness * (grad(H) + p))  with p = (J_y, -J_x) / c. Their integral in time is the same with the
-// displacement and P, the integral of p: what the charges have left where they passed, the trail. P is added to the slope
-// in every flux between two cells, with the coefficient that this already has. The total never changes.
+// are  slope_t = grad(H) + p  and  density * H_t = div(stiffness * slope)  with p = (J_y, -J_x) / c. The slope is the electric displacement
+// turned by 90 degrees, and multiplied by the stiffness it is the electric field.
 struct Charge {
     Vector2 position, center; // at the start, its own and the one of all its copies
     Motion motion;
@@ -94,14 +94,14 @@ struct Charge {
 };
 
 // Of the layers behind the absorbing edges, see simulation.cpp. What they add to the flux
-// from the left, to the one from below, and to the one that goes to walls.
-const int LAYER_FIELDS = 3;
+// from the left, to the one from below, to the one that goes to walls and to the one to above.
+const int LAYER_FIELDS = 4;
 const int LAYER_CELLS = 12;          // thickness of the layers behind the absorbing edges
 const int PACKED_LAYER_COLUMNS = 32; // of the left and right layers together, with the faces at both sides
 
 // The wave that is shown is the velocity, and the displacement its integral in time, from 0 at the start. Both follow the
 // same equation, but only the integral has the simple conditions in walls and lenses that move, and its slope turned by 90
-// degrees is the electric field when the wave is the magnetic one. The sources are integrated too, see simulationStageValues.
+// degrees is the electric field when the wave is the magnetic one. The sources are integrated too, see simulationSourceValues.
 struct SimulationFields {
     Real* displacement;
     Real* velocity;
@@ -146,25 +146,20 @@ struct Simulation {
 
     // Only change the speed, the result is the same
     bool uses_avx2;
-    int steps_per_pass;      // 1 or 2 time steps each time that the grid is read
-    int columns_per_block;   // approximately
-    int min_streaming_cells; // smallest cells_per_side that writes results directly to memory
-    bool updates_in_place;   // passes write their result over their start, see simulation.cpp
+    int steps_per_pass; // each time that the grid is read, see simulation.cpp
 
     BoundaryCondition boundary_conditions[MAX_BOUNDARY_CONDITIONS];
     int boundary_condition_count;
 
     // Zero in cells without fluid
     SimulationFields fields;
-    SimulationFields next_fields; // result of the pass being computed. In place, only of layer_fluxes
-
-    // Rows of the inputs of all the stages but the first one, see simulation.cpp
+    // Without charges only the displacement is needed. With them it is only right next to walls with a fixed value and in the layers, and the
+    // slopes are apart: across the left and the lower face of each cell, multiplied by its size. The rows and columns out of the grid have the ones
+    // of the other side if it is periodic. They are the electric displacement turned by 90 degrees
+    Real* slopes[2];
+    double slope_lead; // how much later than the wave are the displacement and the slopes, see simulationAdvance
     int max_thread_count;
-    size_t row_buffer_stride;
-    Real* thread_rows;
-    Real* result_rows;
-    Real* block_edges;
-    Real* band_edges; // see bandEdgeRow
+    Real* thread_rows; // see THREAD_ROWS
 
     uint8_t* has_fluid;       // the cell is part of the simulation
     uint8_t* center_is_solid; // the value of the cell is an extrapolation, or it is in a layer
@@ -175,7 +170,6 @@ struct Simulation {
     // the centers of the cells, and in their left or lower faces
     Real *column_absorptions, *column_face_absorptions;
     Real *row_absorptions, *row_face_absorptions;
-    Real* layer_rows; // like thread_rows, of layer_fluxes
     double* mass;             // relative to a full cell outside of the lenses
 
     RegularRun* regular_runs;
@@ -193,28 +187,19 @@ struct Simulation {
     int* row_first_beam_run; // null without beams
     Charge* charges;
     int charge_count;
-    size_t charge_value_count; // numbers that each thread needs in charge_values
-    Real* charge_values;       // see advanceTask
-    struct ChargeMoment* charge_moments; // CHARGE_MOMENTS of each charge, for each thread
-    // The trail of the charges: the integral of P in time, multiplied by the size of a cell, across the left and the lower face of
-    // each cell. The rows and columns out of the grid have the ones of the other side if it is periodic. In each row, the cells from
-    // start to end have some around. The end is 0 without them. All null without charges
-    Real* trail[2];
-    int *trail_row_starts, *trail_row_ends;
-    uint8_t* displacement_is_kept; // from here to steps_until_fold, see foldTrailTask
-    int *fold_row_starts, *fold_row_ends;
-    Real max_displacement;
-    int steps_until_fold;
-    // The static field that the trail does not have, in the same units: see staticFieldTask. The one of the charges at the start,
-    // and the one of what fades at absorbing edges until static_time. In scenes where nothing moves it does not push anything, and it is only
-    // read to show it. In the others it goes to the trail and these are zeros. static_displacement is the part of them that is the slope of
-    // something, next to walls with a fixed value
+    size_t charge_value_count; // numbers in charge_values for each instant
+    Real* charge_values;       // see computeChargeMoments
+    struct ChargeMoment* charge_moments; // of all the charges, for each step of a pass
+    uint8_t* displacement_is_kept; // where it is right with charges
+    // The slopes have the static field of the charges since the start, and nothing moves it. What fades at absorbing edges leaves another one, that
+    // does not push anything either: it is only here, until static_time, and it is only read to show it. static_displacement is the part of it that
+    // is the slope of something, next to walls with a fixed value
     Real* static_slopes[2];
     Real* static_displacement;
     double static_time;
     int static_iteration_count; // of the last time
     MemoryArena* scratch; // the one of simulationInitialize
-    Real* edge_slopes[4]; // of the ones in the trail, what the layers must not see: across each edge of the domain
+    Real* edge_slopes[4]; // of the ones in slopes, what the layers must not see: across each edge of the domain
     BoundarySource* sources;
     int source_count;
     BoundaryPoint* boundary_points; // sorted by cell
@@ -282,17 +267,20 @@ const double MAX_SHAPE_SPEED = 0.5; // of moving shapes, relative to the waves. 
 const int MIN_CELLS_PER_SIDE = 8;
 const int MAX_CELLS_PER_SIDE = 8192;
 
-// For the four stages of the step that starts at a time: the values of the boundary conditions, and what multiplies the two
-// values that each beam has in a cell. Only of the pulses that are beams. They are the integrals from the start if is_integrated
-void simulationStageValues(const Simulation* simulation, double time, double time_step, double boundary_values[4][MAX_BOUNDARY_CONDITIONS], Real beam_factors[4][MAX_PULSES][2]);
+// The values of the boundary conditions at an instant, and what multiplies the two values that each beam has in a cell. Only
+// of the pulses that are beams. They are the integrals from the start if is_integrated
+void simulationSourceValues(const Simulation* simulation, double time, double boundary_values[MAX_BOUNDARY_CONDITIONS], Real beam_factors[MAX_PULSES][2]);
 
 // Upper bound of what simulationInitialize needs from each arena.
-size_t simulationArenaSize(int cells_per_side, int max_thread_count);
+size_t simulationArenaSize(int cells_per_side);
 size_t simulationScratchSize(int cells_per_side);
 
 // The fields start with the pulses of the scene, at rest. scratch is restored, unless some
 // shape moves: then the simulation goes on using part of it.
 // thread_count is only for this call, steps can use up to max_thread_count.
+// Until they work with the new equations. Without them simulationInitialize does not accept scenes with shapes that move.
+const bool MOVING_SHAPES_ENABLED = false;
+
 // If the scene is not valid it returns false and writes a message to error.
 bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryArena* scratch, ThreadPool* pool, int thread_count,
                           const Scene* scene, int cells_per_side, int max_thread_count, char* error, size_t error_size, const GeometryStart* start = nullptr);
@@ -307,9 +295,13 @@ void simulationDragShape(Simulation* simulation, int shape_index, Vector2 target
 void simulationReleaseShapes(Simulation* simulation); // the ones that the waves push go on with the velocity they had. The others go on to their targets
 void simulationShapeShifts(const Simulation* simulation, int shape_index, Vector2* shift, Vector2* target_shift);
 
-// Steps of Runge-Kutta 4, up to max_step_count or until max_seconds have passed.
+// Steps of a leapfrog, up to max_step_count or until max_seconds have passed.
 // The time is only checked every steps_per_pass steps. Returns how many were done, at least one. time_step must not be greater than
 // simulation->time_step. The result does not depend on the number of threads.
+//
+// It leaves the displacement and the slopes half of a step later than the wave. simulationSynchronize takes them to its instant, for tests that read or
+// change them, and what is shown already takes it into account.
+void simulationSynchronize(Simulation* simulation, ThreadPool* pool, int thread_count);
 int simulationAdvance(Simulation* simulation, ThreadPool* pool, int thread_count, double time_step, int max_step_count, double max_seconds);
 
 // Averages the cells of every vertex. Vertices in the solid get solid_value.

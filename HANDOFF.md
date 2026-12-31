@@ -1,13 +1,13 @@
-# Handoff, 2026-12-30
+# Handoff, 2026-12-31
 
-2D wave simulator (cut cells, Runge-Kutta 4) with a Vulkan renderer, an ImGui
+2D wave simulator (cut cells, leapfrog) with a Vulkan renderer, an ImGui
 interface, scene files and a scene editor. The rules of the code are in `bible`,
 which only the user changes.
 
 ## State
 
-Everything asked for so far is finished, except the TODOs below. All tests passed in the four builds, on the
-current source. The git repository starts here: earlier versions are not in it.
+The main loop has just changed, see below. The tests passed in release, debug and release_double, without the ones of the graphics
+card. The rest of what was asked for is finished, except the TODOs. The git repository starts here: earlier versions are not in it.
 `vendor` and `build` are not in it either, `./vendor.sh` and `./build.sh` make them.
 
     ./build.sh                    # debug and release
@@ -16,9 +16,42 @@ current source. The git repository starts here: earlier versions are not in it.
     build/tests_release
     build/gpu_tests_release       # the graphics card against the processor
 
-`main` has everything until the graphics card. The branch `potential-prototype` has the work agreed with the user on 2026-12-31, in this
-order: the right equation for moving conductors and light drag, and the analogy with electromagnetism until the electric field
-(done). The user pushes to GitHub (`origin`) when they want.
+`main` has everything until the graphics card. The branch `potential-prototype` has the right equation for moving conductors, light drag and the
+electric field. `maxwell-prototype` goes on from there with what the section below explains. The user pushes to GitHub (`origin`) when they want.
+
+## The main loop, a leapfrog (2026-12-31)
+
+**What this section says replaces what the others say about Runge-Kutta, the trail, the folds and the passes of two steps.** Agreed with
+the user: first everything with still shapes, then the graphics card, and shapes that move at the end.
+
+- Disabled for now: shapes that move (`MOVING_SHAPES_ENABLED` in `simulation.h`; a scene that has them explains it) and the graphics card
+  (`GRAPHICS_DEVICE_ENABLED` in `gpu_simulation.h`; its shaders still have the Runge-Kutta). Their tests are kept, and skipped or not run
+- The wave H is in the centers of the cells, and the slopes in their faces, half of a step later: the electric displacement D turned by 90
+  degrees. `slope_t = grad(H) + p`, `density H_t = div(stiffness slope)`. There is no trail: the current of the charges and their static field go
+  straight into the slopes (`slopes`), that are all the electric field
+- Without charges it only keeps w, the integral of H (`fields.displacement`), whose differences are the slopes. The same functions do both
+  (`uses_slopes`)
+- What is shown takes the slopes back to the instant of H (`readSlopes`). `simulationSynchronize` does it in the simulation, for tests
+- Passes of 8 steps over the grid. The bands of the threads have the shape of trapezoids, drawn in `simulation.cpp`. The result is the same
+  to the last bit with any number of threads, steps for each pass or steps asked for each time
+- Each cell of a layer has what is added to its lower face and to its upper one, so its rows don't need the ones of others
+- Errors at 400 cells against three times more, before and after: focus 0.27 and 0.18, smith_purcell 0.067 and 0.045, cherenkov 0.064 and 0.057
+- ms for each 0.01 of time, 8 threads: before, now with w, and with D everywhere
+
+| Scene | 512 | 1024 | 2048 (now) |
+|---|---|---|---|
+| ellipse | 0.20, 0.08, 0.11 | 1.7, 0.7, 1.0 | 8.7, 15.2 |
+| lens | 0.52, 0.19, 0.23 | 4.2, 0.8, 2.1 | 11.6, 17.2 |
+| crystal | 0.81, 0.21, 0.25 | 6.2, 1.6, 2.8 | 11.8, 18.0 |
+| cherenkov (charges) | 2.5, -, 0.35 | 15.2, -, 2.3 | |
+| smith_purcell (charges) | 2.2, -, 0.26 | 16.6, -, 2.2 | |
+
+- Agreed with the user: w stays for now where there are no charges. First D is optimized, and then it is decided if it is used always. D is 5 to 100 times more precise in `float` after 20 units of time
+  (ellipse 9e-6 against 1e-3), and there would be only one version of the loop
+- The static field pushes the waves now, so its precision matters. In closed boxes the conjugate gradients were spoiled by rounding (errors of
+  1e-3 in `float`): they stop when only the constant is left. Now 1e-5 to 5e-5, and up to 3e-4 with walls with a fixed value at 1536 cells
+- `tools/maxwell_prototype.cpp` has the leapfrog with light drag and shapes that move, needed at the end. It only compiles with the
+  `src` of the commit a901d26. Not solved there: ripples in the thin cells next to walls that move, and in `push` w drifts at long times
 
 ## The analogy with electromagnetism
 

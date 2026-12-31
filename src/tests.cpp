@@ -211,7 +211,7 @@ int main() {
     const int max_cells = DEBUG_BUILD ? 128 : 256;
     const int doubling_count = DEBUG_BUILD ? 2 : 3;
     const int stability_step_count = DEBUG_BUILD ? 2000 : 20000;
-    MemoryArena arena = memoryArenaCreateFromSystem(simulationArenaSize(max_cells, MAX_THREADS) + simulationArenaSize(max_cells / 2, MAX_THREADS) + simulationScratchSize(max_cells) + 64 * 1024 * 1024);
+    MemoryArena arena = memoryArenaCreateFromSystem(simulationArenaSize(max_cells) + simulationArenaSize(max_cells / 2) + simulationScratchSize(max_cells) + 64 * 1024 * 1024);
     MemoryArena scratch = memoryArenaSplit(&arena, simulationScratchSize(max_cells));
     Scene* scene = memoryArenaPushArray<Scene>(&arena, 1);
     Simulation* simulation = memoryArenaPushArray<Simulation>(&arena, 1);
@@ -251,7 +251,10 @@ int main() {
                         count++;
                     }
                 }
-                if (pass == 0) simulationAdvance(simulation, pool, core_count, time_step, step_count, INFINITY);
+                if (pass == 0) {
+                    simulationAdvance(simulation, pool, core_count, time_step, step_count, INFINITY);
+                    simulationSynchronize(simulation, pool, core_count);
+                }
             }
             double rms_error = sqrt(square_sum / count);
             if (n == 32) {
@@ -343,25 +346,25 @@ int main() {
         scene->pulses[0].angular_frequency = 30.0;
         arena.used = arena_start;
         if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, 32, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
-        // The beam grows until 0.63. The first stage of a step only has the values at its start
+        // The beam grows until 0.63
         double max_error = 0.0, max_start = 0.0;
         const double epsilon = USES_DOUBLE ? 1e-5 : 1e-3;
         for (int i = 0; i <= 200; i++) {
             const double time = i == 0 ? 0.0 : 0.01 * i + 0.0005;
-            double walls[3][4][MAX_BOUNDARY_CONDITIONS];
-            Real beams[3][4][MAX_PULSES][2];
+            double walls[3][MAX_BOUNDARY_CONDITIONS];
+            Real beams[3][MAX_PULSES][2];
             for (int j = 0; j < 3; j++) {
                 simulation->is_integrated = j < 2;
-                simulationStageValues(simulation, i == 0 ? 0.0 : time + (j == 0 ? -epsilon : j == 1 ? epsilon : 0.0), 0.01, walls[j], beams[j]);
+                simulationSourceValues(simulation, i == 0 ? 0.0 : time + (j == 0 ? -epsilon : j == 1 ? epsilon : 0.0), walls[j], beams[j]);
             }
             for (int j = 0; j < 2; j++) {
                 if (i == 0) {
-                    max_start = fmax(max_start, fmax(fabs(walls[0][0][scene->boundary_condition_count - 1 - j]), fabs((double)beams[0][0][0][j])));
+                    max_start = fmax(max_start, fmax(fabs(walls[0][scene->boundary_condition_count - 1 - j]), fabs((double)beams[0][0][j])));
                     continue;
                 }
                 const int condition = scene->boundary_condition_count - 1 - j;
-                max_error = fmax(max_error, fabs((walls[1][0][condition] - walls[0][0][condition]) / (2.0 * epsilon) - walls[2][0][condition]));
-                max_error = fmax(max_error, fabs(((double)beams[1][0][0][j] - (double)beams[0][0][0][j]) / (2.0 * epsilon) - (double)beams[2][0][0][j]));
+                max_error = fmax(max_error, fabs((walls[1][condition] - walls[0][condition]) / (2.0 * epsilon) - walls[2][condition]));
+                max_error = fmax(max_error, fabs(((double)beams[1][0][j] - (double)beams[0][0][j]) / (2.0 * epsilon) - (double)beams[2][0][j]));
             }
         }
         printf("difference of their slope %.1e, at the start %.1e\n", max_error, max_start);
@@ -480,10 +483,11 @@ int main() {
             sceneEntryPath(&list->entries[i], path, sizeof(path));
             bool is_loaded = sceneFileLoad(scene, path, &scratch, error, sizeof(error));
             bool is_simulated = is_loaded && simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, 64, MAX_THREADS, error, sizeof(error));
-            bool is_saved = is_simulated && sceneFileSave(scene, temporary_path, error, sizeof(error));
+            const bool is_disabled = is_loaded && !is_simulated && !MOVING_SHAPES_ENABLED && strstr(error, "disabled") != nullptr;
+            bool is_saved = (is_simulated || is_disabled) && sceneFileSave(scene, temporary_path, error, sizeof(error));
             bool is_reloaded = is_saved && sceneFileLoad(reloaded, temporary_path, &scratch, error, sizeof(error));
             bool is_equal = is_reloaded && memcmp(scene, reloaded, sizeof(Scene)) == 0;
-            printf("%-36s %s\n", list->entries[i].name, is_equal ? "ok" : is_reloaded ? "changed when saved and loaded" : error);
+            printf("%-36s %s\n", list->entries[i].name, is_equal ? (is_disabled ? "ok, but its shapes that move are disabled" : "ok") : is_reloaded ? "changed when saved and loaded" : error);
             check(is_equal, "wrong scene file");
         }
 
@@ -569,14 +573,8 @@ int main() {
                     pool->pins_threads = thread_count % 2 == 0; // must not matter
                     // Neither the instructions: 1 thread without AVX2 against the others with it
                     if (thread_count == 1) simulation->uses_avx2 = false;
-                    // Nor writing directly to memory, which these sizes would not do
-                    simulation->min_streaming_cells = thread_count % 4 == 0 ? 0 : n + 1;
                     // Nor how many steps are done in each pass
-                    simulation->steps_per_pass = thread_count == 1 || thread_count == 3 || thread_count == 8 ? 1 : 2;
-                    // Nor writing the result over the start
-                    simulation->updates_in_place = thread_count == 2 || thread_count == 8 || thread_count == 16;
-                    // Nor blocks of columns
-                    if (thread_count != 1 && thread_count != 16) simulation->columns_per_block = 17;
+                    simulation->steps_per_pass = thread_count == 1 ? 1 : thread_count == 2 ? 16 : thread_count == 3 ? 3 : 8;
                     int step_count = 0;
                     // Several calls, to test also waking up the threads
                     while (step_count < 120) step_count += simulationAdvance(simulation, pool, thread_count, simulation->time_step, 7 < 120 - step_count ? 7 : 120 - step_count, INFINITY);
@@ -604,7 +602,8 @@ int main() {
         // The time is checked after each pass, but it never does more steps than asked
         for (int steps_per_pass = 1; steps_per_pass <= 2; steps_per_pass++) {
             simulation->steps_per_pass = steps_per_pass;
-            check(simulationAdvance(simulation, pool, core_count, simulation->time_step, 1000000, 0.0) == steps_per_pass, "the time limit is ignored");
+            // The bands of many threads are too narrow here for more than one step
+            check(simulationAdvance(simulation, pool, steps_per_pass == 1 ? core_count : 1, simulation->time_step, 1000000, 0.0) == steps_per_pass, "the time limit is ignored");
             check(simulationAdvance(simulation, pool, core_count, simulation->time_step, 1, INFINITY) == 1, "wrong number of steps when only one is asked");
         }
     }
@@ -804,7 +803,8 @@ int main() {
             }
             if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, 48, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
 
-            // Energy = (v M v + u K u) / 2, with K = -mass * coefficients
+            // With K = -mass * coefficients, what the leapfrog keeps is (v M v + u K u) / 2 where the product has the u of half of a step before
+            // the wave and the one of half of a step later. With the u of the same instant, that is u K u - (time_step / 2)^2 v K v
             const int stride = simulation->stride;
             const double regular = simulation->regular_coefficient;
             double energies[2] = {};
@@ -819,26 +819,32 @@ int main() {
             double* asymmetry = memoryArenaPushArray<double>(&arena, 4 * (size_t)stride * stride);
             double* corner_asymmetry = memoryArenaPushArray<double>(&arena, 4 * (size_t)stride * stride);
             for (int moment = 0; moment < 2; moment++) {
-                Real* u = simulation->fields.displacement;
-                const Real* v = simulation->fields.velocity;
+                simulationSynchronize(simulation, pool, core_count);
+                const double lead = 0.5 * simulation->time_step;
+                Real *u = simulation->fields.displacement, *v = simulation->fields.velocity;
                 const int n = simulation->cells_per_side;
-                for (int i = 1; i <= n && simulation->is_periodic[0]; i++) {
-                    u[i * stride] = u[i * stride + n];
-                    u[i * stride + n + 1] = u[i * stride + 1];
-                    u[i] = u[n * stride + i];
-                    u[(n + 1) * stride + i] = u[stride + i];
+                Real* const both_fields[2] = {u, v};
+                for (Real* field : both_fields) for (int i = 1; i <= n && simulation->is_periodic[0]; i++) {
+                    field[i * stride] = field[i * stride + n];
+                    field[i * stride + n + 1] = field[i * stride + 1];
+                    field[i] = field[n * stride + i];
+                    field[(n + 1) * stride + i] = field[stride + i];
                 }
-                if (simulation->is_periodic[0]) {
-                    u[0] = u[n * stride + n];
-                    u[n + 1] = u[n * stride + 1];
-                    u[(n + 1) * stride] = u[stride + n];
-                    u[(n + 1) * stride + n + 1] = u[stride + 1];
+                for (Real* field : both_fields) if (simulation->is_periodic[0]) {
+                    field[0] = field[n * stride + n];
+                    field[n + 1] = field[n * stride + 1];
+                    field[(n + 1) * stride] = field[stride + n];
+                    field[(n + 1) * stride + n + 1] = field[stride + 1];
                 }
                 for (int i = 0; i < simulation->regular_run_count; i++) {
                     for (int j = 0; j < simulation->regular_runs[i].cell_count; j++) {
                         int cell = simulation->regular_runs[i].first_cell + j;
-                        double force = simulation->regular_runs[i].coefficient * (u[cell - 1] + u[cell + 1] + u[cell - stride] + u[cell + stride] - 4.0 * u[cell]);
-                        energies[moment] += 0.5 * simulation->mass[cell] * (v[cell] * v[cell] - u[cell] * force);
+                        double forces[2];
+                        for (int k = 0; k < 2; k++) {
+                            const Real* field = both_fields[k];
+                            forces[k] = simulation->regular_runs[i].coefficient * ((double)field[cell - 1] + field[cell + 1] + field[cell - stride] + field[cell + stride] - 4.0 * field[cell]);
+                        }
+                        energies[moment] += 0.5 * simulation->mass[cell] * (v[cell] * v[cell] - u[cell] * forces[0] + lead * lead * v[cell] * forces[1]);
                         for (int side = 0; side < 4; side++) asymmetry[4 * cell + side] = simulation->regular_runs[i].coefficient * simulation->mass[cell];
                     }
                 }
@@ -846,10 +852,14 @@ int main() {
                     const IrregularCell* irregular = &simulation->irregular_cells[i];
                     int cell = irregular->cell;
                     const Real* c = irregular->neighbor_coefficients;
-                    double force = c[0] * u[cell - 1] + c[1] * u[cell + 1] + c[2] * u[cell - stride] + c[3] * u[cell + stride] - irregular->diagonal * u[cell];
                     const Real* corners = irregular->corner_coefficients;
-                    force += corners[0] * u[cell - stride - 1] + corners[1] * u[cell - stride + 1] + corners[2] * u[cell + stride - 1] + corners[3] * u[cell + stride + 1];
-                    energies[moment] += 0.5 * simulation->mass[cell] * (v[cell] * v[cell] - u[cell] * force);
+                    double forces[2];
+                    for (int k = 0; k < 2; k++) {
+                        const Real* field = both_fields[k];
+                        forces[k] = c[0] * field[cell - 1] + c[1] * field[cell + 1] + c[2] * field[cell - stride] + c[3] * field[cell + stride] - irregular->diagonal * field[cell];
+                        forces[k] += corners[0] * field[cell - stride - 1] + corners[1] * field[cell - stride + 1] + corners[2] * field[cell + stride - 1] + corners[3] * field[cell + stride + 1];
+                    }
+                    energies[moment] += 0.5 * simulation->mass[cell] * (v[cell] * v[cell] - u[cell] * forces[0] + lead * lead * v[cell] * forces[1]);
                     for (int side = 0; side < 4; side++) {
                         asymmetry[4 * cell + side] = c[side] * simulation->mass[cell];
                         corner_asymmetry[4 * cell + side] = corners[side] * simulation->mass[cell];
@@ -870,7 +880,8 @@ int main() {
             }
             double relative_time_step = simulation->time_step / simulation->cell_size;
             printf("%2d: energy %.3e -> %.3e, asymmetry %.1e, time step %.2f cells\n", test, energies[0], energies[1], max_asymmetry, relative_time_step);
-            check(energies[1] <= energies[0] && energies[1] >= 0.0, "the energy grew");
+            // In all the steps the rounding adds up to 4e-7
+            check(energies[1] <= energies[0] * (1.0 + (USES_DOUBLE ? 1e-12 : 2e-6)) && energies[1] >= 0.0, "the energy grew");
             check(max_asymmetry < (USES_DOUBLE ? 1e-9 : 1e-6), "the discretization is not symmetric");
         }
     }
@@ -1528,9 +1539,31 @@ int main() {
         check(!sceneValidate(scene, error, sizeof(error)), "more copies than possible are accepted");
     }
 
+    // While they are disabled, scenes with shapes that move explain it and the other ones work, also with charges
+    {
+        for (int test = 0; test < 3; test++) {
+            arena.used = arena_start;
+            emptyScene(scene, {BOUNDARY_ABSORBING});
+            sceneAddRectangle(scene, SHAPE_OBSTACLE, 0, {{0.3, 0.0}, 0.2, 0.2, 0.0});
+            scene->pulses[scene->pulse_count] = {};
+            Pulse* charge = &scene->pulses[scene->pulse_count++];
+            charge->is_charge = true;
+            charge->center = {-0.5, 0.0};
+            charge->radius = 0.1;
+            charge->height = 1.0;
+            charge->repeater.count = 1;
+            charge->motion.velocity.x = 0.3;
+            if (test == 1) scene->shapes[0].motion.velocity.x = 0.1;
+            if (test == 2) scene->shapes[0].motion.free_density = 10.0;
+            const bool is_valid = simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, 32, MAX_THREADS, error, sizeof(error));
+            check(is_valid == (test == 0 || MOVING_SHAPES_ENABLED), "scenes with shapes that move are not the only ones that are disabled");
+            check(is_valid || strstr(error, "disabled") != nullptr, "a disabled scene does not explain it");
+        }
+    }
+
     // Moving shapes. The exact solutions are a pulse reflected in a mirror that moves, and a mode of a round cavity
     // that moves too: in its own frame it is still, and there it is narrower because of the Lorentz contraction
-    {
+    if (MOVING_SHAPES_ENABLED) {
         printf("\nmoving shapes\n");
         const double mirror_start = 0.2, radius = 0.35, cavity_start = -0.25;
         for (int test = 0; test < 8; test++) {
@@ -1808,8 +1841,6 @@ int main() {
                 if (!simulationInitialize(simulation, &arena, &scratch, pool, thread_counts[i], scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
                 simulation->uses_avx2 = simulation->uses_avx2 && i > 0;
                 simulation->steps_per_pass = 1 + i % 2;
-                simulation->min_streaming_cells = i == 2 ? 0 : n + 1;
-                simulation->updates_in_place = i == 1;
                 const int total_steps = 400;
                 for (int step = 0; step < total_steps;) step += simulationAdvance(simulation, pool, thread_counts[i], simulation->time_step, call_steps[i] < total_steps - step ? call_steps[i] : total_steps - step, INFINITY);
                 uint64_t hash = 14695981039346656037u;
@@ -1882,7 +1913,6 @@ int main() {
                 scratch.used = 0;
                 if (!simulationInitialize(simulation, &arena, &scratch, pool, thread_counts[i], scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
                 const double time_step = 0.25 * simulation->cell_size;
-                simulation->updates_in_place = i == 1;
                 for (int step = 0; step < 120;) step += simulationAdvance(simulation, pool, thread_counts[i], time_step, call_steps[i] < 120 - step ? call_steps[i] : 120 - step, INFINITY);
                 const size_t value_count = (size_t)simulation->stride * (simulation->rows + 2), copy_start = arena.used;
                 // At the end of the arena, that is used again
@@ -1892,7 +1922,6 @@ int main() {
                 memcpy(previous, simulation->fields.displacement, value_count * sizeof(Real));
                 if (!simulationMakeMovable(simulation, &arena, arena_start, &scratch, 0, pool, thread_counts[i], scene, 0b100010, error, sizeof(error))) fatalError("%s", error);
                 for (size_t cell = 0; cell < value_count; cell++) if (simulation->has_fluid[cell]) kept_error = fmax(kept_error, fabs(simulation->fields.displacement[cell] - previous[cell]));
-                simulation->updates_in_place = i == 1; // it was initialized again
                 check(simulationIsMovable(simulation, 1) && simulationIsMovable(simulation, 5) && (test == 3 || !simulationIsMovable(simulation, 2)), "the shapes that were asked for can't be moved");
                 // One of them changes its mind, and the other starts later
                 const int total_steps = 700;
@@ -2248,8 +2277,8 @@ int main() {
         }
 
         // It gets in through an absorbing edge, and leaves through the other one: its field has to do it too. The second time there is
-        // something that could move, and then the static field is in the trail
-        for (int test = 0; test < 2; test++) {
+        // something that could move
+        for (int test = 0; test < (MOVING_SHAPES_ENABLED ? 2 : 1); test++) {
             const int n = 192;
             const double speed = 0.5, factor = 1.0 / sqrt(1.0 - speed * speed);
             arena.used = charges_start;
@@ -2289,7 +2318,7 @@ int main() {
 
         // It attracts what has no charge, like the images that it makes: the one of glass is (epsilon - 1) / (epsilon + 1) times the one of a conductor.
         // What nothing crosses is pushed away
-        for (int test = 0; test < 3; test++) {
+        for (int test = 0; test < 3 && MOVING_SHAPES_ENABLED; test++) {
             const double radius = 0.2, distance = 0.4, density = 1e4, end_time = 0.1, epsilon = 3.0;
             const double exact_force = (distance / (distance * distance - radius * radius) - 1.0 / distance) / (2.0 * M_PI) * (test == 0 ? 1.0 : test == 2 ? -1.0 : (epsilon - 1.0) / (epsilon + 1.0));
             double forces[2];
@@ -2329,10 +2358,10 @@ int main() {
             sceneAddCircle(scene, SHAPE_LENS, wall, {0.9, -0.7}, 0.3); // through the edges
             scene->shapes[2].slope_ratio = 2.0;
             // So heavy that it doesn't move, but it could
-            if (test % 2 == 0) scene->shapes[0].motion.free_density = 1e9;
+            if (test % 2 == 0 && MOVING_SHAPES_ENABLED) scene->shapes[0].motion.free_density = 1e9;
             if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
             simulationAdvance(simulation, pool, core_count, simulation->time_step, 200, INFINITY);
-            if (test == 1 || test == 3) {
+            if ((test == 1 || test == 3) && MOVING_SHAPES_ENABLED) {
                 // The first time that something is dragged
                 if (!simulationMakeMovable(simulation, &arena, charges_start, &scratch, 0, pool, core_count, scene, 0b10, error, sizeof(error))) fatalError("%s", error);
                 simulationAdvance(simulation, pool, core_count, simulation->time_step, 200, INFINITY);
@@ -2420,47 +2449,8 @@ int main() {
             check(differences[2] < 0.01 && log2(differences[1] / differences[2]) > 1.6, "the field of a charge does not converge");
         }
 
-        // What is in the trail and what is in the displacement does not matter: with a limit that is much smaller the wave is the same.
-        // Through glass, next to walls and layers, and with things that move or that the waves push
-        for (int test = 0; test < 6; test++) {
-            emptyScene(scene, {test == 1 ? BOUNDARY_ABSORBING : BOUNDARY_PERIODIC});
-            const int condition = sceneAddBoundaryCondition(scene, {test == 0 ? BOUNDARY_DIRICHLET : BOUNDARY_NEUMANN, 0.0, 0.0, 0.0, 0.0, "wall"});
-            sceneAddCharge(scene, {-0.6, 0.05}, 0.07, 1.0, {{0.7, 0.1}, 0.0, 0.0, {}, 0.0});
-            sceneAddCharge(scene, {0.1, -0.7}, 0.07, -0.6, {{}, 0.0, 200.0, {0.2, 0.0}, 0.0});
-            sceneAddCircle(scene, test == 0 || test == 2 || test == 5 ? SHAPE_OBSTACLE : SHAPE_LENS, condition, {0.1, 0.1}, 0.35);
-            if (scene->shapes[0].type == SHAPE_LENS) {
-                scene->shapes[0].wave_speed = 0.6;
-                scene->shapes[0].slope_ratio = 2.25;
-            }
-            if (test == 2 || test == 3) scene->shapes[0].motion = {{0.15, 0.1}, 0.0, 0.0, {}, 0.0};
-            if (test >= 4) scene->shapes[0].motion.free_density = 20.0;
-            const int n = 96;
-            arena.used = charges_start;
-            Real* expected = memoryArenaPushArray<Real>(&arena, n * n);
-            const size_t runs_start = arena.used;
-            double max_error = 0.0, max_height = 0.0, displacements[2] = {};
-            for (int i = 0; i < 2; i++) {
-                arena.used = runs_start;
-                scratch.used = 0;
-                if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
-                simulation->max_displacement = i == 0 ? (Real)1000 : (Real)0.01;
-                simulationAdvance(simulation, pool, core_count, simulation->time_step, 400, INFINITY);
-                for (int cell = 0; cell < n * n; cell++) {
-                    const int grid_cell = simulationCell(simulation, cell % n, cell / n);
-                    const Real value = simulationWave(simulation)[grid_cell];
-                    displacements[i] = fmax(displacements[i], fabs(simulation->fields.displacement[grid_cell]));
-                    if (i == 0) expected[cell] = value;
-                    max_height = fmax(max_height, fabs(value));
-                    if (!(fabs(value - expected[cell]) <= max_error)) max_error = fabs(value - expected[cell]);
-                }
-            }
-            const char* names[6] = {"Dirichlet wall", "glass and layers", "conductor that moves", "glass that moves", "free glass", "free conductor"};
-            printf("trail, %s: displacements up to %.3f or %.3f, the wave changes %.1e of %.2f\n", names[test], displacements[0], displacements[1], max_error, max_height);
-            check(max_error < (USES_DOUBLE ? 1e-9 : 2e-3) * max_height, "the wave depends on what is in the trail");
-        }
-
         // Against a conductor and through glass, that move and uncover places where the charge has been
-        for (int test = 0; test < 2; test++) {
+        for (int test = 0; test < 2 && MOVING_SHAPES_ENABLED; test++) {
             const int sides[4] = {48, 96, 192, 384}, sample_side = 48;
             static double samples[4][sample_side * sample_side];
             for (int i = 0; i < 4; i++) {
@@ -2498,7 +2488,7 @@ int main() {
         }
 
         // It doesn't depend on the threads, nor on how many steps are asked for each time, with everything together
-        for (int test = 0; test < 3; test++) {
+        for (int test = 0; test < (MOVING_SHAPES_ENABLED ? 3 : 2); test++) {
             emptyScene(scene, {test == 0 ? BOUNDARY_PERIODIC : BOUNDARY_ABSORBING});
             const int condition = sceneAddBoundaryCondition(scene, {BOUNDARY_NEUMANN, 0.0, 0.0, 0.0, 0.0, "wall"});
             sceneAddCharge(scene, {0.7, 0.8}, 0.05, 1.0, {{0.9, 0.7}, 0.0, 0.0, {}, 0.0});
@@ -2516,10 +2506,7 @@ int main() {
                 scratch.used = 0;
                 if (!simulationInitialize(simulation, &arena, &scratch, pool, thread_counts[i], scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
                 simulation->uses_avx2 = simulation->uses_avx2 && i > 0;
-                simulation->steps_per_pass = 1 + i % 2;
-                simulation->min_streaming_cells = i == 2 ? 0 : n + 1;
-                simulation->updates_in_place = i == 3;
-                if (i == 3) simulation->columns_per_block = 1;
+                simulation->steps_per_pass = 1 + 5 * i;
                 for (int step = 0; step < total_steps;) step += simulationAdvance(simulation, pool, thread_counts[i], simulation->time_step, call_steps[i] < total_steps - step ? call_steps[i] : total_steps - step, INFINITY);
                 uint64_t hash = 14695981039346656037u;
                 double max_height = 0.0;
@@ -2630,6 +2617,7 @@ int main() {
         check(scenePasteItems(&scenes[1], &scenes[2], {0.1, 0.0}, &pasted) && memcmp(&scenes[1].shapes[7].motion, &motions[3], sizeof(Motion)) == 0, "a copy has other motion");
 
         // The boundary that is drawn is the one of a shape in the new place, and it does not move without motion
+        if (MOVING_SHAPES_ENABLED) {
         const int n = 96;
         emptyScene(&scenes[0], {BOUNDARY_NEUMANN});
         sceneAddCircle(&scenes[0], SHAPE_OBSTACLE, 0, {-0.3, 0.1}, 0.23);
@@ -2671,6 +2659,7 @@ int main() {
         }
         printf("boundary drawn after moving: %d, %d and %d vertices, rms distance %.1e\n", start_count, counts[0], counts[1], sqrt(square_sum / common_count));
         check(start_count > 100 && abs(counts[0] - counts[1]) <= 2 && common_count >= counts[1] - 2 && sqrt(square_sum / common_count) < 0.01, "the boundary that is drawn is not where the shape is");
+        }
         scratch.used = 0;
     }
 

@@ -103,7 +103,7 @@ int main(int argument_count, char** arguments) {
     {
         const double physical_memory = (double)sysconf(_SC_PHYS_PAGES) * (double)sysconf(_SC_PAGESIZE);
         while (max_cells_per_side > 1024
-               && (double)simulationArenaSize(max_cells_per_side, max_thread_count) + (double)simulationScratchSize(max_cells_per_side) > 0.5 * physical_memory) {
+               && (double)simulationArenaSize(max_cells_per_side) + (double)simulationScratchSize(max_cells_per_side) > 0.5 * physical_memory) {
             max_cells_per_side /= 2;
         }
     }
@@ -112,7 +112,7 @@ int main(int argument_count, char** arguments) {
     int max_vertices_per_side = max_cells_per_side < 2048 ? max_cells_per_side : 2048;
     if (grid_size > max_vertices_per_side) max_vertices_per_side = grid_size;
     const size_t scratch_size = simulationScratchSize(max_cells_per_side);
-    MemoryArena arena = memoryArenaCreateFromSystem(simulationArenaSize(max_cells_per_side, max_thread_count) + scratch_size + 7 * (size_t)max_vertices_per_side * max_vertices_per_side * sizeof(float) + 300 * 1024 * 1024);
+    MemoryArena arena = memoryArenaCreateFromSystem(simulationArenaSize(max_cells_per_side) + scratch_size + 7 * (size_t)max_vertices_per_side * max_vertices_per_side * sizeof(float) + 300 * 1024 * 1024);
     MemoryArena scratch = memoryArenaSplit(&arena, scratch_size);
     ThreadPool* pool = memoryArenaPushArray<ThreadPool>(&arena, 1);
     threadPoolInitialize(pool, &arena, max_thread_count);
@@ -153,9 +153,9 @@ int main(int argument_count, char** arguments) {
     Renderer* renderer = memoryArenaPushArray<Renderer>(&arena, 1);
     rendererInitialize(renderer, &scratch, window, (uint32_t)max_vertices_per_side);
     GpuSimulation* gpu = memoryArenaPushArray<GpuSimulation>(&arena, 1);
-    interface->can_use_graphics_device = gpuSimulationInitialize(gpu, renderer, USES_DOUBLE ? 32 : 16, max_vertices_per_side);
+    interface->can_use_graphics_device = GRAPHICS_DEVICE_ENABLED && gpuSimulationInitialize(gpu, renderer, USES_DOUBLE ? 32 : 16, max_vertices_per_side);
     if (!interface->can_use_graphics_device && simulation_device != SIMULATION_DEVICE_PROCESSOR) {
-        fprintf(stderr, "the graphics device can't have the simulation, the processor does it\n");
+        if (GRAPHICS_DEVICE_ENABLED || simulation_device == SIMULATION_DEVICE_GRAPHICS) fprintf(stderr, "the graphics device can't have the simulation, the processor does it\n");
         simulation_device = SIMULATION_DEVICE_PROCESSOR;
     }
     interface->simulation_device = simulation_device;

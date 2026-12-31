@@ -280,7 +280,19 @@ void gpuStageValues(const Simulation* simulation, double time, double time_step,
     for (int step = 0; step < step_count; step++) {
         double boundary_values[4][MAX_BOUNDARY_CONDITIONS];
         Real beam_factors[4][MAX_PULSES][2];
-        simulationStageValues(simulation, time + step * time_step, time_step, boundary_values, beam_factors);
+        // The weights of the values at the start, middle and end of the step in each stage of the Runge-Kutta
+        const double stage_weights[4][3] = {{1.0, 0.0, 0.0}, {1.0 / 2.0, 1.0 / 2.0, 0.0}, {1.0 / 3.0, 2.0 / 3.0, 0.0}, {1.0 / 6.0, 4.0 / 6.0, 1.0 / 6.0}};
+        memset(boundary_values, 0, sizeof(boundary_values));
+        memset(beam_factors, 0, sizeof(beam_factors));
+        for (int moment = 0; moment < 3; moment++) {
+            double moment_values[MAX_BOUNDARY_CONDITIONS] = {};
+            Real moment_factors[MAX_PULSES][2] = {};
+            simulationSourceValues(simulation, time + (step + 0.5 * moment) * time_step, moment_values, moment_factors);
+            for (int stage = 0; stage < 4; stage++) {
+                for (int i = 0; i < MAX_BOUNDARY_CONDITIONS; i++) boundary_values[stage][i] += stage_weights[stage][moment] * moment_values[i];
+                for (int i = 0; i < MAX_PULSES; i++) for (int j = 0; j < 2; j++) beam_factors[stage][i][j] += (Real)(stage_weights[stage][moment] * moment_factors[i][j]);
+            }
+        }
         for (int stage = 0; stage < 4; stage++, values += GPU_VALUES_PER_STAGE) {
             for (int i = 0; i < simulation->boundary_condition_count; i++) values[i] = (float)boundary_values[stage][i];
             for (int i = 0; i < MAX_PULSES; i++) {

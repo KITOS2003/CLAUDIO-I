@@ -142,7 +142,7 @@ int main(int argument_count, char** arguments) {
     const int n = measures ? atoi(arguments[2]) : 256, thread_count = physicalCoreCount();
     if (n < GPU_TILE_SIZE || n > 4096 || n % 4 != 0) fatalError("the cells must be a multiple of 4 between %d and 4096", GPU_TILE_SIZE);
     const size_t scratch_size = simulationScratchSize(n), vertices_size = (size_t)n * n * sizeof(float);
-    MemoryArena arena = memoryArenaCreateFromSystem(2 * simulationArenaSize(n, MAX_THREADS) + 2 * scratch_size + vertices_size + 64 * 1024 * 1024);
+    MemoryArena arena = memoryArenaCreateFromSystem(2 * simulationArenaSize(n) + 2 * scratch_size + vertices_size + 64 * 1024 * 1024);
     MemoryArena scratch = memoryArenaSplit(&arena, scratch_size);
     ThreadPool* pool = memoryArenaPushArray<ThreadPool>(&arena, 1);
     threadPoolInitialize(pool, &arena, MAX_THREADS);
@@ -177,7 +177,7 @@ int main(int argument_count, char** arguments) {
     Simulation* simulations = memoryArenaPushArray<Simulation>(&arena, 2); // the one that goes through the graphics device, and the expected one
     float* expected_amplitudes = memoryArenaPushArray<float>(&arena, (size_t)n * n);
     MemoryArena arenas[2];
-    for (MemoryArena& part : arenas) part = memoryArenaSplit(&arena, simulationArenaSize(n, MAX_THREADS));
+    for (MemoryArena& part : arenas) part = memoryArenaSplit(&arena, simulationArenaSize(n));
     int done_count = 0;
     if (measures) printf("%-24s %10s %10s %10s   ms per step with %d cells per side\n", "scene", "processor", "32 bits", "16 bits", n);
     else printf("%-24s %4s %10s %10s %10s\n", "scene", "bits", "vertices", "fields", "later");
