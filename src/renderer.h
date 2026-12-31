@@ -139,3 +139,8 @@ float* rendererBeginFrame(Renderer* renderer);
 void rendererEndFrame(Renderer* renderer, const RenderSettings* settings, CapturedImage* capture);
 
 void rendererShutdown(Renderer* renderer);
+
+// For what else uses the graphics device. The first one ends the program if the operation has failed
+void vulkanCheck(VkResult result, const char* operation);
+// Memory with the required properties, and the preferred ones if possible. Null if there isn't enough
+VkDeviceMemory tryAllocateGpuMemory(const Renderer* renderer, VkDeviceSize size, uint32_t allowed_types, VkMemoryPropertyFlags required, VkMemoryPropertyFlags preferred);

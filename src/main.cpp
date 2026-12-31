@@ -1,4 +1,5 @@
 #include "base.h"
+#include "gpu_simulation.h"
 #include "image_file.h"
 #include "interface.h"
 #include "memory_arena.h"
@@ -22,6 +23,8 @@
 #include "block_allocator.cpp"
 #include "camera.cpp"
 #include "cut_cells.cpp"
+#include "gpu_simulation.cpp"
+#include "gpu_tables.cpp"
 #include "image_file.cpp"
 #include "interface.cpp"
 #include "linear_algebra.cpp"
@@ -31,7 +34,6 @@
 #include "scene_file.cpp"
 #include "simulation.cpp"
 #include "thread_pool.cpp"
-#include "../prototypes/gpu/gpu_simulation.cpp"
 
 static void glfwErrorCallback(int code, const char* description) {
     fprintf(stderr, "glfw error %d: %s\n", code, description);
@@ -45,7 +47,7 @@ int main(int argument_count, char** arguments) {
     bool pins_threads = true;
     bool starts_in_3d = false, starts_editing = false, ambient_occlusion_enabled = true;
     const char* scene_name = "obstacles";
-    int gpu_bits = 0; // of the prototype of the simulation in the graphics card, without it 0
+    SimulationDevice simulation_device = SIMULATION_DEVICE_PROCESSOR;
 
     for (int i = 1; i < argument_count; i++) {
         if (strcmp(arguments[i], "--3d") == 0) {
@@ -75,14 +77,17 @@ int main(int argument_count, char** arguments) {
             char* end;
             damping = strtod(arguments[++i], &end);
             if (*end || !(damping >= 0.0 && damping <= 100.0)) fatalError("the damping must be a number between 0 and 100");
-        } else if (strcmp(arguments[i], "--gpu-prototype") == 0 && i + 1 < argument_count) {
-            const char* bits = arguments[++i];
-            if (strcmp(bits, "0") != 0 && strcmp(bits, "16") != 0 && strcmp(bits, "32") != 0) fatalError("the bits of the prototype must be 0, 16 or 32");
-            gpu_bits = atoi(bits);
+        } else if (strcmp(arguments[i], "--device") == 0 && i + 1 < argument_count) {
+            const char* names[] = {"automatic", "processor", "graphics"}; // in the order of SimulationDevice
+            int device = 0;
+            i++;
+            while (device < 3 && strcmp(arguments[i], names[device]) != 0) device++;
+            if (device == 3) fatalError("the device must be automatic, processor or graphics");
+            simulation_device = (SimulationDevice)device;
         } else if (strcmp(arguments[i], "--scene") == 0 && i + 1 < argument_count) {
             scene_name = arguments[++i];
         } else {
-            printf("usage: %s [--scene NAME_OR_FILE] [--edit] [--3d] [--no-ao] [--grid SIZE] [--cells-per-vertex COUNT] [--damping VALUE] [--threads COUNT] [--no-pinning] [--gpu-prototype BITS]\nscenes:", arguments[0]);
+            printf("usage: %s [--scene NAME_OR_FILE] [--edit] [--3d] [--no-ao] [--grid SIZE] [--cells-per-vertex COUNT] [--damping VALUE] [--threads COUNT] [--no-pinning] [--device automatic|processor|graphics]\nscenes:", arguments[0]);
             static SceneFileList list;
             sceneDirectoryList(&list);
             for (int j = 0; j < list.count; j++) printf(" %s", list.entries[j].name);
@@ -148,7 +153,12 @@ int main(int argument_count, char** arguments) {
     Renderer* renderer = memoryArenaPushArray<Renderer>(&arena, 1);
     rendererInitialize(renderer, &scratch, window, (uint32_t)max_vertices_per_side);
     GpuSimulation* gpu = memoryArenaPushArray<GpuSimulation>(&arena, 1);
-    if (gpu_bits > 0) gpuSimulationInitialize(gpu, renderer, gpu_bits, max_vertices_per_side);
+    interface->can_use_graphics_device = gpuSimulationInitialize(gpu, renderer, USES_DOUBLE ? 32 : 16, max_vertices_per_side);
+    if (!interface->can_use_graphics_device && simulation_device != SIMULATION_DEVICE_PROCESSOR) {
+        fprintf(stderr, "the graphics device can't have the simulation, the processor does it\n");
+        simulation_device = SIMULATION_DEVICE_PROCESSOR;
+    }
+    interface->simulation_device = simulation_device;
 
     // Names without a slash or an extension are scenes of the project
     {
@@ -175,6 +185,8 @@ int main(int argument_count, char** arguments) {
     const size_t simulation_scratch_start = scratch.used;
     SimulationStatus* status = &interface->status;
     int last_movement_count = 0; // of the simulation
+    SimulationDevice last_simulation_device = simulation_device;
+    bool should_start_gpu = false;
     double pending_time = 0.0; // time that the simulation still has to advance
     double previous_time = glfwGetTime();
     double last_change_time = previous_time; // of anything that is drawn
@@ -199,17 +211,38 @@ int main(int argument_count, char** arguments) {
         pool->pins_threads = interface->pins_threads;
         if (interface->has_input) last_change_time = current_time;
 
-        // The prototype in the graphics card only shows the waves
-        const bool needs_processor = interface->dragged_shape >= 0 || interface->quantity != QUANTITY_WAVE || interface->probe_count > 0 || interface->has_profile || interface->flow_arrows_enabled;
-        const bool is_slow = gpuSimulationIsSlow(gpu);
-        if (gpu->has_started && !interface->should_restart && (needs_processor || is_slow)) {
-            gpuSimulationMoveToProcessor(gpu, simulation);
-            status->notice = is_slow ? "The graphics card was slower than the processor, that continues until the next restart. If its memory is full, closing other programs can help."
-                : "The processor continues until the next restart, the graphics card can only show the waves.";
-            outdated_frame_count = MAX_FRAMES_IN_FLIGHT;
-            interface->should_restart_average = true;
-            previous_time = last_change_time = glfwGetTime();
-            elapsed = 0.0;
+        // The graphics device only has the waves. What is asked for later moves the simulation to the processor
+        {
+            const bool needs_processor = interface->dragged_shape >= 0 || interface->quantity != QUANTITY_WAVE || interface->probe_count > 0 || interface->has_profile || interface->flow_arrows_enabled;
+            const bool is_slow = interface->simulation_device == SIMULATION_DEVICE_AUTOMATIC && gpuSimulationIsSlow(gpu);
+            if (interface->simulation_device != last_simulation_device) {
+                last_simulation_device = interface->simulation_device;
+                should_start_gpu = !gpu->has_started;
+                status->notice = nullptr;
+            }
+            const bool uses_processor = interface->simulation_device == SIMULATION_DEVICE_PROCESSOR;
+            const bool moves = gpu->has_started && (uses_processor || needs_processor || is_slow), starts = should_start_gpu && !uses_processor && status->is_valid;
+            if (interface->should_restart) {
+                // It starts after it
+            } else if (moves) {
+                gpuSimulationMoveToProcessor(gpu, simulation);
+                status->notice = uses_processor ? nullptr
+                    : is_slow ? "The graphics card was slower than the processor, that continues until the next restart. If its memory is full, closing other programs can help."
+                    : "The processor continues until the next restart, the graphics card can only show the waves.";
+            } else if (starts) {
+                should_start_gpu = false;
+                if (needs_processor) status->notice = "The processor does it until the next restart, the graphics card can only show the waves.";
+                else if (!gpuSimulationStart(gpu, simulation, pool, interface->thread_count, (int)interface->settings.grid_size)) {
+                    status->notice = "The processor does this one. The graphics card can't have charges, shapes that move, less than 64 cells per side, more than one per vertex, nor more than what fits in its memory.";
+                }
+            }
+            if ((moves || starts) && !interface->should_restart) {
+                outdated_frame_count = MAX_FRAMES_IN_FLIGHT;
+                if (moves) interface->should_restart_average = true;
+                previous_time = last_change_time = glfwGetTime();
+                elapsed = 0.0;
+            }
+            status->uses_graphics_device = gpu->has_started;
         }
 
         // What is dragged. The first time the simulation has to be prepared for it
@@ -248,9 +281,7 @@ int main(int argument_count, char** arguments) {
                 status->time_step = simulation->time_step;
                 status->speed_ratio = 1.0;
                 status->notice = nullptr;
-                if (gpu_bits > 0 && status->is_valid && !needs_processor && !gpuSimulationStart(gpu, simulation, pool, interface->thread_count, (int)interface->settings.grid_size)) {
-                    status->notice = "The processor does this one: the graphics card can't have charges, shapes that move, less than 64 cells per side, nor more than one per vertex.";
-                }
+                should_start_gpu = true;
                 boundary_vertex_count = last_movement_count = 0;
                 boundary_is_outdated = true;
             }
@@ -400,7 +431,7 @@ int main(int argument_count, char** arguments) {
         }
     }
 
-    if (gpu_bits > 0) gpuSimulationShutdown(gpu);
+    gpuSimulationShutdown(gpu);
     rendererShutdown(renderer);
     interfaceShutdown();
     glfwDestroyWindow(window);

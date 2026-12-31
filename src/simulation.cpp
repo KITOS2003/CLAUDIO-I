@@ -51,9 +51,7 @@ static const int MAX_CHARGES = 256;         // with their copies
 // This is only right if nothing changes across the edge, so the last cells of the domain are
 // repeated in all the layer. The absorption is absorption(t) = MAX_LAYER_ABSORPTION * t^1.5
 // from the edge, t = 0, to the end of the layer. With more, time steps would be smaller.
-static const int LAYER_CELLS = 12;
 static const double MAX_LAYER_ABSORPTION = 2.0; // c / cell_size
-static const int PACKED_LAYER_COLUMNS = 32;     // of the left and right layers together, with the faces at both sides
 
 enum CellState {
     CELL_SOLID,
@@ -913,18 +911,6 @@ static void prepareTask(ThreadPool* pool, int thread_index, int, void* data) {
     #undef IS_FAR_FROM_BOUNDARIES
 }
 
-// In the arrays of the fluxes of the layers, where a row of the grid starts. In the rows of the domain
-// there are only the left and right layers, together. Column i of the right one is at i + rightLayerShift.
-static inline size_t layerRowOffset(const Simulation* simulation, int row) {
-    const int n = simulation->cells_per_side, first_row = simulation->first_row;
-    const int rows_in_domain = row <= first_row ? 0 : row > first_row + n ? n : row - first_row - 1;
-    return (size_t)(row - 1 - rows_in_domain) * simulation->stride + (size_t)rows_in_domain * PACKED_LAYER_COLUMNS;
-}
-
-static inline int rightLayerShift(const Simulation* simulation) {
-    return LAYER_CELLS + 1 - (simulation->first_column + simulation->cells_per_side);
-}
-
 // The last cells of the domain, repeated in the layers. has_changed has the edges where some shape has moved,
 // indexed by DomainEdge, and it is null the first time
 static void computeLayers(PrepareTask* task, const bool* has_changed) {
@@ -1617,6 +1603,36 @@ void simulationShapeShifts(const Simulation* simulation, int shape_index, Vector
 // The weights of the values at the start, middle and end of the step in each stage, see above
 static const double STAGE_WEIGHTS[4][3] = {{1.0, 0.0, 0.0}, {1.0 / 2.0, 1.0 / 2.0, 0.0}, {1.0 / 3.0, 2.0 / 3.0, 0.0}, {1.0 / 6.0, 4.0 / 6.0, 1.0 / 6.0}};
 
+void simulationStageValues(const Simulation* simulation, double time, double time_step, double boundary_values[4][MAX_BOUNDARY_CONDITIONS], Real beam_factors[4][MAX_PULSES][2]) {
+    for (int i = 0; i < simulation->boundary_condition_count; i++) {
+        const BoundaryCondition* condition = &simulation->boundary_conditions[i];
+        double values[3];
+        for (int moment = 0; moment < 3; moment++) {
+            values[moment] = condition->offset
+                + condition->amplitude * sin(condition->angular_frequency * (time + 0.5 * moment * time_step) + condition->phase * M_PI / 180.0);
+        }
+        for (int stage = 0; stage < 4; stage++) {
+            const double* weights = STAGE_WEIGHTS[stage];
+            boundary_values[stage][i] = weights[0] * values[0] + weights[1] * values[1] + weights[2] * values[2];
+        }
+    }
+    for (int i = 0; i < MAX_PULSES; i++) {
+        if (simulation->beam_frequencies[i] == 0.0) continue;
+        double cosines[3], sines[3];
+        for (int moment = 0; moment < 3; moment++) {
+            const double phase = simulation->beam_frequencies[i] * (time + 0.5 * moment * time_step);
+            const double growth = fmin(phase / (2.0 * M_PI * BEAM_START_PERIODS), 1.0), envelope = growth * growth * (3.0 - 2.0 * growth);
+            cosines[moment] = envelope * cos(phase);
+            sines[moment] = envelope * sin(phase);
+        }
+        for (int stage = 0; stage < 4; stage++) {
+            const double* weights = STAGE_WEIGHTS[stage];
+            beam_factors[stage][i][0] = weights[0] * cosines[0] + weights[1] * cosines[1] + weights[2] * cosines[2];
+            beam_factors[stage][i][1] = weights[0] * sines[0] + weights[1] * sines[1] + weights[2] * sines[2];
+        }
+    }
+}
+
 struct AdvanceTask {
     Simulation* simulation;
     double time_step;
@@ -2147,33 +2163,7 @@ static void advanceTask(ThreadPool* pool, int thread_index, int thread_count, vo
         context.uses_result_rows = context.is_streaming || (context.is_in_place && pass_steps == 1);
         step += pass_steps;
         for (int pass_step = 0; pass_step < pass_steps; pass_step++) {
-            for (int i = 0; i < simulation->boundary_condition_count; i++) {
-                const BoundaryCondition* condition = &simulation->boundary_conditions[i];
-                double values[3];
-                for (int moment = 0; moment < 3; moment++) {
-                    values[moment] = condition->offset
-                        + condition->amplitude * sin(condition->angular_frequency * (time + 0.5 * moment * time_step) + condition->phase * M_PI / 180.0);
-                }
-                for (int stage = 0; stage < 4; stage++) {
-                    const double* weights = STAGE_WEIGHTS[stage];
-                    context.boundary_values[4 * pass_step + stage][i] = weights[0] * values[0] + weights[1] * values[1] + weights[2] * values[2];
-                }
-            }
-            for (int i = 0; i < MAX_PULSES; i++) {
-                if (simulation->beam_frequencies[i] == 0.0) continue;
-                double cosines[3], sines[3];
-                for (int moment = 0; moment < 3; moment++) {
-                    const double phase = simulation->beam_frequencies[i] * (time + 0.5 * moment * time_step);
-                    const double growth = fmin(phase / (2.0 * M_PI * BEAM_START_PERIODS), 1.0), envelope = growth * growth * (3.0 - 2.0 * growth);
-                    cosines[moment] = envelope * cos(phase);
-                    sines[moment] = envelope * sin(phase);
-                }
-                for (int stage = 0; stage < 4; stage++) {
-                    const double* weights = STAGE_WEIGHTS[stage];
-                    context.beam_factors[4 * pass_step + stage][i][0] = weights[0] * cosines[0] + weights[1] * cosines[1] + weights[2] * cosines[2];
-                    context.beam_factors[4 * pass_step + stage][i][1] = weights[0] * sines[0] + weights[1] * sines[1] + weights[2] * sines[2];
-                }
-            }
+            simulationStageValues(simulation, time, time_step, &context.boundary_values[4 * pass_step], &context.beam_factors[4 * pass_step]);
             // The density of a charge is the product of a function of the column and another one of the row
             for (int i = 0; i < CHARGE_MOMENTS / 2 * simulation->charge_count; i++) {
                 const Charge* charge = &simulation->charges[i / 3];

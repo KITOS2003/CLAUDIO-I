@@ -85,8 +85,16 @@ struct SimulationStatus {
     char error[512]; // why the current scene can't be simulated
     double time, time_step;
     double speed_ratio; // simulated speed / requested speed
-    const char* notice;  // can be null
+    const char* notice;  // why the graphics device doesn't have the simulation, or null
+    bool uses_graphics_device;
     int cells_per_side, irregular_cell_count;
+};
+
+// Where the steps are done. In the same order as the names in main.cpp and interface.cpp
+enum SimulationDevice {
+    SIMULATION_DEVICE_AUTOMATIC, // in the graphics device, unless it is slower or the scene needs the processor
+    SIMULATION_DEVICE_PROCESSOR,
+    SIMULATION_DEVICE_GRAPHICS,  // also if it is slower
 };
 
 struct Interface {
@@ -104,6 +112,8 @@ struct Interface {
     int max_vertices_per_side;
     int thread_count, max_thread_count;
     bool pins_threads;
+    SimulationDevice simulation_device;
+    bool can_use_graphics_device;
     SimulationStatus status; // written by the main program
     bool has_waited; // written by the main program, nothing was drawn for some time before this frame
     // To know when the next frame would be the same as this one

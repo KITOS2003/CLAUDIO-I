@@ -55,6 +55,7 @@ Together they take about a minute. `./build.sh release` makes only the fast vers
 useful for very big grids. To check that everything works:
 
     build/tests_release
+    build/gpu_tests_release     # the graphics card against the processor
 
 ## Use
 
@@ -72,6 +73,7 @@ useful for very big grids. To check that everything works:
 | `--cells-per-vertex COUNT` | More cells for each vertex, for more precision |
 | `--damping VALUE` | Instead of the one of the scene |
 | `--threads COUNT` | One for each physical core by default |
+| `--device NAME` | Where the waves are computed: `processor` (by default), `graphics` or `automatic` |
 | `--no-ao` | Without ambient occlusion, faster in 3D |
 | `--no-pinning` | Let the system move the threads between cores |
 | `--help` | List the options and the scenes |

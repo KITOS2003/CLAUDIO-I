@@ -122,6 +122,9 @@ QUANTITIES          if (pace) { double t = nowS(); if (t < next) { struct timesp
 '''.replace("QUANTITIES", quantities))
 m = once(m, "        pool->pins_threads = interface->pins_threads;\n", "        pool->pins_threads = interface->pins_threads;\n        PART(1)\n")
 m = once(m, "                pending_time -= wanted_steps", "                steps_total += step_count;\n                pending_time -= wanted_steps")
+# When the graphics device has the simulation, its steps go in the frames before the second one. As many as the processor does
+graphics = "{ const int64_t left = 50 * (int64_t)ceil(until / (50 * simulation->time_step)) - gpu->step_count; if (frame == 1 && gpu->has_started && left > 0) { gpuSimulationRequest(gpu, left > 12 ? 12 : (int)left); frame--; } } " if "gpu->has_started" in m else ""
+if graphics: advance = "if (!gpu->has_started) { " + advance + " } "
 m = once(m, "        float* amplitudes = rendererBeginFrame(renderer);\n", '''        { static const char* path = getenv("CAPTURE"); static int frame; if (path) {
             double until = atof(getenv("UNTIL")); interface->is_paused = true; interface->orbit_enabled = false;
 VISUALIZATION            if (getenv("BROWSER")) { static int frame; ImGuiIO* io = &ImGui::GetIO(); frame++; if (frame == 2 || frame == 3) { io->AddKeyEvent(ImGuiMod_Ctrl, frame == 2); io->AddKeyEvent(ImGuiKey_O, frame == 2); } if (frame == 6) io->AddInputCharactersUTF8(getenv("BROWSER")); }
@@ -131,12 +134,12 @@ VISUALIZATION            if (getenv("BROWSER")) { static int frame; ImGuiIO* io 
                 interface->aligned_items = {1ull << interface->selected_index, 0}; interface->aligned_shape_count = interface->scene->shape_count; interface->aligned_pulse_count = interface->scene->pulse_count; }
             float menu_x, menu_y; bool has_menu = getenv("MENU") && sscanf(getenv("MENU"), "%f,%f", &menu_x, &menu_y) == 2; ImGuiIO* io = &ImGui::GetIO();
             if (has_menu && frame == 2) io->AddMousePosEvent(menu_x, menu_y); if (has_menu && frame == 4) io->AddMouseButtonEvent(1, true); if (has_menu && frame == 6) io->AddMouseButtonEvent(1, false);
-            ++frame; if (frame == 2) { ADVANCE OUTDATES} // the interface of the next frames shows the result
+            GRAPHICS++frame; if (frame == 2) { ADVANCE OUTDATES} // the interface of the next frames shows the result
             if (frame == (getenv("FRAMES") ? atoi(getenv("FRAMES")) : has_menu || getenv("BROWSER") ? 14 : 5)) { capture_now = true; capture_path = path; OUTDATES} } }
         PART(2)
         float* amplitudes = rendererBeginFrame(renderer);
         PART(3)
-'''.replace("OUTDATES", capture_outdates).replace("VISUALIZATION", visualization).replace("ADVANCE", advance))
+'''.replace("OUTDATES", capture_outdates).replace("VISUALIZATION", visualization).replace("ADVANCE", advance).replace("GRAPHICS", graphics))
 end_frame = "        rendererEndFrame(renderer, &interface->settings, captures ? &image : nullptr);\n" if "CapturedImage" in m else "        rendererEndFrame(renderer, &interface->settings);\n"
 m = once(m, end_frame, "        PART(4)\n" + end_frame + "        PART(5)\n")
 write("renderer.cpp", r); write("interface.cpp", u); write("main.cpp", m)

@@ -14,6 +14,7 @@ current source. The git repository starts here: earlier versions are not in it.
     ./build.sh double             # the same with double instead of float
     build/ondas_release --edit    # --help lists the options
     build/tests_release
+    build/gpu_tests_release       # the graphics card against the processor
 
 `main` has everything, also the moving charges and the scene browser. The user pushes to
 GitHub (`origin`) when they want.
@@ -178,6 +179,11 @@ waveguides in crystals), and cutting a pattern with an outline.
 
 Optimization of the steps in the processor is finished, the user said to stop there. The graphics card
 is for later, and the version for the processor stays. See Speed.
+4. **An odd number of steps per frame in the graphics card. For later, the user wants it.** `gpuStepsPerFrame` rounds down to whole
+   passes, of 2 steps with 16 bits. In `crystal` at 2048 in 3D about 3 fit and it does 2: 28% of the requested speed, that could be
+   roughly 40%. The shaders can already do passes of 1 step. To measure before: a step alone takes more than half of a
+   pass of 2, so the third one may not fit in the frame. The main loop also rounds `wanted_steps` to whole passes, and
+   `gpuSimulationIsSlow` uses the same count to decide if it goes to the processor
 
 ## Now: polishing the editor and the usability at 1024
 
@@ -467,10 +473,23 @@ processor at 2048). The amplitudes are only written when the simulation changes
 (`interfaceWaitForChange`). Anything new that moves by itself while paused has to set `is_moving`
 of `Interface`, or it stops 0.25 s after the last input. The tools don't wait, except with `WAITS=1`.
 
-## Simulation in the graphics card, a prototype
+## Simulation in the graphics card
 
-In `prototypes/gpu`, the program only uses it with `--gpu-prototype`. `run.sh` explains how to compare it with the processor. It has all the
-scenes but the ones with charges or shapes that move.
+"Device" in the panel, or `--device automatic|processor|graphics`. **The processor is the default** until the user has tried the other one for a
+while. In `src/gpu_simulation.cpp`, `src/gpu_tables.cpp` and `shaders/simulation_*.comp`, whose variants are in `tools/compile_shaders.sh`.
+
+- It can start from any moment of the simulation of the processor and go back to it, so changing the device doesn't restart the scene
+- It does all the scenes but the ones with charges or shapes that move, only with one cell per vertex and from 64 cells per side. It only shows
+  the wave: dragging, probes, averages, profile and flow move the simulation to the processor when they are asked for, until the next restart
+- "Automatic" also goes to the processor if the graphics card is clearly slower (`gpuSimulationIsSlow`). "Graphics card" never does it for that
+- The program uses 16 bits for the fields, and 32 when it is compiled with double
+- Without the limits that the shaders need (`gpuSimulationInitialize`) the option is not shown, and without memory the processor does it
+- `build/gpu_tests_release` compares it with the processor in all the scenes and with other edges, starting in the middle and going back, without a
+  window. If there is no graphics device it says that nothing was tested. `--time CELLS [SCENES]` measures the ms per step of both
+- `tools/compare_devices.sh` compares the pixels
+- Dedicated cards have not been tested. The processor writes the tables and the vertices directly in the memory of the card, and to be fast there they may need copies
+
+How it got here, and why it is like this. The first versions, with other tile sizes and formats, are in `prototypes/gpu` of commit 54a9759:
 
 - Memory of this one (shared with the processor): reads 39 GB/s, writes 12, both 21.5 with two grids. One dispatch for each stage
   would be about 17 ms per step at 2048, so each group does several steps of a tile in its shared memory
@@ -495,10 +514,8 @@ At 1024 it goes from 0.75 to 1.5 times the speed of the processor with 32 bits.
 
 ### In the program
 
-`--gpu-prototype 16` or `32` (bits) uses it, only with one cell per vertex and showing the wave. With charges, motions, less than 64 cells per
-side or more cells per vertex the processor does it. Dragging, probes, averages, profile and flow move the simulation to the processor when they are
-asked for, until the next restart. The panel says it in both cases. The commands go before the drawing ones of each frame (`record_start` of the renderer), and
-`prototypes/gpu/vertices.comp` writes the amplitudes. How many steps fit in a frame comes from the times of the previous ones.
+The commands go before the drawing ones of each frame (`record_start` of the renderer), and
+`shaders/simulation_vertices.comp` writes the amplitudes. How many steps fit in a frame comes from the times of the previous ones.
 
 The next numbers are from before the absorbing edges, that were closed. At 2048 in full screen with vsync, 60 Hz, `obstacles`. Frames per second and percentage of the requested speed:
 
@@ -509,18 +526,22 @@ The next numbers are from before the absorbing edges, that were closed. At 2048 
 | speed 0.1, 2D and 3D | 60, 100% | 60, 100% | 60, 100% |
 
 At 0.3 in 3D, processor against 16 bits: `heart` 52 fps 99% / 60 100%, `lens` 47 90% / 60 100%, `crystal` 45 87% / 60 100%.
-A step takes the same as alone, 1.2 and 0.9 ms. The last pass of each frame writes the vertices, 0.9 ms more, and with `vertices.comp`, that
+A step takes the same as alone, 1.2 and 0.9 ms. The last pass of each frame writes the vertices, 0.9 ms more, and with `simulation_vertices.comp`, that
 is only for the frames without steps, 3.2. The rest of the frame is 4 ms in 2D and 6 in 3D.
 
-With the absorbing edges, 3D at speed 0.3, processor against 16 bits: `obstacles` 43 fps 53% / 60 73%, `lens` 43 61% / 60 85%, `crystal` 43 59% / 60 56%,
+With the absorbing edges, 3D at speed 0.3, processor against 16 bits: `obstacles` 43 fps 53% / 60 73%, `lens` 43 61% / 60 85%, `crystal` 42 52% / 60 28%,
 `brewster` 43 61% / 60 56%. `laser` 41 57% / 60 56%, `focus` 43 58% / 60 56%, `beats` 43 53% / 60 73%, `periodic` 45 79% / 60 100%.
-With 32 bits `obstacles` has 60 37%. ms per step alone: `obstacles` 1.25 (processor 2.1, 32 bits 1.62), `crystal` 1.63 (2.2, 2.12).
+With 32 bits `obstacles` has 60 37%. ms per step alone: `obstacles` 1.25 (processor 2.1, 32 bits 1.62), `crystal` 2.5 (2.6, 3.2).
 
 - The 12 cells of a layer are 3 blocks, so the grid of the shaders has the layers too, and the values that they add to the fluxes are in other buffers
 - The tiles with layers of a single medium without walls have their own shader (`LAYERS` 1). The general one (2) takes all the registers and is 3 or 4 times slower
 - Nothing comes from the end of a layer, and next to a layer the cells of a closed edge don't use mirror images: those would need the ones of the layer
 - The tiles are centered, or with 16 bits the ones that touch the edges are 255 instead of 172
-- The cells that a beam pushes are in a list for each block, that only the shaders with boundaries read
+- The cells that a beam pushes are in a list for each block, that only the shaders with boundaries read. A wide beam is slow: the one of `crystal`
+  has 14 MB, and without it a step would take 1.6 ms instead of 2.5. A shader only for beams and reading them once per pass were not faster
+- "Automatic" compares with the time of the processor, measured when it starts: 0.17 s in big grids, because with the governor `powersave` the
+  cores need 0.13 to go at full speed and before it a step seems to take 4 ms instead of 2.6. Starting at 2048 takes 0.27 s, after the 0.4 of the simulation.
+  There `crystal` goes to the processor, and `obstacles`, `laser` and `grating` stay
 - With periodic edges the border of a tile is read from the other side, so the grid has to be bigger than a tile
 - `RADV_DEBUG=shaderstats,nocache` shows registers and instructions of each shader
 

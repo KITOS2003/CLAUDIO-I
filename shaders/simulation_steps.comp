@@ -1,15 +1,21 @@
 #version 450
 #extension GL_EXT_control_flow_attributes : require
-// Several time steps of a tile of the grid. See src/simulation.cpp for the stages of a step and IrregularCell.
-// MIXED: the tile has cells that are not regular. SLOPES: with the corner coefficients. LOADS_ONCE: keeps the
-// coefficients instead of reading them in every stage
+// Several time steps of a tile of the grid. See src/simulation.cpp for the stages of a step and IrregularCell, and
+// src/gpu_tables.h for the buffers. tools/compile_shaders.sh has the variants:
+// MIXED: the tile has cells that are not regular, or beams. SLOPES: with the corner coefficients
 // LAYERS: it also has cells of the layers behind the absorbing edges, see computeLayerCells in src/simulation.cpp. With 1
 // their blocks are of a single medium without walls, that is much faster, and there are no boundaries. With 2 they can be any
-// T: cells per side of a tile with its border. STEPS per pass. FORMAT 0: rows of vec2(u, v), 1: blocks of 4x4 cells, 2: blocks in 16 bits
+// BITS of the fields. 32: rows of vec2(u, v). 16: blocks of 4x4 cells, relative to the biggest value of each block
+#define T 64 // cells per side of a tile with its border. It has to match GPU_TILE_SIZE
+#if BITS == 16
+#define STEPS 2 // for each pass, see gpuStepsPerPass
+#else
+#define STEPS 3
+#endif
 layout(constant_id = 0) const int DONE_STEPS = STEPS; // it can do less
 const int H = 4 * STEPS, I = T - 2 * H, B = T / 4;
 layout(local_size_x = T / 4, local_size_y = T / 4) in;
-#if FORMAT == 2
+#if BITS == 16
 struct Block { vec2 scale; uint values[16]; };
 layout(std430, binding = 0) readonly buffer In { Block start[]; };
 layout(std430, binding = 1) writeonly buffer Out { Block result[]; };
@@ -40,13 +46,11 @@ struct BeamBlock { int pulse, next; vec2 values[16]; }; // that multiply the cos
 layout(std430, binding = 11) readonly buffer BeamBlocks { BeamBlock beam_blocks[]; };
 layout(std430, binding = 12) readonly buffer FirstBeams { int first_beams[]; }; // for each block, or -1
 #endif
-// With VERTICES it can also write what is drawn, like vertices.comp but without reading the fields again
-#if VERTICES
+// It can also write what is drawn, like simulation_vertices.comp but without reading the fields again
 layout(constant_id = 1) const bool WRITES_VERTICES = false;
 layout(std430, binding = 6) buffer Amplitudes { float amplitudes[]; };
 layout(std430, binding = 7) buffer Most { uint max_amplitude; };
 shared uint group_max;
-#endif
 #if LAYERS
 struct LayerCell {
     float left, right, bottom, top; // fluxes for each unit of difference
@@ -65,13 +69,7 @@ shared float shared_left[T / 4 * T], shared_bottom[T / 4 * T]; // of the first c
 layout(push_constant) uniform P { int n; float time_step, damping; int first_tile, first_stage, columns, rows, first_column, first_row, tile_shift_x, tile_shift_y, periodic; }; // periodic: 1 along x, 2 along y
 shared float s[T * T];
 #define EACH(k) [[unroll]] for (int k = 0; k < 16; k++)
-int at(ivec2 block, int k) {
-#if FORMAT == 0
-    return (block.y * 4 + (k >> 2)) * columns + block.x * 4 + (k & 3);
-#else
-    return (block.y * (columns / 4) + block.x) * 16 + k;
-#endif
-}
+int at(ivec2 block, int k) { return (block.y * 4 + (k >> 2)) * columns + block.x * 4 + (k & 3); }
 void main() {
     const ivec2 own = ivec2(gl_LocalInvocationID.xy), tile = ivec2(tiles[first_tile + gl_WorkGroupID.x] & 0xffffu, tiles[first_tile + gl_WorkGroupID.x] >> 16), base = tile * I - ivec2(tile_shift_x, tile_shift_y) - H + own * 4;
     float u[16], v[16], su[16], sv[16], coefficient;
@@ -92,7 +90,7 @@ void main() {
 #if MIXED
         first_beam = HAS_BEAMS ? first_beams[mirrored.y * (columns / 4) + mirrored.x] : -1;
 #endif
-#if FORMAT == 2
+#if BITS == 16
         const int b = mirrored.y * (columns / 4) + mirrored.x;
         const vec2 scale = start[b].scale;
         EACH(k) { vec2 x = unpackSnorm2x16(start[b].values[k ^ flip]) * scale; u[k] = x.x; v[k] = x.y; }
@@ -126,10 +124,6 @@ void main() {
 #endif
     const int own_block = (own.y * B + own.x) * 4;
 #endif
-#if MIXED && LOADS_ONCE
-    MixedCell cells[16];
-    if (mixed >= 0) EACH(k) cells[k] = mixed_cells[mixed + (k ^ flip)];
-#endif
     const int corner = own.y * 4 * T + own.x * 4;
     const float steps[4] = float[4](time_step / 4.0, time_step / 3.0, time_step / 2.0, time_step);
     [[unroll]] for (int stage = 0; stage < 4 * DONE_STEPS; stage++) {
@@ -155,11 +149,7 @@ void main() {
             a[k] = coefficient * (l + r + d + t - 4.0 * u[k]) - damping * v[k];
 #if MIXED
             if (mixed >= 0) {
-#if LOADS_ONCE
-                #define CELL cells[k]
-#else
                 #define CELL mixed_cells[mixed + (k ^ flip)]
-#endif
                 vec4 neighbors = CELL.neighbors;
                 if ((flip & 3) != 0) neighbors = neighbors.yxzw;
                 if ((flip & 12) != 0) neighbors = neighbors.xywz;
@@ -217,7 +207,6 @@ void main() {
         memoryBarrierShared(); barrier();
     }
     const bool is_lost = any(lessThan(own, ivec2(STEPS))) || any(greaterThanEqual(own, ivec2(B - STEPS))) || any(lessThan(base, ivec2(0))) || any(greaterThanEqual(base, ivec2(columns, rows)));
-#if VERTICES
     if (WRITES_VERTICES) {
         if (gl_LocalInvocationIndex == 0) group_max = 0;
         memoryBarrierShared(); barrier();
@@ -234,7 +223,6 @@ void main() {
         memoryBarrierShared(); barrier();
         if (gl_LocalInvocationIndex == 0 && group_max > 0) atomicMax(max_amplitude, group_max);
     }
-#endif
     if (is_lost) return;
 #if LAYERS
 #if LAYERS == 1
@@ -244,7 +232,7 @@ void main() {
 #endif
     if (is_layer) EACH(k) result_fluxes[-2 - mixed + k] = LayerFlux(left_added[k], bottom_added[k], WALL_ADDED(k));
 #endif
-#if FORMAT == 2
+#if BITS == 16
     vec2 most = vec2(1e-30);
     EACH(k) most = max(most, abs(vec2(u[k], v[k])));
     const int b = (base.y / 4) * (columns / 4) + base.x / 4;

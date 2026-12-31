@@ -13,12 +13,9 @@ libraries="-Lvendor/lib -limgui -lglfw -lvulkan -lm -static-libgcc
     -Wl,-rpath,$root/vendor/system/wayland/lib:$root/vendor/system/libxkbcommon/lib"
 
 build_program() { # directory with src and shaders, name of the result, options of instrument.py
-    local from=$1 name=$2 shader; shift 2
+    local from=$1 name=$2; shift 2
     python3 tools/instrument.py "$from/src" "$out/$name.src" "$@"
-    for shader in "$from"/shaders/*; do
-        shader=$(basename "$shader")
-        glslang -V --quiet --vn "${shader/./_}_spirv" -o "$out/$name.src/${shader/./_}.spirv.h" "$from/shaders/$shader"
-    done
+    tools/compile_shaders.sh "$from/shaders" "$out/$name.src"
     gcc $flags -I"$out/$name.src" -I"$from/src" $includes "$config" ${build_options:--O3 -DDEBUG_BUILD=0} "$out/$name.src/main.cpp" -o "build/tools_$name" $libraries
 }
 

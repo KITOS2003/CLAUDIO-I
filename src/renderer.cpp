@@ -37,7 +37,7 @@ static const int MAX_BLOCKS_PER_SIDE = 64;
 
 static const VkFormat DEPTH_FORMAT = VK_FORMAT_D32_SFLOAT;
 
-static void vulkanCheck(VkResult result, const char* operation) {
+void vulkanCheck(VkResult result, const char* operation) {
     if (result < 0) fatalError("%s failed (VkResult %d)", operation, (int)result);
 }
 
@@ -47,8 +47,8 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL vulkanDebugCallback(VkDebugUtilsMessageSev
     return VK_FALSE;
 }
 
-static VkDeviceMemory allocateGpuMemory(const Renderer* renderer, VkDeviceSize size, uint32_t allowed_types,
-                                        VkMemoryPropertyFlags required, VkMemoryPropertyFlags preferred) {
+VkDeviceMemory tryAllocateGpuMemory(const Renderer* renderer, VkDeviceSize size, uint32_t allowed_types,
+                                    VkMemoryPropertyFlags required, VkMemoryPropertyFlags preferred) {
     const VkPhysicalDeviceMemoryProperties* properties = &renderer->memory_properties;
     VkMemoryPropertyFlags attempts[2] = {required | preferred, required};
     for (VkMemoryPropertyFlags wanted : attempts) {
@@ -61,7 +61,14 @@ static VkDeviceMemory allocateGpuMemory(const Renderer* renderer, VkDeviceSize s
             if (vkAllocateMemory(renderer->device, &allocate_info, nullptr, &memory) == VK_SUCCESS) return memory;
         }
     }
-    fatalError("could not allocate %llu bytes of GPU memory", (unsigned long long)size);
+    return VK_NULL_HANDLE;
+}
+
+static VkDeviceMemory allocateGpuMemory(const Renderer* renderer, VkDeviceSize size, uint32_t allowed_types,
+                                        VkMemoryPropertyFlags required, VkMemoryPropertyFlags preferred) {
+    const VkDeviceMemory memory = tryAllocateGpuMemory(renderer, size, allowed_types, required, preferred);
+    if (!memory) fatalError("could not allocate %llu bytes of GPU memory", (unsigned long long)size);
+    return memory;
 }
 
 static VkImageView createImageView(VkDevice device, VkImage image, VkFormat format, VkImageAspectFlags aspect) {

@@ -95,6 +95,8 @@ struct Charge {
 // Of the layers behind the absorbing edges, see simulation.cpp. What they add to the flux
 // from the left, to the one from below, and to the one that goes to walls.
 const int LAYER_FIELDS = 3;
+const int LAYER_CELLS = 12;          // thickness of the layers behind the absorbing edges
+const int PACKED_LAYER_COLUMNS = 32; // of the left and right layers together, with the faces at both sides
 
 struct SimulationFields {
     Real* displacement;
@@ -224,10 +226,26 @@ static inline int simulationCell(const Simulation* simulation, int column, int r
     return (row + simulation->first_row + 1) * simulation->stride + column + simulation->first_column + 1;
 }
 
+// In the arrays of the fluxes of the layers, where a row of the grid starts. In the rows of the domain
+// there are only the left and right layers, together. Column i of the right one is at i + rightLayerShift.
+static inline size_t layerRowOffset(const Simulation* simulation, int row) {
+    const int n = simulation->cells_per_side, first_row = simulation->first_row;
+    const int rows_in_domain = row <= first_row ? 0 : row > first_row + n ? n : row - first_row - 1;
+    return (size_t)(row - 1 - rows_in_domain) * simulation->stride + (size_t)rows_in_domain * PACKED_LAYER_COLUMNS;
+}
+
+static inline int rightLayerShift(const Simulation* simulation) {
+    return LAYER_CELLS + 1 - (simulation->first_column + simulation->cells_per_side);
+}
+
 const double MAX_SHAPE_SPEED = 0.5; // of moving shapes, relative to the waves. More has not been tested, and from 1 the waves could not get away
 
 const int MIN_CELLS_PER_SIDE = 8;
 const int MAX_CELLS_PER_SIDE = 8192;
+
+// For the four stages of the step that starts at a time: the values of the boundary conditions, and what multiplies the two
+// values that each beam has in a cell. Only of the pulses that are beams
+void simulationStageValues(const Simulation* simulation, double time, double time_step, double boundary_values[4][MAX_BOUNDARY_CONDITIONS], Real beam_factors[4][MAX_PULSES][2]);
 
 // Upper bound of what simulationInitialize needs from each arena.
 size_t simulationArenaSize(int cells_per_side, int max_thread_count);

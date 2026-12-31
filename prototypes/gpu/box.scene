@@ -1,8 +1,0 @@
-# Empty box, to measure the fastest case
-wave_speed 1
-damping 0
-
-boundary reflecting neumann
-edges reflecting reflecting reflecting reflecting
-
-pulse 0 0 0.1 1

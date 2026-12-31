@@ -1,39 +1,14 @@
-// What the shaders of the prototype read, made from a simulation of the processor. Used by tile.cpp and by the program
+#include "gpu_tables.h"
 
-struct BlockInfo { float coefficient; int mixed; };
-struct MixedCell { float neighbors[4]; float diagonal, damping, source; int condition; float corners[4]; };
-struct LayerCell { float left, right, bottom, top, wall, factor, damping, absorption_x, absorption_y, face_absorption_x, face_absorption_y, source; int condition; };
-struct LayerFlux { float left, bottom, wall; };
-struct GpuConstants { int n; float time_step, damping; int first_tile, first_stage, columns, rows, first_column, first_row, tile_shift_x, tile_shift_y, periodic; };
-struct BeamBlock { int pulse, next; float values[16][2]; }; // the cells that a beam pushes in a block
-
-static_assert(MAX_BOUNDARY_CONDITIONS == 32 && MAX_PULSES == 16);
-const int GPU_VALUES_PER_STAGE = MAX_BOUNDARY_CONDITIONS + 2 * MAX_PULSES;
-
-const int GPU_TILE_KINDS = 4; // without boundaries, with them, with simple absorbing layers and no boundaries, and with any layers and boundaries
-
-struct GpuTables {
-    BlockInfo* blocks; // of 4x4 cells
-    MixedCell* mixed_cells;
-    int mixed_count;
-    bool has_slopes;
-    LayerCell* layer_cells; // of the blocks behind the absorbing edges
-    int layer_cell_count;
-    uint32_t* tiles; // by kind. Column and row, 16 bits each
-    int tile_counts[GPU_TILE_KINDS];
-    int tile_count, solid_tile_count;
-    BeamBlock* beam_blocks;
-    int beam_block_count; // 0 without beams
-    int* first_beams;     // for each block, or -1
-    int tile_shift_x, tile_shift_y; // cells of the first tiles that are out of the grid, so that what is left over is at both sides
-};
+#include <math.h>
+#include <string.h>
 
 static int blockOutside(int block, int blocks_per_side, bool is_periodic) {
     if (is_periodic) return (block + blocks_per_side) % blocks_per_side;
     return block < 0 ? -1 - block : block >= blocks_per_side ? 2 * blocks_per_side - 1 - block : block;
 }
 
-static int gpuPeriodicEdges(const Simulation* simulation) { return (simulation->is_periodic[0] ? 1 : 0) | (simulation->is_periodic[1] ? 2 : 0); }
+int gpuPeriodicEdges(const Simulation* simulation) { return (simulation->is_periodic[0] ? 1 : 0) | (simulation->is_periodic[1] ? 2 : 0); }
 
 // Column and row of the grid, starting at 1. Returns false if it has two walls that oscillate
 static bool gpuFillLayerCell(const Simulation* simulation, int column, int row, LayerCell* result) {
@@ -67,7 +42,7 @@ static bool gpuFillLayerCell(const Simulation* simulation, int column, int row, 
     return true;
 }
 
-// All its cells are of the same medium, without walls. See LAYERS in tile.comp
+// All its cells are of the same medium, without walls. See LAYERS in shaders/simulation_steps.comp
 static bool gpuLayerBlockIsSimple(const Simulation* simulation, const LayerCell* cells, int first_column, int first_row) {
     const float flux = cells[5].left, factor = cells[5].factor;
     for (int k = 0; k < 16; k++) {
@@ -80,16 +55,15 @@ static bool gpuLayerBlockIsSimple(const Simulation* simulation, const LayerCell*
     return true;
 }
 
-// The arena needs room for 130 bytes per cell, although most of it is not touched
-// Returns false if the prototype can't do the scene
-static bool gpuBuildTables(GpuTables* tables, const Simulation* simulation, MemoryArena* arena, int tile_size, int steps_per_pass) {
+bool gpuBuildTables(GpuTables* tables, const Simulation* simulation, MemoryArena* arena, int steps_per_pass) {
+    const int tile_size = GPU_TILE_SIZE;
     // With the layers
     const int columns = simulation->columns, rows = simulation->rows, blocks_x = columns / 4, blocks_y = rows / 4, border = 4 * steps_per_pass;
     const int first_column = simulation->first_column, first_row = simulation->first_row, n = simulation->cells_per_side;
     const size_t cell_count = (size_t)columns * rows;
     static_assert(LAYER_CELLS % 4 == 0);
     *tables = {};
-    // Nor what moves. And a tile can't have both sides of the grid
+    // A tile can't have both sides of the grid
     if (simulation->charge_count > 0 || simulation->preparation || n % 4 != 0 || n < tile_size) return false;
     tables->has_slopes = simulation->has_slope_jumps;
 
@@ -234,9 +208,9 @@ static bool gpuBuildTables(GpuTables* tables, const Simulation* simulation, Memo
     return true;
 }
 
-static size_t gpuFieldsSize(const Simulation* simulation, int format) {
+size_t gpuFieldsSize(const Simulation* simulation, int bits) {
     const size_t cell_count = (size_t)simulation->columns * simulation->rows;
-    return format == 2 ? cell_count / 16 * 72 : cell_count * 8;
+    return bits == 16 ? cell_count / 16 * 72 : cell_count * 8;
 }
 
 // Where the processor has the values that a layer adds to the fluxes of a cell of the grid, starting at 1
@@ -245,8 +219,7 @@ static size_t gpuLayerFluxIndex(const Simulation* simulation, int column, int ro
     return layerRowOffset(simulation, row) + column + (is_in_row && column > simulation->first_column ? rightLayerShift(simulation) : 0);
 }
 
-// Like the buffers of the shader: with format 2, blocks with a scale and 16 bits
-static void gpuPackFields(const Simulation* simulation, const BlockInfo* blocks, int format, void* fields, LayerFlux* layer_fluxes) {
+void gpuPackFields(const Simulation* simulation, const BlockInfo* blocks, int bits, void* fields, LayerFlux* layer_fluxes) {
     const int columns = simulation->columns, blocks_x = columns / 4, block_count = blocks_x * (simulation->rows / 4);
     for (int block = 0; block < block_count; block++) {
         float u[16], v[16], most[2] = {1e-30f, 1e-30f};
@@ -256,7 +229,7 @@ static void gpuPackFields(const Simulation* simulation, const BlockInfo* blocks,
             v[k] = simulation->fields.velocity[cell];
             most[0] = fmaxf(most[0], fabsf(u[k]));
             most[1] = fmaxf(most[1], fabsf(v[k]));
-            if (format == 0) {
+            if (bits == 32) {
                 float* result = (float*)fields + 2 * ((size_t)row * columns + column);
                 result[0] = u[k];
                 result[1] = v[k];
@@ -267,15 +240,14 @@ static void gpuPackFields(const Simulation* simulation, const BlockInfo* blocks,
                 layer_fluxes[-2 - blocks[block].mixed + k] = {(float)fluxes[0][index], (float)fluxes[1][index], (float)fluxes[2][index]};
             }
         }
-        if (format != 2) continue;
+        if (bits != 16) continue;
         uint32_t* result = (uint32_t*)fields + (size_t)block * 18;
         memcpy(result, most, sizeof(most));
         for (int k = 0; k < 16; k++) result[2 + k] = ((uint32_t)lrintf(u[k] / most[0] * 32767.0f) & 0xffff) | (uint32_t)lrintf(v[k] / most[1] * 32767.0f) << 16;
     }
 }
 
-// The opposite. Only the cells with fluid, the others are always 0
-static void gpuUnpackFields(Simulation* simulation, const BlockInfo* blocks, int format, const void* fields, const LayerFlux* layer_fluxes) {
+void gpuUnpackFields(Simulation* simulation, const BlockInfo* blocks, int bits, const void* fields, const LayerFlux* layer_fluxes) {
     const int columns = simulation->columns, blocks_x = columns / 4;
     for (int row = 0; row < simulation->rows; row++) {
         for (int column = 0; column < columns; column++) {
@@ -284,12 +256,12 @@ static void gpuUnpackFields(Simulation* simulation, const BlockInfo* blocks, int
             const size_t block = (size_t)(row / 4) * blocks_x + column / 4;
             const int k = row % 4 * 4 + column % 4;
             float values[2];
-            if (format == 2) {
+            if (bits == 16) {
                 const uint32_t* start = (const uint32_t*)fields + block * 18;
-                const uint32_t bits = start[2 + k];
+                const uint32_t packed = start[2 + k];
                 memcpy(values, start, sizeof(values));
-                values[0] *= (float)(int16_t)(bits & 0xffff) / 32767.0f;
-                values[1] *= (float)(int16_t)(bits >> 16) / 32767.0f;
+                values[0] *= (float)(int16_t)(packed & 0xffff) / 32767.0f;
+                values[1] *= (float)(int16_t)(packed >> 16) / 32767.0f;
             } else memcpy(values, (const float*)fields + 2 * ((size_t)row * columns + column), sizeof(values));
             simulation->fields.displacement[cell] = values[0];
             simulation->fields.velocity[cell] = values[1];
@@ -304,27 +276,17 @@ static void gpuUnpackFields(Simulation* simulation, const BlockInfo* blocks, int
     }
 }
 
-// Of the boundary conditions and the beams, for each stage from a time
-static void gpuStageValues(const Simulation* simulation, double time, double time_step, int stage_count, float* values) {
-    for (int stage = 0; stage < stage_count; stage++) {
-        for (int i = 0; i < simulation->boundary_condition_count; i++) {
-            const BoundaryCondition* condition = &simulation->boundary_conditions[i];
-            double value = condition->offset;
-            for (int moment = 0; moment < 3; moment++) {
-                value += STAGE_WEIGHTS[stage % 4][moment] * condition->amplitude * sin(condition->angular_frequency * (time + (stage / 4 + 0.5 * moment) * time_step) + condition->phase * M_PI / 180.0);
+void gpuStageValues(const Simulation* simulation, double time, double time_step, int step_count, float* values) {
+    for (int step = 0; step < step_count; step++) {
+        double boundary_values[4][MAX_BOUNDARY_CONDITIONS];
+        Real beam_factors[4][MAX_PULSES][2];
+        simulationStageValues(simulation, time + step * time_step, time_step, boundary_values, beam_factors);
+        for (int stage = 0; stage < 4; stage++, values += GPU_VALUES_PER_STAGE) {
+            for (int i = 0; i < simulation->boundary_condition_count; i++) values[i] = (float)boundary_values[stage][i];
+            for (int i = 0; i < MAX_PULSES; i++) {
+                if (simulation->beam_frequencies[i] == 0.0) continue;
+                for (int j = 0; j < 2; j++) values[MAX_BOUNDARY_CONDITIONS + 2 * i + j] = (float)beam_factors[stage][i][j];
             }
-            values[stage * GPU_VALUES_PER_STAGE + i] = (float)value;
-        }
-        for (int i = 0; i < MAX_PULSES; i++) {
-            double cosine = 0.0, sine = 0.0;
-            for (int moment = 0; moment < 3 && simulation->beam_frequencies[i] != 0.0; moment++) {
-                const double phase = simulation->beam_frequencies[i] * (time + (stage / 4 + 0.5 * moment) * time_step);
-                const double growth = fmin(phase / (2.0 * M_PI * BEAM_START_PERIODS), 1.0), envelope = growth * growth * (3.0 - 2.0 * growth);
-                cosine += STAGE_WEIGHTS[stage % 4][moment] * envelope * cos(phase);
-                sine += STAGE_WEIGHTS[stage % 4][moment] * envelope * sin(phase);
-            }
-            values[stage * GPU_VALUES_PER_STAGE + MAX_BOUNDARY_CONDITIONS + 2 * i] = (float)cosine;
-            values[stage * GPU_VALUES_PER_STAGE + MAX_BOUNDARY_CONDITIONS + 2 * i + 1] = (float)sine;
         }
     }
 }

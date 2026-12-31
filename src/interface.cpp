@@ -1160,7 +1160,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             if (!interface->is_paused && status->speed_ratio < 0.9) {
                 ImGui::TextColored(ImVec4(1.0f, 0.7f, 0.25f, 1.0f), "Slow motion: %.0f%% of the requested speed", status->speed_ratio * 100.0);
             }
-            if (status->notice) ImGui::TextWrapped("%s", status->notice);
+            if (status->notice && interface->simulation_device == SIMULATION_DEVICE_GRAPHICS) ImGui::TextWrapped("%s", status->notice);
         }
 
         ImGui::SeparatorText("Resolution");
@@ -1189,6 +1189,16 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         if (status->is_valid) {
             ImGui::TextDisabled("%d x %d cells, %d next to a boundary", status->cells_per_side, status->cells_per_side, status->irregular_cell_count);
             ImGui::TextDisabled("Time step %.3g", status->time_step);
+        }
+
+        if (interface->can_use_graphics_device) {
+            int device = interface->simulation_device;
+            if (ImGui::Combo("Device", &device, "Automatic\0Processor\0Graphics card\0")) interface->simulation_device = (SimulationDevice)device;
+            ImGui::SetItemTooltip("Where the waves are computed. The graphics card is smoother in big grids");
+            if (device == SIMULATION_DEVICE_AUTOMATIC && status->is_valid) {
+                ImGui::TextDisabled("Now the %s", status->uses_graphics_device ? "graphics card" : "processor");
+                if (status->notice) ImGui::SetItemTooltip("%s", status->notice);
+            }
         }
 
         if (ImGui::TreeNode("Processor")) {

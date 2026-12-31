@@ -10,21 +10,7 @@ done
 mkdir -p build
 PATH="$PWD/vendor/system/glslang-bin/bin:$PATH"
 
-for shader in grid.vert grid.frag occlusion_heights.comp occlusion.comp; do
-    name=${shader/./_}
-    glslang -V --quiet --vn ${name}_spirv -o build/$name.spirv.h shaders/$shader
-done
-
-# The prototype of the simulation in the graphics card. Its variants are the ones of prototypes/gpu/run.sh
-for bits in "32 -DFORMAT=0 -DSTEPS=3" "16 -DFORMAT=2 -DSTEPS=2"; do
-    read -r name options <<< "$bits"
-    options+=" -DT=64 -DLOADS_ONCE=0 -DVERTICES=1"
-    for variant in "plain 0 0 0" "mixed 1 0 0" "slopes 1 1 0" "simple_layers 0 0 1" "layers 1 0 2" "layers_slopes 1 1 2"; do
-        read -r variant mixed slopes layers <<< "$variant"
-        glslang -V --quiet --vn gpu_${name}_${variant}_spirv -DMIXED=$mixed -DSLOPES=$slopes -DLAYERS=$layers $options -o build/gpu_${name}_$variant.spirv.h prototypes/gpu/tile.comp
-    done
-    glslang -V --quiet --vn gpu_${name}_vertices_spirv $options -o build/gpu_${name}_vertices.spirv.h prototypes/gpu/vertices.comp
-done
+tools/compile_shaders.sh shaders build
 
 common="-std=c++20 -fno-exceptions -fno-rtti -fno-threadsafe-statics -Wall -Wextra -Wno-missing-field-initializers
     -Ibuild -isystem vendor/glfw/include -isystem vendor/vulkan-headers/include
@@ -52,6 +38,8 @@ for configuration in ${configurations:-debug release}; do
     jobs+=($!)
     gcc $common ${!configuration} src/tests.cpp -o build/tests_$configuration$suffix -lm -static-libgcc &
     jobs+=($!)
+    gcc $common ${!configuration} src/gpu_tests.cpp -o build/gpu_tests_$configuration$suffix $link &
+    jobs+=($!)
 done
 for job in "${jobs[@]}"; do wait $job; done
-ls build/ondas_* build/tests_*
+ls build/ondas_* build/tests_* build/gpu_tests_*
