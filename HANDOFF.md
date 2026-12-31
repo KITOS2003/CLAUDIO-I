@@ -173,6 +173,11 @@ Asked by the user: "Dynamic" in the motion of a charge, with a mass and an initi
   - `two_streams`: 256 electrons. The first mode grows as exp(1.1 t), and 1.09 in theory. With shorter bunches the collisions hide it: what matters is the wavelength and the density
   - `recombination`: 256 charges. The distance to the closest opposite one goes from 0.106 to 0.045, and to the closest equal one it stays in 0.09 to 0.1
   - The step of most of them is limited by the plasma frequency, so `push_interval` is only 1 to 3 up to 1024
+- Forces, 2026-12-31: `sumOfProducts` with vectors of gcc, that doesn't find them by itself (SSE2 and AVX2 give the same bits), each side between two rows is added once,
+  `static_slopes` is only read if there is something (`has_static_slopes`), and the magnetic field uses the tables of the last current (`last_slot`). ms per step with 8 threads
+  at 1024: plasma from 2.24 to 1.32, plasma_mirror from 3.38 to 2.42, two_streams from 1.48 to 1.16, recombination from 1.96 to 1.48
+  - What is left at 1024 with 8 threads: the forces are still 33 to 50% of the step, and they take up to twice as long as with their cells in the cache. Computing them in the sweep, when
+    it leaves each row in its last step, would avoid reading the grid again. Not done. The tables are 7 to 15%, one value at a time
 - The start with periodic edges was slow, 24 s at 1024 with 256 charges: `stillChargeField` calculated 11 images in each cell. `addPeriodicField` has the functions of columns and rows
   apart, 1 s, the same field up to rounding. And 256 charges of radius 0.03 now also fit in small grids (`CHARGE_EXTRA_VALUES`)
 

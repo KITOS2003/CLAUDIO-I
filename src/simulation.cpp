@@ -1829,6 +1829,7 @@ static bool addStaticField(Simulation* simulation, ThreadPool* pool, int thread_
     for (int i = 0; i < wall_cell_count; i++) task.wall_diagonals[task.wall_cells[i].wall] += (double)task.wall_cells[i].flux;
     threadPoolRun(pool, thread_count < n ? thread_count : n, staticFieldTask, &task);
     simulation->static_iteration_count = task.iteration_count;
+    simulation->has_static_slopes = true;
     scratch->used = scratch_start;
     return true;
 }
@@ -1861,6 +1862,7 @@ static void includeStaticField(Simulation* simulation) {
         for (size_t cell = 0; cell < cell_count; cell++) simulation->slopes[i][cell] += simulation->static_slopes[i][cell];
         memset(simulation->static_slopes[i], 0, cell_count * sizeof(Real));
     }
+    simulation->has_static_slopes = false;
     memset(start_u, 0, cell_count * sizeof(Real));
 }
 
@@ -2950,6 +2952,7 @@ static const int MIN_BAND_ROWS = 8; // for one step in each pass, and 4 more for
 struct LeapfrogTask {
     Simulation* simulation;
     double time_step;
+    int last_slot; // of charge_moments, with the last step of the previous pass. -1 if there isn't any
     int max_step_count;
     double max_seconds;
     int steps_per_pass;
@@ -3059,14 +3062,32 @@ static void computeChargeMoments(const Simulation* simulation, double time, int 
     }
 }
 
+// The sum of weights * (values + others) in some columns. The compiler doesn't find by itself how to do it with vectors. The order of
+// the additions is always the same, with any size of them in the processor
+typedef Real RealVector __attribute__((vector_size(32), aligned(sizeof(Real)), may_alias));
+template <bool HAS_OTHERS> static inline __attribute__((always_inline)) double sumOfProducts(const Real* weights, const Real* values, const Real* others, int first, int last) {
+    const int LANES = sizeof(RealVector) / sizeof(Real);
+    #define PRODUCTS(i) (*(const RealVector*)(weights + (i)) * (HAS_OTHERS ? *(const RealVector*)(values + (i)) + *(const RealVector*)(others + (i)) : *(const RealVector*)(values + (i))))
+    RealVector sums[2] = {};
+    int i = first;
+    for (; i + 2 * LANES - 1 <= last; i += 2 * LANES) sums[0] += PRODUCTS(i), sums[1] += PRODUCTS(i + LANES);
+    if (i + LANES - 1 <= last) sums[0] += PRODUCTS(i), i += LANES;
+    #undef PRODUCTS
+    Real rest = 0;
+    for (; i <= last; i++) rest += weights[i] * (HAS_OTHERS ? values[i] + others[i] : values[i]);
+    sums[0] += sums[1];
+    double sum = (double)rest;
+    for (int lane = 0; lane < LANES; lane++) sum += (double)sums[0][lane];
+    return sum;
+}
+
 // The force of the electric field on a charge is minus the change of the energy of the waves when it moves, divided by the distance. So each face
 // counts as much as the current of the charge changes its slope, and the energy that the charge gets is the one that the waves lose, also in
 // cut cells and in lenses. Both forces are averages in all its width, and it also feels its own field: that is what it loses when it radiates
-static Vector2 electricForce(const Simulation* simulation, const ChargeMoment* charge) {
+template <bool HAS_STATIC_SLOPES> static inline __attribute__((always_inline)) Vector2 electricForceOfCells(const Simulation* simulation, const ChargeMoment* charge) {
     const int n = simulation->cells_per_side, rows = simulation->rows, columns = simulation->columns, last_index = charge->count - 2;
     const size_t stride = simulation->stride;
     const Real *column_centers = charge->column_centers, *column_faces = charge->column_faces;
-    const int LANES = 8;
     double sum_x = 0.0, sum_y = 0.0;
     for (int image = 0; image < 9; image++) {
         const int columns_away = image % 3 - 1, rows_away = image / 3 - 1;
@@ -3074,6 +3095,9 @@ static Vector2 electricForce(const Simulation* simulation, const ChargeMoment* c
         const int start = charge->first_column + columns_away * n;
         const int first_column = start > 1 ? start : 1, last_column = start + last_index < columns ? start + last_index : columns;
         if (first_column > last_column) continue;
+        // The upper side of a row is the lower one of the next: what its cells had in it
+        int top_row = -1, top_first = 0, top_last = 0;
+        double top_part = 0.0;
         for (int j = 0; j <= last_index; j++) {
             const int row = charge->first_row + j + rows_away * n;
             if (row < 1 || row > rows) continue;
@@ -3086,20 +3110,15 @@ static Vector2 electricForce(const Simulation* simulation, const ChargeMoment* c
                 const int run_first = (int)(run->first_cell - row_start), run_last = run_first + run->cell_count - 1;
                 const int first = run_first > first_column ? run_first : first_column, last = run_last < last_column ? run_last : last_column;
                 if (first > last) continue;
-                // In parts, that the compiler can compute together
-                Real parts_x[LANES] = {}, parts_y[LANES] = {};
-                for (int i = first; i <= last; i += LANES) {
-                    const int count = last - i + 1 < LANES ? last - i + 1 : LANES;
-                    const Real *centers = column_centers + (i - start), *faces = column_faces + (i - start);
-                    #define ADD_CELL(lane) \
-                        parts_x[lane] += centers[lane] * (row_face * (bottom[i + lane] + static_bottom[i + lane]) + next_row_face * (top[i + lane] + static_top[i + lane])); \
-                        parts_y[lane] += faces[lane] * (left[i + lane] + static_left[i + lane]) + faces[lane + 1] * (left[i + lane + 1] + static_left[i + lane + 1]);
-                    if (count == LANES) for (int lane = 0; lane < LANES; lane++) { ADD_CELL(lane) }
-                    else for (int lane = 0; lane < count; lane++) { ADD_CELL(lane) }
-                    #undef ADD_CELL
-                }
-                double part_x = 0.0, part_y = 0.0;
-                for (int lane = 0; lane < LANES; lane++) part_x += (double)parts_x[lane], part_y += (double)parts_y[lane];
+                // Each side between two cells of the run counts for both of them
+                const Real *centers = column_centers - start, *faces = column_faces - start;
+                const double bottom_part = top_row == row - 1 && top_first == first && top_last == last ? top_part : sumOfProducts<HAS_STATIC_SLOPES>(centers, bottom, static_bottom, first, last);
+                const double left_part = sumOfProducts<HAS_STATIC_SLOPES>(faces, left, static_left, first, last);
+                top_part = sumOfProducts<HAS_STATIC_SLOPES>(centers, top, static_top, first, last);
+                top_row = row, top_first = first, top_last = last;
+                const double part_x = (double)row_face * bottom_part + (double)next_row_face * top_part;
+                const Real first_left = HAS_STATIC_SLOPES ? left[first] + static_left[first] : left[first], last_left = HAS_STATIC_SLOPES ? left[last + 1] + static_left[last + 1] : left[last + 1];
+                const double part_y = 2.0 * left_part - (double)(faces[first] * first_left) + (double)(faces[last + 1] * last_left);
                 const double flux = simulation->mass[run->first_cell] * (double)run->coefficient;
                 sum_x += flux * part_x;
                 sum_y += flux * (double)row_center * part_y;
@@ -3150,9 +3169,22 @@ static Vector2 electricForce(const Simulation* simulation, const ChargeMoment* c
     return {factor * sum_x, -factor * sum_y};
 }
 
+template <bool HAS_STATIC_SLOPES> static Vector2 electricForceSse2(const Simulation* simulation, const ChargeMoment* charge) {
+    return electricForceOfCells<HAS_STATIC_SLOPES>(simulation, charge);
+}
+
+template <bool HAS_STATIC_SLOPES> __attribute__((target("avx2"))) static Vector2 electricForceAvx2(const Simulation* simulation, const ChargeMoment* charge) {
+    return electricForceOfCells<HAS_STATIC_SLOPES>(simulation, charge);
+}
+
+static Vector2 electricForce(const Simulation* simulation, const ChargeMoment* charge) {
+    if (simulation->has_static_slopes) return simulation->uses_avx2 ? electricForceAvx2<true>(simulation, charge) : electricForceSse2<true>(simulation, charge);
+    return simulation->uses_avx2 ? electricForceAvx2<false>(simulation, charge) : electricForceSse2<false>(simulation, charge);
+}
+
 // The average of the wave in the charge, multiplied by it
-static double magneticFieldOnCharge(const Simulation* simulation, const ChargeMoment* charge) {
-    const int n = simulation->cells_per_side, LANES = 8;
+static inline __attribute__((always_inline)) double magneticFieldOfCells(const Simulation* simulation, const ChargeMoment* charge) {
+    const int n = simulation->cells_per_side;
     double sum = 0.0;
     for (int image = 0; image < 9; image++) {
         const int columns_away = image % 3 - 1, rows_away = image / 3 - 1;
@@ -3164,16 +3196,18 @@ static double magneticFieldOnCharge(const Simulation* simulation, const ChargeMo
             if (row < 1 || row > simulation->rows) continue;
             const Real* v = simulation->fields.velocity + (size_t)row * simulation->stride;
             const Real* centers = charge->column_centers - start;
-            Real parts[LANES] = {};
-            int i = first;
-            for (; i + LANES - 1 <= last; i += LANES) for (int lane = 0; lane < LANES; lane++) parts[lane] += centers[i + lane] * v[i + lane];
-            for (; i <= last; i++) parts[0] += centers[i] * v[i];
-            double row_sum = 0.0;
-            for (Real part : parts) row_sum += (double)part;
-            sum += row_sum * (double)charge->row_centers[j];
+            sum += sumOfProducts<false>(centers, v, nullptr, first, last) * (double)charge->row_centers[j];
         }
     }
     return sum * charge->strength * simulation->cell_size * simulation->cell_size;
+}
+
+__attribute__((target("avx2"))) static double magneticFieldAvx2(const Simulation* simulation, const ChargeMoment* charge) {
+    return magneticFieldOfCells(simulation, charge);
+}
+
+static double magneticFieldOnCharge(const Simulation* simulation, const ChargeMoment* charge) {
+    return simulation->uses_avx2 ? magneticFieldAvx2(simulation, charge) : magneticFieldOfCells(simulation, charge);
 }
 
 // The equations keep what a charge loses at an absorbing edge there, see updateStaticField. If the fields push something it has to be
@@ -3435,8 +3469,9 @@ static int advanceCharges(ThreadPool* pool, int thread_index, LeapfrogTask* task
             computeChargeMoment(simulation, first, charge->position, charge->velocity, FORCE_MOMENTS);
             charge->force = electricForce(simulation, moment);
             // The wave is a bit earlier than the slopes: first where the charge was then, and what it changes since that along the path as in the last interval
-            computeChargeMoment(simulation, first, {charge->position.x - simulation->slope_lead * charge->velocity.x, charge->position.y - simulation->slope_lead * charge->velocity.y}, charge->velocity, FORCE_MOMENTS);
-            const double magnetic_field = magneticFieldOnCharge(simulation, moment);
+            // The last current was there too
+            if (task->last_slot < 0) computeChargeMoment(simulation, first, {charge->position.x - simulation->slope_lead * charge->velocity.x, charge->position.y - simulation->slope_lead * charge->velocity.y}, charge->velocity, FORCE_MOMENTS);
+            const double magnetic_field = magneticFieldOnCharge(simulation, task->last_slot < 0 ? moment : &simulation->charge_moments[(size_t)task->last_slot * simulation->charge_count + first]);
             charge->magnetic_field = magnetic_field + (simulation->has_pushed ? simulation->slope_lead / (interval * task->time_step) * (magnetic_field - charge->previous_magnetic_field) : 0.0);
             charge->previous_magnetic_field = magnetic_field;
             const Vector2 position = charge->position;
@@ -3461,6 +3496,7 @@ static int advanceCharges(ThreadPool* pool, int thread_index, LeapfrogTask* task
             simulation->time += task->time_step;
         }
         findRowCharges(simulation, 0, steps);
+        task->last_slot = steps - 1;
         if (has_free_charges && steps_since_push == 0) simulation->velocity_age = half_interval, simulation->has_pushed = true;
         simulation->steps_since_push = has_free_charges ? (steps_since_push + steps) % interval : 0;
         // Always at the same steps, also if they are asked for in other parts
@@ -3648,6 +3684,7 @@ int simulationAdvance(Simulation* simulation, ThreadPool* pool, int thread_count
     task.time_step = time_step;
     task.max_step_count = max_step_count < 1 ? 1 : max_step_count;
     task.max_seconds = max_seconds;
+    task.last_slot = -1;
 
     // Bands with a similar amount of work. Relative to a regular cell, measured
     {

@@ -220,6 +220,7 @@ struct Simulation {
     // does not push anything either: it is only here, until static_time, and it is only read to show it. static_displacement is the part of it that
     // is the slope of something, next to walls with a fixed value
     Real* static_slopes[2];
+    bool has_static_slopes; // if not they are zeros
     Real* static_displacement;
     double static_time;
     int static_iteration_count; // of the last time
