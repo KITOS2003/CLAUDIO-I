@@ -83,8 +83,9 @@ struct BeamRun {
     int first_value; // two for each cell, that multiply the cosine and the sine of the phase
 };
 
-// A copy of a charge. Being J the current that it carries, its density times its velocity, Maxwell's equations
-// give  density * u_tt = div(stiffness * (grad(u) + P))  with P = (J_y, -J_x) / c. That is, P is added to the slope
+// A copy of a charge. Being J the current that it carries, its density times its velocity, Maxwell's equations for the wave H
+// give  density * H_tt = div(stiffness * (grad(H) + p))  with p = (J_y, -J_x) / c. Their integral in time is the same with the
+// displacement and P, the integral of p: what the charges have left where they passed, the trail. P is added to the slope
 // in every flux between two cells, with the coefficient that this already has. The total never changes.
 struct Charge {
     Vector2 position, center; // at the start, its own and the one of all its copies
@@ -101,7 +102,6 @@ const int PACKED_LAYER_COLUMNS = 32; // of the left and right layers together, w
 // The wave that is shown is the velocity, and the displacement its integral in time, from 0 at the start. Both follow the
 // same equation, but only the integral has the simple conditions in walls and lenses that move, and its slope turned by 90
 // degrees is the electric field when the wave is the magnetic one. The sources are integrated too, see simulationStageValues.
-// With charges, for now, the wave is the displacement: see is_integrated and simulationWave
 struct SimulationFields {
     Real* displacement;
     Real* velocity;
@@ -142,7 +142,7 @@ struct Simulation {
     double regular_coefficient; // outside of the lenses
     bool is_periodic[2];
     bool has_slope_jumps; // some corner coefficients are not zero
-    bool is_integrated;   // see SimulationFields
+    bool is_integrated;   // see SimulationFields. Only some tests of exact solutions change it
 
     // Only change the speed, the result is the same
     bool uses_avx2;
@@ -196,10 +196,15 @@ struct Simulation {
     size_t charge_value_count; // numbers that each thread needs in charge_values
     Real* charge_values;       // see advanceTask
     struct ChargeMoment* charge_moments; // CHARGE_MOMENTS of each charge, for each thread
-    // Prototype, null if it is not used: the integral of P in time, multiplied by the size of a cell, across the left and
-    // the lower face of each cell. In each row, the cells from start to end have some. The end is 0 without them
+    // The trail of the charges: the integral of P in time, multiplied by the size of a cell, across the left and the lower face of
+    // each cell. The rows and columns out of the grid have the ones of the other side if it is periodic. In each row, the cells from
+    // start to end have some around. The end is 0 without them. All null without charges
     Real* trail[2];
     int *trail_row_starts, *trail_row_ends;
+    uint8_t* displacement_is_kept; // from here to steps_until_fold, see foldTrailTask
+    int *fold_row_starts, *fold_row_ends;
+    Real max_displacement;
+    int steps_until_fold;
     BoundarySource* sources;
     int source_count;
     BoundaryPoint* boundary_points; // sorted by cell
@@ -269,10 +274,6 @@ const int MAX_CELLS_PER_SIDE = 8192;
 // For the four stages of the step that starts at a time: the values of the boundary conditions, and what multiplies the two
 // values that each beam has in a cell. Only of the pulses that are beams. They are the integrals from the start if is_integrated
 void simulationStageValues(const Simulation* simulation, double time, double time_step, double boundary_values[4][MAX_BOUNDARY_CONDITIONS], Real beam_factors[4][MAX_PULSES][2]);
-
-size_t simulationTrailSize(const Simulation* simulation);
-void simulationUseTrail(Simulation* simulation, MemoryArena* arena); // after simulationInitialize
-void simulationFoldTrail(Simulation* simulation, double max_displacement); // from time to time, see simulation.cpp
 
 // Upper bound of what simulationInitialize needs from each arena.
 size_t simulationArenaSize(int cells_per_side, int max_thread_count);

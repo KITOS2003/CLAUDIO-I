@@ -2148,11 +2148,11 @@ int main() {
                     // Between the four cells around it, or in the center of one
                     const int column = (sample % sample_side) * cells_per_sample + cells_per_sample / 2, row = (sample / sample_side) * cells_per_sample + cells_per_sample / 2;
                     double value = 0.0;
-                    for (int j = 0; j < 4; j++) value += 0.25 * simulation->fields.displacement[simulationCell(simulation, column - (cells_per_sample % 2 ? 0 : j % 2), row - (cells_per_sample % 2 ? 0 : j / 2))];
+                    for (int j = 0; j < 4; j++) value += 0.25 * simulationWave(simulation)[simulationCell(simulation, column - (cells_per_sample % 2 ? 0 : j % 2), row - (cells_per_sample % 2 ? 0 : j / 2))];
                     errors[i] = fmax(errors[i], fabs(value - exact[sample]));
                     max_exact = fmax(max_exact, fabs(exact[sample]));
                 }
-                for (int cell = 0; cell < n * n; cell++) total += simulation->fields.displacement[simulationCell(simulation, cell % n, cell / n)] / (n * n);
+                for (int cell = 0; cell < n * n; cell++) total += simulationWave(simulation)[simulationCell(simulation, cell % n, cell / n)] / (n * n);
             }
             printf("at %.2f times the speed of the waves: height %.3f, errors %.1e %.1e %.1e, order %.2f, average %.1e\n", hypot(velocity.x, velocity.y) / wave_speed, max_exact, errors[0], errors[1], errors[2], log2(errors[1] / errors[2]), total);
             check(errors[2] < 0.01 * max_exact && log2(errors[1] / errors[2]) > 1.8, "the field of a charge is not the exact one");
@@ -2182,7 +2182,7 @@ int main() {
                     const int step_count = (int)ceil(duration / simulation->time_step);
                     simulationAdvance(simulation, pool, core_count, duration / step_count, step_count, INFINITY);
                     for (int cell = 0; cell < n * n; cell++) {
-                        const Real value = simulation->fields.displacement[simulationCell(simulation, cell % n + (side - n) / 2, cell / n + (side - n) / 2)];
+                        const Real value = simulationWave(simulation)[simulationCell(simulation, cell % n + (side - n) / 2, cell / n + (side - n) / 2)];
                         if (moment > 0) {
                             heights_after[moment - 1] = fmax(heights_after[moment - 1], fabs(value));
                             continue;
@@ -2219,7 +2219,7 @@ int main() {
                 for (int sample = 0; sample < sample_side * sample_side; sample++) {
                     const int column = (sample % sample_side) * cells_per_sample + cells_per_sample / 2, row = (sample / sample_side) * cells_per_sample + cells_per_sample / 2;
                     double value = 0.0;
-                    for (int j = 0; j < 4; j++) value += 0.25 * simulation->fields.displacement[simulationCell(simulation, column - j % 2, row - j / 2)];
+                    for (int j = 0; j < 4; j++) value += 0.25 * simulationWave(simulation)[simulationCell(simulation, column - j % 2, row - j / 2)];
                     const double distance = hypot(-1.0 + (sample % sample_side + 0.5) * 2.0 / sample_side, -1.0 + (sample / sample_side + 0.5) * 2.0 / sample_side);
                     samples[i][sample] = test == 1 && distance < 0.47 ? 0.0 : value;
                 }
@@ -2232,6 +2232,83 @@ int main() {
             for (double& difference : differences) difference = sqrt(difference / height);
             printf("%s: relative differences %.1e %.1e %.1e, order %.2f\n", test == 0 ? "through glass" : "against a conductor", differences[0], differences[1], differences[2], log2(differences[1] / differences[2]));
             check(differences[2] < 0.01 && log2(differences[1] / differences[2]) > 1.6, "the field of a charge does not converge");
+        }
+
+        // What is in the trail and what is in the displacement does not matter: with a limit that is much smaller the wave is the same.
+        // Through glass, next to walls and layers, and with things that move or that the waves push
+        for (int test = 0; test < 6; test++) {
+            emptyScene(scene, {test == 1 ? BOUNDARY_ABSORBING : BOUNDARY_PERIODIC});
+            const int condition = sceneAddBoundaryCondition(scene, {test == 0 ? BOUNDARY_DIRICHLET : BOUNDARY_NEUMANN, 0.0, 0.0, 0.0, 0.0, "wall"});
+            sceneAddCharge(scene, {-0.6, 0.05}, 0.07, 1.0, {{0.7, 0.1}, 0.0, 0.0, {}, 0.0});
+            sceneAddCharge(scene, {0.1, -0.7}, 0.07, -0.6, {{}, 0.0, 200.0, {0.2, 0.0}, 0.0});
+            sceneAddCircle(scene, test == 0 || test == 2 || test == 5 ? SHAPE_OBSTACLE : SHAPE_LENS, condition, {0.1, 0.1}, 0.35);
+            if (scene->shapes[0].type == SHAPE_LENS) {
+                scene->shapes[0].wave_speed = 0.6;
+                scene->shapes[0].slope_ratio = 2.25;
+            }
+            if (test == 2 || test == 3) scene->shapes[0].motion = {{0.15, 0.1}, 0.0, 0.0, {}, 0.0};
+            if (test >= 4) scene->shapes[0].motion.free_density = 20.0;
+            const int n = 96;
+            arena.used = charges_start;
+            Real* expected = memoryArenaPushArray<Real>(&arena, n * n);
+            const size_t runs_start = arena.used;
+            double max_error = 0.0, max_height = 0.0, displacements[2] = {};
+            for (int i = 0; i < 2; i++) {
+                arena.used = runs_start;
+                scratch.used = 0;
+                if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+                simulation->max_displacement = i == 0 ? (Real)1000 : (Real)0.01;
+                simulationAdvance(simulation, pool, core_count, simulation->time_step, 400, INFINITY);
+                for (int cell = 0; cell < n * n; cell++) {
+                    const int grid_cell = simulationCell(simulation, cell % n, cell / n);
+                    const Real value = simulationWave(simulation)[grid_cell];
+                    displacements[i] = fmax(displacements[i], fabs(simulation->fields.displacement[grid_cell]));
+                    if (i == 0) expected[cell] = value;
+                    max_height = fmax(max_height, fabs(value));
+                    if (!(fabs(value - expected[cell]) <= max_error)) max_error = fabs(value - expected[cell]);
+                }
+            }
+            const char* names[6] = {"Dirichlet wall", "glass and layers", "conductor that moves", "glass that moves", "free glass", "free conductor"};
+            printf("trail, %s: displacements up to %.3f or %.3f, the wave changes %.1e of %.2f\n", names[test], displacements[0], displacements[1], max_error, max_height);
+            check(max_error < (USES_DOUBLE ? 1e-9 : 2e-3) * max_height, "the wave depends on what is in the trail");
+        }
+
+        // Against a conductor and through glass, that move and uncover places where the charge has been
+        for (int test = 0; test < 2; test++) {
+            const int sides[4] = {48, 96, 192, 384}, sample_side = 48;
+            static double samples[4][sample_side * sample_side];
+            for (int i = 0; i < 4; i++) {
+                const int cells_per_sample = sides[i] / sample_side;
+                arena.used = charges_start;
+                scratch.used = 0;
+                emptyScene(scene, {BOUNDARY_NEUMANN});
+                sceneAddCharge(scene, {-0.7, 0.05}, 0.1, 1.0, {{0.9, 0.1}, 0.0, 0.0, {}, 0.0});
+                sceneAddCircle(scene, test == 0 ? SHAPE_LENS : SHAPE_OBSTACLE, 0, {0.1, 0.0}, 0.4);
+                scene->shapes[0].motion.velocity = {-0.15, 0.2};
+                if (test == 0) {
+                    scene->shapes[0].wave_speed = 0.6;
+                    scene->shapes[0].slope_ratio = 1.0 / 0.36;
+                }
+                if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, sides[i], MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+                const double end_time = 0.9;
+                const int step_count = (int)ceil(end_time / simulation->time_step);
+                simulationAdvance(simulation, pool, core_count, end_time / step_count, step_count, INFINITY);
+                for (int sample = 0; sample < sample_side * sample_side; sample++) {
+                    const int column = (sample % sample_side) * cells_per_sample + cells_per_sample / 2, row = (sample / sample_side) * cells_per_sample + cells_per_sample / 2;
+                    double value = 0.0;
+                    for (int j = 0; j < 4; j++) value += 0.25 * simulationWave(simulation)[simulationCell(simulation, column - j % 2, row - j / 2)];
+                    const double distance = hypot(-1.0 + (sample % sample_side + 0.5) * 2.0 / sample_side - 0.1 + 0.15 * end_time, -1.0 + (sample / sample_side + 0.5) * 2.0 / sample_side - 0.2 * end_time);
+                    samples[i][sample] = distance < 0.5 && (test == 1 || distance > 0.3) ? 0.0 : value;
+                }
+            }
+            double differences[3] = {}, height = 0.0;
+            for (int sample = 0; sample < sample_side * sample_side; sample++) {
+                height += samples[3][sample] * samples[3][sample];
+                for (int i = 0; i < 3; i++) differences[i] += pow(samples[i][sample] - samples[i + 1][sample], 2.0);
+            }
+            for (double& difference : differences) difference = sqrt(difference / height);
+            printf("%s that moves: relative differences %.1e %.1e %.1e, order %.2f\n", test == 0 ? "glass" : "conductor", differences[0], differences[1], differences[2], log2(differences[1] / differences[2]));
+            check(differences[2] < 0.02 && differences[2] < 0.65 * differences[1], "the field of a charge does not converge next to something that moves");
         }
 
         // It doesn't depend on the threads, nor on how many steps are asked for each time, with everything together
@@ -2268,7 +2345,7 @@ int main() {
                         memcpy(&bits, &value, sizeof(value));
                         hash = (hash ^ bits) * 1099511628211u;
                     }
-                    if (!(fabs(values[0]) <= max_height)) max_height = fabs(values[0]);
+                    if (!(fabs(values[1]) <= max_height)) max_height = fabs(values[1]);
                 }
                 if (i == 0) expected = hash;
                 check(hash == expected, "with charges the result depends on the threads or the calls");

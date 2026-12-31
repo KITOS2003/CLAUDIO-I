@@ -16,8 +16,21 @@ current source. The git repository starts here: earlier versions are not in it.
     build/tests_release
     build/gpu_tests_release       # the graphics card against the processor
 
-`main` has everything, also the moving charges and the scene browser. The user pushes to
-GitHub (`origin`) when they want.
+`main` has everything until the graphics card. The branch `potential-prototype` has the work agreed with the user on 2026-12-31, in this
+order: the right equation for moving conductors and light drag (done), and then the analogy with electromagnetism, computing
+the electric field (the equation is ready for it, see "The analogy with electromagnetism"). The user pushes to GitHub (`origin`)
+when they want.
+
+## The analogy with electromagnetism
+
+- The wave H is the magnetic field out of the plane. What evolves is w, its integral in time (`fields.displacement`), and H is w_t
+  (`fields.velocity`, what is shown, see `simulationWave`). Glass is epsilon = slope ratio = n^2, with the speed 1/n. A Neumann wall is a
+  perfect conductor, a Dirichlet one a perfect magnetic conductor
+- With w the walls and the lenses that move have simple conditions: c^2 w_n + V_n w_t = 0 in a conductor
+- The electric field comes from the slope: epsilon E = D(0) + c (w_y, -w_x) - (the integral of the current). Nothing shows it yet. The
+  field of the charges at the start, D(0), is not computed: it doesn't change H, but the energy of scenes with charges
+  and the push of their static field on free shapes don't have it
+- Sources are integrated too. In a closed box w grows like the average of H by the time, the same everywhere: it changes nothing
 
 ## Scene browser
 
@@ -32,10 +45,17 @@ GitHub (`origin`) when they want.
 
 - A charge is a kind of `Pulse` (`is_charge`), so selecting, copying and repeating it already worked. In the files, `charge`
   followed by `moves` or `turns`. It is a Gaussian, without cut cells: at 1024 the four scenes run at full speed
-- u is the magnetic field out of the plane, not the potential: with a constant Gaussian as the source the average of u would grow
-  forever. The source is the curl of the current. `addCharges` adds P = (J_y, -J_x) / c to the slope between
-  two cells, with the coefficients that they already have, so cut cells, conductors (Neumann) and glass (slope ratio
-  n^2) need nothing special, and the average of u never changes
+- The source is the curl of the current J. In w it is its integral in time, the trail P (`trail`): what each charge has left where
+  it passed. Being p = (J_y, -J_x) / c, P is the integral of p, and it is added to the slope of w between two cells, with the coefficients
+  that they already have. Cut cells, conductors and glass need nothing special, and the average of H never changes. Don't
+  call it Q, that is a charge
+- Everything that reads the slope of w has to add the trail: fluxes, corners, drag, momentum, uncovered cells, push on free shapes,
+  energy and flow
+- `foldTrailTask`, every 64 steps: only the slope of w plus P matters, so what w has over a limit goes to P, and none of them loses
+  precision. With other limits the wave changes 1e-13 in double, also with things that move. Not with Dirichlet walls that move
+- A pass of two steps does the same sums as two passes, in the same order (`addCurrents`), so the result is still the same to the last bit
+- Against the previous equation, that evolved H: 2e-5 to 3e-4 after 12 units of time with 256 cells. At 1024, in ms per step, before and
+  after: antenna 0.9 and 1.2, cherenkov 1.7 and 2.6, smith_purcell 1.5 and 2.5, synchrotron 0.9 and 1.1
 - Exact against the Fourier modes in a periodic domain: order 2.0, slower and faster than the waves. Order 1.98 through glass and
   against a conductor, compared with finer grids
 - Scenes: `antenna`, `synchrotron`, `cherenkov` and `smith_purcell`. In the last one the waves go in the directions that the
@@ -45,7 +65,7 @@ GitHub (`origin`) when they want.
   0.7 c and 2% at 1.6 c, two units of time after leaving. The field that it would still have outside is missing
 - It comes back through periodic edges. A charge that starts moving at t = 0 sends a ring: the field starts at zero. In `cherenkov` they
   start out of the domain to avoid it
-- Dirichlet walls do nothing special to the current that touches them, they are not anything usual for this field
+- Dirichlet walls do nothing special to the current that touches them, nor to the trail that is left there
 - They follow their path: they don't lose energy, nor feel the waves. The electric field in the plane is not computed
 - With the speed over what the time step allows, it gets shorter so that they advance half of their radius at most
 
