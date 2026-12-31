@@ -15,6 +15,16 @@ for shader in grid.vert grid.frag occlusion_heights.comp occlusion.comp; do
     glslang -V --quiet --vn ${name}_spirv -o build/$name.spirv.h shaders/$shader
 done
 
+# The prototype of the simulation in the graphics card. Its variants are the ones of prototypes/gpu/run.sh
+for bits in "32 -DFORMAT=0 -DSTEPS=3" "16 -DFORMAT=2 -DSTEPS=2"; do
+    read -r name options <<< "$bits"
+    options+=" -DT=64 -DLOADS_ONCE=0"
+    glslang -V --quiet --vn gpu_${name}_plain_spirv -DMIXED=0 -DSLOPES=0 $options -o build/gpu_${name}_plain.spirv.h prototypes/gpu/tile.comp
+    glslang -V --quiet --vn gpu_${name}_mixed_spirv -DMIXED=1 -DSLOPES=0 $options -o build/gpu_${name}_mixed.spirv.h prototypes/gpu/tile.comp
+    glslang -V --quiet --vn gpu_${name}_slopes_spirv -DMIXED=1 -DSLOPES=1 $options -o build/gpu_${name}_slopes.spirv.h prototypes/gpu/tile.comp
+    glslang -V --quiet --vn gpu_${name}_vertices_spirv $options -o build/gpu_${name}_vertices.spirv.h prototypes/gpu/vertices.comp
+done
+
 common="-std=c++20 -fno-exceptions -fno-rtti -fno-threadsafe-statics -Wall -Wextra -Wno-missing-field-initializers
     -Ibuild -isystem vendor/glfw/include -isystem vendor/vulkan-headers/include
     -isystem vendor/imgui -isystem vendor/imgui/backends -DIMGUI_USER_CONFIG=\"../../src/imgui_config.h\""

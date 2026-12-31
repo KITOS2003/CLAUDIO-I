@@ -31,6 +31,7 @@
 #include "scene_file.cpp"
 #include "simulation.cpp"
 #include "thread_pool.cpp"
+#include "../prototypes/gpu/gpu_simulation.cpp"
 
 static void glfwErrorCallback(int code, const char* description) {
     fprintf(stderr, "glfw error %d: %s\n", code, description);
@@ -44,6 +45,7 @@ int main(int argument_count, char** arguments) {
     bool pins_threads = true;
     bool starts_in_3d = false, starts_editing = false, ambient_occlusion_enabled = true;
     const char* scene_name = "obstacles";
+    int gpu_bits = -1; // of the prototype. With 0 only the scenes are simplified, to compare
 
     for (int i = 1; i < argument_count; i++) {
         if (strcmp(arguments[i], "--3d") == 0) {
@@ -73,10 +75,14 @@ int main(int argument_count, char** arguments) {
             char* end;
             damping = strtod(arguments[++i], &end);
             if (*end || !(damping >= 0.0 && damping <= 100.0)) fatalError("the damping must be a number between 0 and 100");
+        } else if (strcmp(arguments[i], "--gpu-prototype") == 0 && i + 1 < argument_count) {
+            const char* bits = arguments[++i];
+            if (strcmp(bits, "0") != 0 && strcmp(bits, "16") != 0 && strcmp(bits, "32") != 0) fatalError("the bits of the prototype must be 0, 16 or 32");
+            gpu_bits = atoi(bits);
         } else if (strcmp(arguments[i], "--scene") == 0 && i + 1 < argument_count) {
             scene_name = arguments[++i];
         } else {
-            printf("usage: %s [--scene NAME_OR_FILE] [--edit] [--3d] [--no-ao] [--grid SIZE] [--cells-per-vertex COUNT] [--damping VALUE] [--threads COUNT] [--no-pinning]\nscenes:", arguments[0]);
+            printf("usage: %s [--scene NAME_OR_FILE] [--edit] [--3d] [--no-ao] [--grid SIZE] [--cells-per-vertex COUNT] [--damping VALUE] [--threads COUNT] [--no-pinning] [--gpu-prototype BITS]\nscenes:", arguments[0]);
             static SceneFileList list;
             sceneDirectoryList(&list);
             for (int j = 0; j < list.count; j++) printf(" %s", list.entries[j].name);
@@ -141,6 +147,8 @@ int main(int argument_count, char** arguments) {
 
     Renderer* renderer = memoryArenaPushArray<Renderer>(&arena, 1);
     rendererInitialize(renderer, &scratch, window, (uint32_t)max_vertices_per_side);
+    GpuSimulation* gpu = memoryArenaPushArray<GpuSimulation>(&arena, 1);
+    if (gpu_bits > 0) gpuSimulationInitialize(gpu, renderer, gpu_bits, max_vertices_per_side);
 
     // Names without a slash or an extension are scenes of the project
     {
@@ -191,7 +199,7 @@ int main(int argument_count, char** arguments) {
         if (interface->has_input) last_change_time = current_time;
 
         // What is dragged. The first time the simulation has to be prepared for it
-        if (interface->dragged_shape >= 0 && status->is_valid && !interface->should_restart) {
+        if (interface->dragged_shape >= 0 && status->is_valid && !interface->should_restart && !gpu->has_started) {
             const Scene* scene = &interface->history[interface->history_position];
             if (!simulationIsMovable(simulation, interface->dragged_shape)) {
                 status->is_valid = simulationMakeMovable(simulation, &arena, simulation_arena_start, &scratch, simulation_scratch_start, pool, interface->thread_count, scene, (uint64_t)1 << interface->dragged_shape, status->error, sizeof(status->error));
@@ -221,15 +229,26 @@ int main(int argument_count, char** arguments) {
                 arena.used = simulation_arena_start;
                 scratch.used = simulation_scratch_start; // the previous one may still have a part of it, if something moved
                 status->cells_per_side = (int)interface->settings.grid_size * interface->cells_per_vertex;
+                static Scene simplified_scene;
+                if (gpu_bits >= 0) {
+                    simplified_scene = *scene;
+                    gpuSimplifyScene(&simplified_scene);
+                    scene = &simplified_scene;
+                }
+                gpuSimulationStop(gpu); // it reads the simulation
                 status->is_valid = simulationInitialize(simulation, &arena, &scratch, pool, interface->thread_count, scene, status->cells_per_side, max_thread_count, status->error, sizeof(status->error));
                 status->time_step = simulation->time_step;
                 status->speed_ratio = 1.0;
+                if (gpu_bits > 0 && status->is_valid) gpuSimulationStart(gpu, simulation, (int)interface->settings.grid_size);
                 boundary_vertex_count = last_movement_count = 0;
                 boundary_is_outdated = true;
             }
             previous_time = glfwGetTime();
             last_change_time = previous_time;
             outdated_frame_count = MAX_FRAMES_IN_FLIGHT;
+        } else if (gpu->has_started && interface->should_step) {
+            gpuSimulationRequest(gpu, 1);
+            last_change_time = glfwGetTime();
         } else if (status->is_valid && interface->should_step) {
             simulationAdvance(simulation, pool, interface->thread_count, simulation->time_step, 1, INFINITY);
             interfaceSampleProbes(interface);
@@ -244,20 +263,23 @@ int main(int argument_count, char** arguments) {
             pending_time += elapsed * interface->simulation_speed;
             int wanted_steps = (int)(pending_time / simulation->time_step);
             // A step alone takes almost as long as a whole pass, so what is left after the whole ones waits for the next frame
-            if (wanted_steps > simulation->steps_per_pass) wanted_steps -= wanted_steps % simulation->steps_per_pass;
+            const int steps_per_pass = gpu->has_started ? gpu->steps_per_pass : simulation->steps_per_pass;
+            if (wanted_steps > steps_per_pass) wanted_steps -= wanted_steps % steps_per_pass;
             if (wanted_steps > 0) {
-                int step_count = simulationAdvance(simulation, pool, interface->thread_count, simulation->time_step, wanted_steps, max_seconds_per_frame);
-                interfaceSampleProbes(interface);
+                int step_count = gpu->has_started ? gpuSimulationRequest(gpu, wanted_steps)
+                    : simulationAdvance(simulation, pool, interface->thread_count, simulation->time_step, wanted_steps, max_seconds_per_frame);
+                if (!gpu->has_started) interfaceSampleProbes(interface);
                 boundary_is_outdated = boundary_is_outdated || simulation->movement_count != last_movement_count;
                 last_movement_count = simulation->movement_count;
-                outdated_frame_count = MAX_FRAMES_IN_FLIGHT;
+                if (!gpu->has_started) outdated_frame_count = MAX_FRAMES_IN_FLIGHT;
                 // The time of the steps that didn't fit is lost
                 pending_time -= wanted_steps * simulation->time_step;
                 status->speed_ratio += 0.1 * ((double)step_count / wanted_steps - status->speed_ratio);
             }
         }
         interface->should_step = false;
-        status->time = status->is_valid ? simulation->time : 0.0;
+        status->time = !status->is_valid ? 0.0 : gpu->has_started ? gpu->time : simulation->time;
+        if (gpu->has_started) interface->quantity = QUANTITY_WAVE;
 
         if (interface->quantity != last_quantity) {
             const bool had_averages = last_quantity == QUANTITY_AVERAGE_AMPLITUDE || last_quantity == QUANTITY_INTENSITY;
@@ -328,8 +350,15 @@ int main(int argument_count, char** arguments) {
         if (outdated_frame_count > 0) {
             for (int i = 0; i < boundary_vertex_count; i++) amplitudes[boundary_vertices[i]] = boundary_amplitudes[i];
             outdated_frame_count--;
+            gpu->frame_versions[renderer->frame_index] = -1; // these are the ones of the start
             // It grows at once and decreases slowly, or the colors would blink with every oscillation
             RenderSettings* settings = &interface->settings;
+            if (interface->automatic_range) settings->amplitude_range = fmaxf(fmaxf(settings->max_amplitude, settings->amplitude_range * expf(-0.5f * (float)elapsed)), 1e-4f);
+        }
+        // The ones of the last time that these amplitudes were written
+        else if (gpu->has_started && gpu->has_max_amplitude[renderer->frame_index]) {
+            RenderSettings* settings = &interface->settings;
+            settings->max_amplitude = *(const float*)gpu->max_amplitudes[renderer->frame_index].data;
             if (interface->automatic_range) settings->amplitude_range = fmaxf(fmaxf(settings->max_amplitude, settings->amplitude_range * expf(-0.5f * (float)elapsed)), 1e-4f);
         }
         CapturedImage image;
@@ -361,6 +390,7 @@ int main(int argument_count, char** arguments) {
         }
     }
 
+    if (gpu_bits > 0) gpuSimulationShutdown(gpu);
     rendererShutdown(renderer);
     interfaceShutdown();
     glfwDestroyWindow(window);

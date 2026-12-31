@@ -494,6 +494,28 @@ ms per step at 2048 with nothing else running, without the absorbing edges, beam
 
 At 1024 it goes from 0.75 to 1.5 times the speed of the processor with 32 bits.
 
+### In the program
+
+`--gpu-prototype 16` or `32` (bits) uses it, only with one cell per vertex and showing the wave. With `0` the processor does it, with the
+same simplified scenes, to compare. The commands go before the drawing ones of each frame (`record_start` of the renderer), and
+`prototypes/gpu/vertices.comp` writes the amplitudes. How many steps fit in a frame comes from the times of the previous ones.
+Dragging, probes, averages and flow don't work with it.
+
+At 2048 in full screen with vsync, 60 Hz, `obstacles`. Frames per second and percentage of the requested speed:
+
+| | Processor | 32 bits | 16 bits |
+|---|---|---|---|
+| speed 0.3, 2D | 43, 72% | 60, 79% | 60, 100% |
+| speed 0.3, 3D | 46, 73% | 60, 40% | 60, 78% |
+| speed 0.1, 2D and 3D | 60, 100% | 60, 100% | 60, 100% |
+
+At 0.3 in 3D, processor against 16 bits: `heart` 52 fps 99% / 60 100%, `lens` 47 90% / 60 75%, `crystal` 45 87% / 60 59%.
+A step takes the same as alone, 1.2 and 0.9 ms. The rest of the frame is 7 ms in 2D and 9 in 3D, and 3.2 of them write the vertices.
+
+**The buffers have to be in the memory of the graphics device**, 1 GB here that is shared with the browser and the rest. When they don't fit
+the driver moves them to the one of the system without saying it, and a step goes from 1.2 to 3.0 (one of the fields) or 4.4 ms
+(both), also when it is asked for explicitly, cached or not. `drm-memory-gtt` in `/proc/PID/fdinfo` shows it.
+
 ## Where things are
 
 - `src/interface.cpp`: panels, editor, shortcuts, files. `interfaceUpdate` is one long function.

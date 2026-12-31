@@ -636,6 +636,7 @@ void rendererEndFrame(Renderer* renderer, const RenderSettings* settings, Captur
     VkCommandBufferBeginInfo begin_info = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vulkanCheck(vkBeginCommandBuffer(commands, &begin_info), "vkBeginCommandBuffer");
+    if (renderer->record_start) renderer->record_start(renderer->record_data, commands, renderer->frame_index);
 
     // The window could have changed of size since the settings were computed
     float left = fminf(fmaxf(settings->viewport_x, 0.0f), (float)extent.width - 1.0f);
@@ -868,6 +869,7 @@ void rendererEndFrame(Renderer* renderer, const RenderSettings* settings, Captur
         dependency.pMemoryBarriers = &copy_barrier;
         vkCmdPipelineBarrier2(commands, &dependency);
     }
+    if (renderer->record_end) renderer->record_end(renderer->record_data, commands, renderer->frame_index);
     vulkanCheck(vkEndCommandBuffer(commands), "vkEndCommandBuffer");
 
     // Submit and present

@@ -11,11 +11,10 @@
 #include "scene_file.cpp"
 #include "simulation.cpp"
 #include "thread_pool.cpp"
+#include "../prototypes/gpu/gpu_tables.cpp"
 
 #include <stdlib.h>
 
-struct BlockInfo { float coefficient; int mixed; };
-struct MixedCell { float neighbors[4]; float diagonal, damping, source; int condition; float corners[4]; };
 struct Constants { int n; float time_step, damping; int first_tile, first_stage; };
 struct Buffer { VkBuffer buffer; void* data; };
 
@@ -134,8 +133,6 @@ static VkPipeline createPipeline(const char* path) {
     return pipeline;
 }
 
-static int blockOutside(int block, int blocks_per_side) { return block < 0 ? -1 - block : block >= blocks_per_side ? 2 * blocks_per_side - 1 - block : block; }
-
 int main(int argument_count, char** arguments) {
     if (argument_count != 5) fatalError("see run.sh");
     const char* scene_path = arguments[1];
@@ -154,115 +151,22 @@ int main(int argument_count, char** arguments) {
     static Simulation simulation;
     char error[256];
     if (!sceneFileLoad(&scene, scene_path, &scratch, error, sizeof(error))) fatalError("%s", error);
-    {
-        const int closed = sceneAddBoundaryCondition(&scene, {BOUNDARY_NEUMANN, 0.0, 0.0, 0.0, 0.0, "closed_edge"});
-        for (int& condition : scene.edge_conditions) {
-            const BoundaryType type = scene.boundary_conditions[condition].type;
-            if (type == BOUNDARY_ABSORBING || type == BOUNDARY_PERIODIC) condition = closed;
-        }
-        int kept = 0;
-        for (int i = 0; i < scene.pulse_count; i++) if (scene.pulses[i].angular_frequency == 0.0 && !scene.pulses[i].is_charge) scene.pulses[kept++] = scene.pulses[i];
-        for (int i = kept; i < scene.pulse_count; i++) scene.pulses[i] = {};
-        scene.pulse_count = kept;
-        if (kept == 0) sceneAddPulse(&scene, {-0.6, -0.7}, 0.08, 1.0);
-        for (int i = 0; i < scene.shape_count; i++) scene.shapes[i].motion = {};
-    }
+    gpuSimplifyScene(&scene);
     if (!simulationInitialize(&simulation, &arena, &scratch, &pool, 8, &scene, n, 16, error, sizeof(error))) fatalError("%s", error);
-    const bool has_slopes = simulation.has_slope_jumps;
+    GpuTables tables;
+    if (!gpuBuildTables(&tables, &simulation, &arena, tile_size, steps_per_pass)) fatalError("the prototype can't do this scene");
+    const bool has_slopes = tables.has_slopes;
+    const int* tile_counts = tables.tile_counts;
+    const int blocks_per_side = n / 4, tiles_per_side = tables.tiles_per_side, tile_count = tile_counts[0] + tile_counts[1];
 
-    // The equation of every cell. Cells without fluid have zeros
-    float* coefficients = memoryArenaPushArray<float>(&arena, cell_count); // of the regular ones
-    int* irregular_of = memoryArenaPushArray<int>(&arena, cell_count);     // index plus 1
-    for (int row = 1; row <= n; row++) {
-        for (int run = simulation.row_first_run[row]; run < simulation.row_end_run[row]; run++) {
-            const RegularRun* regular = &simulation.regular_runs[run];
-            for (int i = 0; i < regular->cell_count; i++) coefficients[(size_t)(row - 1) * n + regular->first_cell + i - row * simulation.stride - 1] = regular->coefficient;
-        }
-        for (int i = simulation.row_first_irregular[row]; i < simulation.row_end_irregular[row]; i++) {
-            const IrregularCell* irregular = &simulation.irregular_cells[i];
-            const int column = irregular->cell - row * simulation.stride - 1;
-            const size_t cell = (size_t)(row - 1) * n + column;
-            // Next to a closed edge, a cell is a regular one whose neighbor outside is its own mirror image
-            const bool is_outside[4] = {column == 0, column == n - 1, row == 1, row == n};
-            int inside_count = 0;
-            float coefficient = 0.0f;
-            for (int j = 0; j < 4; j++) if (!is_outside[j]) { inside_count++; coefficient = irregular->neighbor_coefficients[j]; }
-            bool is_regular = inside_count < 4 && irregular->source_count == 0 && irregular->damping == (Real)simulation.damping
-                && fabsf(irregular->diagonal - (float)inside_count * coefficient) <= 1e-6f * irregular->diagonal;
-            for (int j = 0; j < 4; j++) is_regular = is_regular && fabsf(irregular->neighbor_coefficients[j] - (is_outside[j] ? 0.0f : coefficient)) <= 1e-6f * coefficient && irregular->corner_coefficients[j] == 0.0f;
-            if (is_regular) coefficients[cell] = coefficient;
-            else irregular_of[cell] = i + 1;
-        }
-    }
-
-    const int blocks_per_side = n / 4;
     createDevice();
     Buffer blocks = createBuffer((size_t)blocks_per_side * blocks_per_side * sizeof(BlockInfo));
-    MixedCell* mixed_cells = memoryArenaPushArrayUncleared<MixedCell>(&arena, cell_count);
-    int mixed_count = 0;
-    bool* is_solid = memoryArenaPushArray<bool>(&arena, (size_t)blocks_per_side * blocks_per_side);
-    for (int block = 0; block < blocks_per_side * blocks_per_side; block++) {
-        const size_t first = (size_t)(block / blocks_per_side) * 4 * n + block % blocks_per_side * 4;
-        BlockInfo* info = (BlockInfo*)blocks.data + block;
-        *info = {coefficients[first], -1};
-        bool is_uniform = true;
-        for (int k = 0; k < 16; k++) {
-            const size_t cell = first + (size_t)(k / 4) * n + k % 4;
-            is_uniform = is_uniform && irregular_of[cell] == 0 && coefficients[cell] == info->coefficient;
-        }
-        is_solid[block] = is_uniform && info->coefficient == 0.0f;
-        if (is_uniform) continue;
-        info->mixed = mixed_count;
-        for (int k = 0; k < 16; k++) {
-            const size_t cell = first + (size_t)(k / 4) * n + k % 4;
-            MixedCell* mixed = &mixed_cells[mixed_count++];
-            const float c = coefficients[cell];
-            *mixed = {{c, c, c, c}, 4.0f * c, c > 0.0f ? (float)simulation.damping : 0.0f, 0.0f, -1, {}};
-            if (irregular_of[cell] == 0) continue;
-            const IrregularCell* irregular = &simulation.irregular_cells[irregular_of[cell] - 1];
-            memcpy(mixed->neighbors, irregular->neighbor_coefficients, sizeof(mixed->neighbors));
-            memcpy(mixed->corners, irregular->corner_coefficients, sizeof(mixed->corners));
-            mixed->diagonal = irregular->diagonal;
-            mixed->damping = irregular->damping;
-            for (int i = 0; i < irregular->source_count; i++) {
-                const BoundarySource* source = &simulation.sources[irregular->first_source + i];
-                const BoundaryCondition* condition = &simulation.boundary_conditions[source->boundary_condition];
-                if (source->coefficient == 0.0 || (condition->offset == 0.0 && condition->amplitude == 0.0)) continue;
-                if (mixed->condition >= 0 && mixed->condition != source->boundary_condition) fatalError("a cell has two walls that oscillate, the prototype doesn't have that");
-                mixed->condition = source->boundary_condition;
-                mixed->source += (float)source->coefficient;
-            }
-        }
-    }
+    memcpy(blocks.data, tables.blocks, (size_t)blocks_per_side * blocks_per_side * sizeof(BlockInfo));
     const size_t mixed_size = has_slopes ? sizeof(MixedCell) : offsetof(MixedCell, corners);
-    Buffer mixed = createBuffer(mixed_count * mixed_size);
-    for (int i = 0; i < mixed_count; i++) memcpy((uint8_t*)mixed.data + i * mixed_size, &mixed_cells[i], mixed_size);
-
-    // Tiles without boundaries first, and then the ones with them
-    const int border = 4 * steps_per_pass, inner = tile_size - 2 * border, tiles_per_side = (n + inner - 1) / inner;
-    Buffer tiles = createBuffer((size_t)tiles_per_side * tiles_per_side * 4);
-    int tile_counts[2] = {}, tile_count = 0;
-    for (int kind = 0; kind < 2; kind++) {
-        for (int tile = 0; tile < tiles_per_side * tiles_per_side; tile++) {
-            const int column = tile % tiles_per_side, row = tile / tiles_per_side;
-            const int first_column = (column * inner - border) / 4, first_row = (row * inner - border) / 4;
-            bool has_fluid = false, has_mixed = false;
-            for (int i = 0; i < tile_size / 4; i++) {
-                for (int j = 0; j < tile_size / 4; j++) {
-                    const int y = first_row + i, x = first_column + j;
-                    if (blockOutside(x, blocks_per_side) < 0 || blockOutside(y, blocks_per_side) < 0) continue; // far outside, not needed
-                    const int block = blockOutside(y, blocks_per_side) * blocks_per_side + blockOutside(x, blocks_per_side);
-                    const bool is_inner = i >= steps_per_pass && i < tile_size / 4 - steps_per_pass && j >= steps_per_pass && j < tile_size / 4 - steps_per_pass;
-                    has_fluid = has_fluid || (is_inner && x < blocks_per_side && y < blocks_per_side && !is_solid[block]);
-                    has_mixed = has_mixed || ((BlockInfo*)blocks.data)[block].mixed >= 0;
-                }
-            }
-            if (!has_fluid || has_mixed != (kind == 1)) continue;
-            ((uint32_t*)tiles.data)[tile_count++] = (uint32_t)column | (uint32_t)row << 16;
-            tile_counts[kind]++;
-        }
-    }
-
+    Buffer mixed = createBuffer(tables.mixed_count * mixed_size);
+    for (int i = 0; i < tables.mixed_count; i++) memcpy((uint8_t*)mixed.data + i * mixed_size, &tables.mixed_cells[i], mixed_size);
+    Buffer tiles = createBuffer((size_t)tile_count * 4);
+    memcpy(tiles.data, tables.tiles, (size_t)tile_count * 4);
     Buffer fields[2], values = createBuffer((size_t)MAX_PASSES * 4 * steps_per_pass * MAX_BOUNDARY_CONDITIONS * sizeof(float));
     for (Buffer& field : fields) field = createBuffer(cell_count * 8);
     VkDescriptorSet sets[2];
@@ -293,41 +197,13 @@ int main(int argument_count, char** arguments) {
         pipelines[kind] = createPipeline(path);
     }
 
-    // The start
-    for (int block = 0; block < blocks_per_side * blocks_per_side; block++) {
-        float u[16], v[16], most[2] = {1e-30f, 1e-30f};
-        for (int k = 0; k < 16; k++) {
-            const int row = block / blocks_per_side * 4 + k / 4, column = block % blocks_per_side * 4 + k % 4, cell = simulationCell(&simulation, column, row);
-            u[k] = simulation.fields.displacement[cell];
-            v[k] = simulation.fields.velocity[cell];
-            most[0] = fmaxf(most[0], fabsf(u[k]));
-            most[1] = fmaxf(most[1], fabsf(v[k]));
-            if (format == 0) {
-                float* result = (float*)fields[0].data + 2 * ((size_t)row * n + column);
-                result[0] = u[k];
-                result[1] = v[k];
-            }
-        }
-        if (format != 2) continue;
-        uint32_t* result = (uint32_t*)fields[0].data + (size_t)block * 18;
-        memcpy(result, most, sizeof(most));
-        for (int k = 0; k < 16; k++) result[2 + k] = ((uint32_t)lrintf(u[k] / most[0] * 32767.0f) & 0xffff) | (uint32_t)lrintf(v[k] / most[1] * 32767.0f) << 16;
-    }
+    gpuPackFields(&simulation, format, fields[0].data);
 
     const double time_step = simulation.time_step;
     double time = 0.0;
     int current = 0;
     auto run = [&](int pass_count) { // returns the milliseconds
-        for (int stage = 0; stage < pass_count * 4 * steps_per_pass; stage++) {
-            for (int i = 0; i < simulation.boundary_condition_count; i++) {
-                const BoundaryCondition* condition = &simulation.boundary_conditions[i];
-                double value = condition->offset;
-                for (int moment = 0; moment < 3; moment++) {
-                    value += STAGE_WEIGHTS[stage % 4][moment] * condition->amplitude * sin(condition->angular_frequency * (time + (stage / 4 + 0.5 * moment) * time_step) + condition->phase * M_PI / 180.0);
-                }
-                ((float*)values.data)[stage * MAX_BOUNDARY_CONDITIONS + i] = (float)value;
-            }
-        }
+        gpuBoundaryValues(&simulation, time, time_step, pass_count * 4 * steps_per_pass, (float*)values.data);
         time += pass_count * steps_per_pass * time_step;
         VkCommandBufferBeginInfo begin_info = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         check(vkBeginCommandBuffer(commands, &begin_info), "vkBeginCommandBuffer");

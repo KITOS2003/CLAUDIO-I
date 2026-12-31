@@ -1,0 +1,43 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+// Writes the amplitudes that are drawn, with one cell per vertex, and finds the biggest one. The vertices that are
+// not in the fluid already have their value, see solidAmplitude in src/renderer.h
+layout(local_size_x = 8, local_size_y = 8) in; // each invocation has a block of 4x4 cells
+#if FORMAT == 2
+struct Block { vec2 scale; uint values[16]; };
+layout(std430, binding = 0) readonly buffer Fields { Block fields[]; };
+#else
+layout(std430, binding = 0) readonly buffer Fields { vec2 fields[]; };
+#endif
+struct BlockInfo { float coefficient; int mixed; };
+layout(std430, binding = 2) readonly buffer Blocks { BlockInfo blocks[]; };
+layout(std430, binding = 6) buffer Amplitudes { float amplitudes[]; };
+layout(std430, binding = 7) buffer Most { uint max_amplitude; }; // the bits of a positive float have the same order as the float
+layout(push_constant) uniform P { int n; };
+shared uint group_max;
+void main() {
+    if (gl_LocalInvocationIndex == 0) group_max = 0;
+    memoryBarrierShared(); barrier();
+    const ivec2 block = ivec2(gl_GlobalInvocationID.xy);
+    const int b = block.y * (n / 4) + block.x;
+    if (all(lessThan(block, ivec2(n / 4)))) {
+        const BlockInfo info = blocks[b];
+        if (info.mixed >= 0 || info.coefficient != 0.0) {
+            float most = 0.0;
+            [[unroll]] for (int k = 0; k < 16; k++) {
+                const int vertex = (block.y * 4 + (k >> 2)) * n + block.x * 4 + (k & 3);
+                if (info.mixed >= 0 && amplitudes[vertex] >= 1e30) continue;
+#if FORMAT == 2
+                const float u = unpackSnorm2x16(fields[b].values[k]).x * fields[b].scale.x;
+#else
+                const float u = fields[vertex].x;
+#endif
+                amplitudes[vertex] = u;
+                most = max(most, abs(u));
+            }
+            atomicMax(group_max, floatBitsToUint(most));
+        }
+    }
+    memoryBarrierShared(); barrier();
+    if (gl_LocalInvocationIndex == 0 && group_max > 0) atomicMax(max_amplitude, group_max);
+}

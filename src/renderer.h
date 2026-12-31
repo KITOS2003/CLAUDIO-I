@@ -113,6 +113,11 @@ struct Renderer {
     VkPipeline occlusion_heights_pipeline;
     VkPipeline occlusion_pipeline;
 
+    // If they are not null, they add commands before and after the ones of each frame
+    void (*record_start)(void* data, VkCommandBuffer commands, uint32_t frame_index);
+    void (*record_end)(void* data, VkCommandBuffer commands, uint32_t frame_index);
+    void* record_data;
+
     FrameResources frames[MAX_FRAMES_IN_FLIGHT];
     uint32_t frame_index;
     uint32_t image_index;

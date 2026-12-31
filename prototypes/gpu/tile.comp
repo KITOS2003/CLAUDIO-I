@@ -4,6 +4,7 @@
 // MIXED: the tile has cells that are not regular. SLOPES: with the corner coefficients. LOADS_ONCE: keeps the
 // coefficients instead of reading them in every stage
 // T: cells per side of a tile with its border. STEPS per pass. FORMAT 0: rows of vec2(u, v), 1: blocks of 4x4 cells, 2: blocks in 16 bits
+layout(constant_id = 0) const int DONE_STEPS = STEPS; // it can do less
 const int H = 4 * STEPS, I = T - 2 * H, B = T / 4;
 layout(local_size_x = T / 4, local_size_y = T / 4) in;
 #if FORMAT == 2
@@ -64,7 +65,7 @@ void main() {
 #endif
     const int corner = own.y * 4 * T + own.x * 4;
     const float steps[4] = float[4](time_step / 4.0, time_step / 3.0, time_step / 2.0, time_step);
-    [[unroll]] for (int stage = 0; stage < H; stage++) {
+    [[unroll]] for (int stage = 0; stage < 4 * DONE_STEPS; stage++) {
         if (stage % 4 == 0) EACH(k) { su[k] = u[k]; sv[k] = v[k]; }
         // only the ones that others read
         EACH(k) if (MIXED * SLOPES == 1 || k < 4 || k >= 12 || (k & 3) == 0 || (k & 3) == 3) s[corner + (k >> 2) * T + (k & 3)] = u[k];
