@@ -628,7 +628,7 @@ static void testInput18(Interface* i) {
     Vector2 shift = {}, target = {}; if (i->status.is_valid && s->shape_count > 0) simulationShapeShifts(i->simulation, 0, &shift, &target);
     const bool ok = i->status.is_valid && !i->status.error[0];
     if (f == 5) { i->is_editing = true; i->is_paused = true; s->shape_count = s->curve_count = s->pulse_count = 0; sceneAddCircle(s, SHAPE_OBSTACLE, 0, {0.0, 0.0}, 0.2); sceneAddBeam(s, {-0.6, 0.0}, 0.2, 1.0, 0.0, 40.0);
-        Motion m = {}; m.free_density = 2000.0; sceneSetMotion(s, {1, 0}, m, {}); expect(s->shapes[0].motion.free_density == 2000.0 && !motionIsStill(&s->shapes[0].motion), "a shape can be pushed by the waves"); }
+        Motion m = {}; m.free_density = 1.25; sceneSetMotion(s, {1, 0}, m, {}); expect(s->shapes[0].motion.free_density == 1.25 && !motionIsStill(&s->shapes[0].motion), "a shape can be pushed by the waves"); }
     if (f == 9) { i->is_editing = false; i->is_paused = false; i->simulation_speed = 1.0; i->settings.view_mode = VIEW_MODE_2D; }
     if (f == 12) expect(ok && simulationIsMovable(i->simulation, 0), "the simulation accepts it");
     if (f > 12 && f < 1990 && i->status.time > 1.2) { printf("       pushed to %.4f, %.4f\n", shift.x, shift.y); expect(shift.x > 0.002 && fabs(shift.y) < 0.1 * shift.x, "the beam pushes it forward"); last_y = shift.x; frame = 1999; }

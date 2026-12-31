@@ -850,7 +850,7 @@ static void prepareTask(ThreadPool* pool, int thread_index, int, void* data) {
                     const Pulse* pulse = &scene->pulses[near_pulses[i].pulse];
                     const double dx = x - near_pulses[i].center.x, dy = y - near_pulses[i].center.y;
                     if (fabs(dx) > max_distance * pulse->radius) continue;
-                    simulation->fields.displacement[grid_cell] += pulse->height * exp(-(dx * dx + dy * dy) / (pulse->radius * pulse->radius));
+                    (simulation->is_integrated ? simulation->fields.velocity : simulation->fields.displacement)[grid_cell] += pulse->height * exp(-(dx * dx + dy * dy) / (pulse->radius * pulse->radius));
                 }
 
                 if (!is_irregular[cell]) {
@@ -1131,6 +1131,8 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
         simulation->updates_in_place = simulation->steps_per_pass == 2 && n <= (int)sqrt(1.1 * cache_size / (2 * sizeof(Real)));
     }
     simulation->damping = scene->damping;
+    simulation->is_integrated = true;
+    for (int i = 0; i < scene->pulse_count; i++) simulation->is_integrated = simulation->is_integrated && !scene->pulses[i].is_charge;
     simulation->boundary_condition_count = scene->boundary_condition_count;
     memcpy(simulation->boundary_conditions, scene->boundary_conditions, sizeof(scene->boundary_conditions));
 
@@ -1295,7 +1297,7 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
                         }
                         const int cell = row * simulation->stride + column;
                         const double dx = (column - center_column) / radius, dy = (row - center_row) / radius;
-                        if (simulation->has_fluid[cell]) simulation->fields.displacement[cell] += pulse->height * exp(-(dx * dx + dy * dy));
+                        if (simulation->has_fluid[cell]) (simulation->is_integrated ? simulation->fields.velocity : simulation->fields.displacement)[cell] += pulse->height * exp(-(dx * dx + dy * dy));
                     }
                 }
             }
@@ -1603,27 +1605,42 @@ void simulationShapeShifts(const Simulation* simulation, int shape_index, Vector
 // The weights of the values at the start, middle and end of the step in each stage, see above
 static const double STAGE_WEIGHTS[4][3] = {{1.0, 0.0, 0.0}, {1.0 / 2.0, 1.0 / 2.0, 0.0}, {1.0 / 3.0, 2.0 / 3.0, 0.0}, {1.0 / 6.0, 4.0 / 6.0, 1.0 / 6.0}};
 
+// Value of a boundary, or its integral from the start
+static double boundaryValue(const Simulation* simulation, const BoundaryCondition* condition, double time) {
+    const double phase = condition->phase * M_PI / 180.0, frequency = condition->angular_frequency;
+    if (!simulation->is_integrated) return condition->offset + condition->amplitude * sin(frequency * time + phase);
+    // (cos(phase) - cos(frequency * time + phase)) / frequency, also without frequency
+    const double half_turn = 0.5 * frequency * time, ratio = fabs(half_turn) > 1e-9 ? sin(half_turn) / half_turn : 1.0;
+    return time * (condition->offset + condition->amplitude * ratio * sin(half_turn + phase));
+}
+
 void simulationStageValues(const Simulation* simulation, double time, double time_step, double boundary_values[4][MAX_BOUNDARY_CONDITIONS], Real beam_factors[4][MAX_PULSES][2]) {
     for (int i = 0; i < simulation->boundary_condition_count; i++) {
-        const BoundaryCondition* condition = &simulation->boundary_conditions[i];
         double values[3];
-        for (int moment = 0; moment < 3; moment++) {
-            values[moment] = condition->offset
-                + condition->amplitude * sin(condition->angular_frequency * (time + 0.5 * moment * time_step) + condition->phase * M_PI / 180.0);
-        }
+        for (int moment = 0; moment < 3; moment++) values[moment] = boundaryValue(simulation, &simulation->boundary_conditions[i], time + 0.5 * moment * time_step);
         for (int stage = 0; stage < 4; stage++) {
             const double* weights = STAGE_WEIGHTS[stage];
             boundary_values[stage][i] = weights[0] * values[0] + weights[1] * values[1] + weights[2] * values[2];
         }
     }
     for (int i = 0; i < MAX_PULSES; i++) {
-        if (simulation->beam_frequencies[i] == 0.0) continue;
+        const double frequency = simulation->beam_frequencies[i];
+        if (frequency == 0.0) continue;
         double cosines[3], sines[3];
         for (int moment = 0; moment < 3; moment++) {
-            const double phase = simulation->beam_frequencies[i] * (time + 0.5 * moment * time_step);
-            const double growth = fmin(phase / (2.0 * M_PI * BEAM_START_PERIODS), 1.0), envelope = growth * growth * (3.0 - 2.0 * growth);
-            cosines[moment] = envelope * cos(phase);
-            sines[moment] = envelope * sin(phase);
+            const double phase = frequency * (time + 0.5 * moment * time_step), last_growing_phase = 2.0 * M_PI * BEAM_START_PERIODS;
+            const double growing_phase = fmin(phase, last_growing_phase), growth = growing_phase / last_growing_phase, envelope = growth * growth * (3.0 - 2.0 * growth);
+            if (!simulation->is_integrated) {
+                cosines[moment] = envelope * cos(phase);
+                sines[moment] = envelope * sin(phase);
+                continue;
+            }
+            // By parts, with the derivatives of the envelope. Then it only oscillates
+            const double c = cos(growing_phase), s = sin(growing_phase);
+            const double first = 6.0 * growth * (1.0 - growth) / last_growing_phase, second = 6.0 * (1.0 - 2.0 * growth) / (last_growing_phase * last_growing_phase);
+            const double second_at_start = 6.0 / (last_growing_phase * last_growing_phase), third = -2.0 * second_at_start / last_growing_phase;
+            cosines[moment] = (envelope * s + first * c - second * s - third * c + third + sin(phase) - s) / frequency;
+            sines[moment] = (-envelope * c + first * s + second * c - third * s - second_at_start - cos(phase) + c) / frequency;
         }
         for (int stage = 0; stage < 4; stage++) {
             const double* weights = STAGE_WEIGHTS[stage];
@@ -2681,7 +2698,7 @@ static void moveShapes(Simulation* simulation, ThreadPool* pool, int thread_coun
         uncovered->growth = fluxes.growth;
         for (int i = 0; i < fluxes.source_count; i++) {
             const BoundaryCondition* condition = &scene->boundary_conditions[fluxes.sources[i].boundary_condition];
-            uncovered->wall_values += fluxes.sources[i].coefficient * (condition->offset + condition->amplitude * sin(condition->angular_frequency * simulation->time + condition->phase * M_PI / 180.0));
+            uncovered->wall_values += fluxes.sources[i].coefficient * boundaryValue(simulation, condition, simulation->time);
         }
         // First only with the neighbors that already had fluid
         double sum = fluxes.diagonal;
@@ -2848,6 +2865,7 @@ static void writeVerticesTask(ThreadPool*, int thread_index, int thread_count, v
     const int vertices_per_side = task->vertices_per_side;
     const int cells_per_vertex = simulation->cells_per_side / vertices_per_side;
     const int first_row = vertices_per_side * thread_index / thread_count, last_row = vertices_per_side * (thread_index + 1) / thread_count;
+    const Real* wave = simulationWave(simulation);
     float max_amplitude = 0.0f;
     for (int row = first_row; row < last_row; row++) {
         for (int column = 0; column < vertices_per_side; column++) {
@@ -2857,7 +2875,7 @@ static void writeVerticesTask(ThreadPool*, int thread_index, int thread_count, v
                 int cell = simulationCell(simulation, column * cells_per_vertex, row * cells_per_vertex + i);
                 for (int j = 0; j < cells_per_vertex; j++, cell++) {
                     if (!simulation->has_fluid[cell] || simulation->center_is_solid[cell]) continue;
-                    sum += simulation->fields.displacement[cell];
+                    sum += wave[cell];
                     count++;
                 }
             }
@@ -2904,7 +2922,7 @@ static void writeQuantityTask(ThreadPool*, int thread_index, int thread_count, v
         memset(counts, 0, vertices_per_side * sizeof(int));
         for (int domain_row = row * cells_per_vertex + 1; domain_row <= (row + 1) * cells_per_vertex; domain_row++) {
             const int grid_row = domain_row + simulation->first_row, first_cell = grid_row * stride + first_column; // the columns start at 1
-            const Real* u = simulation->fields.displacement + first_cell;
+            const Real *u = simulation->fields.displacement + first_cell, *wave = simulationWave(simulation) + first_cell;
             if (task->quantity == QUANTITY_ENERGY) {
                 // Half of the energy of each flux belongs to each of its two cells. What is
                 // stored in the boundaries is not included
@@ -2960,7 +2978,7 @@ static void writeQuantityTask(ThreadPool*, int thread_index, int thread_count, v
             for (int column = 0, i = 1; column < vertices_per_side; column++) {
                 for (int j = 0; j < cells_per_vertex; j++, i++) {
                     if (!has_fluid[i] || center_is_solid[i]) continue;
-                    sums[column] += task->quantity == QUANTITY_ENERGY ? values[i] : (float)(u[i] * u[i]);
+                    sums[column] += task->quantity == QUANTITY_ENERGY ? values[i] : (float)(wave[i] * wave[i]);
                     counts[column]++;
                 }
             }

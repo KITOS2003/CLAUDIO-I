@@ -29,12 +29,12 @@ void main() {
                 const int vertex = (block.y * 4 + (k >> 2)) * n + block.x * 4 + (k & 3);
                 if (info.mixed >= 0 && amplitudes[vertex] >= 1e30) continue;
 #if BITS == 16
-                const float u = unpackSnorm2x16(fields[b].values[k]).x * fields[b].scale.x;
+                const float wave = unpackSnorm2x16(fields[b].values[k]).y * fields[b].scale.y; // the velocity, see SimulationFields
 #else
-                const float u = fields[(grid_block.y * 4 + (k >> 2)) * columns + grid_block.x * 4 + (k & 3)].x;
+                const float wave = fields[(grid_block.y * 4 + (k >> 2)) * columns + grid_block.x * 4 + (k & 3)].y;
 #endif
-                amplitudes[vertex] = u;
-                most = max(most, abs(u));
+                amplitudes[vertex] = wave;
+                most = max(most, abs(wave));
             }
             atomicMax(group_max, floatBitsToUint(most));
         }

@@ -229,6 +229,7 @@ int main() {
             arena.used = arena_start;
             solution.createScene(scene);
             if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+            simulation->is_integrated = false; // the solution is of the displacement, with the boundaries as they are
             int step_count = (int)ceil(solution.end_time / simulation->time_step);
             double time_step = solution.end_time / step_count;
 
@@ -308,7 +309,7 @@ int main() {
             for (int row = 1; row <= n; row++) {
                 for (int column = 1; column <= n; column++) {
                     const double x = -1.0 + (column - 0.5) * simulation->cell_size - center.x, y = -1.0 + (row - 0.5) * simulation->cell_size - center.y;
-                    const double along = c * x + s * y, across = c * y - s * x, u = simulation->fields.displacement[simulationCell(simulation, column - 1, row - 1)];
+                    const double along = c * x + s * y, across = c * y - s * x, u = simulationWave(simulation)[simulationCell(simulation, column - 1, row - 1)];
                     if (along < -0.5) max_behind = fmax(max_behind, fabs(u) / height);
                     if (along < 0.6 || along > 1.0 || fabs(across) > 0.3) continue;
                     double exact = 0.0;
@@ -334,6 +335,38 @@ int main() {
     // What absorbing edges reflect: the difference with a domain twice as big, where the waves
     // don't reach the edges. Everything else is the same, also the cells and the time steps
     {
+        printf("\nintegrals of the sources\n");
+        emptyScene(scene, {BOUNDARY_PERIODIC});
+        sceneAddBoundaryCondition(scene, {BOUNDARY_DIRICHLET, 0.3, 0.7, 25.0, 50.0, "oscillating"});
+        sceneAddBoundaryCondition(scene, {BOUNDARY_NEUMANN, -0.4, 2.0, 0.0, 30.0, "constant"});
+        sceneAddPulse(scene, {0.0, 0.0}, 0.2, 1.0);
+        scene->pulses[0].angular_frequency = 30.0;
+        arena.used = arena_start;
+        if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, 32, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+        // The beam grows until 0.63. The first stage of a step only has the values at its start
+        double max_error = 0.0, max_start = 0.0;
+        const double epsilon = USES_DOUBLE ? 1e-5 : 1e-3;
+        for (int i = 0; i <= 200; i++) {
+            const double time = i == 0 ? 0.0 : 0.01 * i + 0.0005;
+            double walls[3][4][MAX_BOUNDARY_CONDITIONS];
+            Real beams[3][4][MAX_PULSES][2];
+            for (int j = 0; j < 3; j++) {
+                simulation->is_integrated = j < 2;
+                simulationStageValues(simulation, i == 0 ? 0.0 : time + (j == 0 ? -epsilon : j == 1 ? epsilon : 0.0), 0.01, walls[j], beams[j]);
+            }
+            for (int j = 0; j < 2; j++) {
+                if (i == 0) {
+                    max_start = fmax(max_start, fmax(fabs(walls[0][0][scene->boundary_condition_count - 1 - j]), fabs((double)beams[0][0][0][j])));
+                    continue;
+                }
+                const int condition = scene->boundary_condition_count - 1 - j;
+                max_error = fmax(max_error, fabs((walls[1][0][condition] - walls[0][0][condition]) / (2.0 * epsilon) - walls[2][0][condition]));
+                max_error = fmax(max_error, fabs(((double)beams[1][0][0][j] - (double)beams[0][0][0][j]) / (2.0 * epsilon) - (double)beams[2][0][0][j]));
+            }
+        }
+        printf("difference of their slope %.1e, at the start %.1e\n", max_error, max_start);
+        check(max_error < 1e-3 && max_start < 1e-9, "the integrals of the sources are wrong");
+
         printf("\nabsorbing edges\n");
         arena.used = arena_start;
         Scene* scenes = memoryArenaPushArray<Scene>(&arena, 1);
@@ -358,8 +391,8 @@ int main() {
                     for (int column = 0; column < both[i]->cells_per_side; column++) {
                         const double x = (column + 0.5) * 2.0 / n - (i + 1), y = (row + 0.5) * 2.0 / n - (i + 1), envelope = exp(-(x - 0.4) * (x - 0.4) / 0.04);
                         const int cell = simulationCell(both[i], column, row);
-                        both[i]->fields.displacement[cell] = (Real)(envelope * cos(kx * x) * cos(ky * y));
-                        both[i]->fields.velocity[cell] = (Real)(envelope * frequency * sin(kx * x) * cos(ky * y));
+                        both[i]->fields.displacement[cell] = (Real)(envelope * cos(kx * x) * cos(ky * y) / frequency); // the wave is the velocity
+                        both[i]->fields.velocity[cell] = (Real)(envelope * sin(kx * x) * cos(ky * y));
                     }
                 }
             }
@@ -369,7 +402,7 @@ int main() {
                 for (Simulation* one : both) simulationAdvance(one, pool, core_count, time_step, 10, INFINITY);
                 for (int row = 0; row < n; row++) {
                     for (int column = 0; column < n; column++) {
-                        reflected = fmax(reflected, fabs(simulation->fields.displacement[simulationCell(simulation, column, row)] - big->fields.displacement[simulationCell(big, column + n / 2, row + n / 2)]));
+                        reflected = fmax(reflected, fabs(simulationWave(simulation)[simulationCell(simulation, column, row)] - simulationWave(big)[simulationCell(big, column + n / 2, row + n / 2)]));
                     }
                 }
             }
@@ -397,7 +430,7 @@ int main() {
             for (int moment = 0; moment < 2; moment++) {
                 simulationAdvance(simulation, pool, core_count, simulation->time_step, moment == 0 ? 20 : stability_step_count, INFINITY);
                 for (int cell = 0; cell < simulation->stride * (simulation->rows + 2); cell++) {
-                    const double value = fabs(simulation->fields.displacement[cell]);
+                    const double value = fabs(simulationWave(simulation)[cell]);
                     if (!(value <= highest[moment])) highest[moment] = value; // also NaN
                 }
             }
@@ -581,7 +614,7 @@ int main() {
         printf("\nquantities\n");
         const int n = max_cells;
         const double cell_size = 2.0 / n;
-        // The energy of a Gaussian of height 1 at rest is pi / 2 with any radius, and lenses don't change it
+        // The energy of a Gaussian of height 1 at rest, before it gets to a lens
         for (int test = 0; test < 3; test++) {
             arena.used = arena_start;
             emptyScene(scene, {BOUNDARY_PERIODIC});
@@ -601,8 +634,9 @@ int main() {
                     highest = fmaxf(highest, vertices[i]);
                 }
                 simulationWriteQuantity(simulation, pool, 7, QUANTITY_ENERGY, vertices, 0.0f, vertices + n * n, n, 1e30f);
-                printf("energy %d, time %.2f: %.5f, exact %.5f\n", test, simulation->time, energy, 0.5 * M_PI);
-                check(fabs(energy / (0.5 * M_PI) - 1.0) < 0.02, "wrong energy");
+                const double exact = 0.25 * M_PI * 0.15 * 0.15;
+                printf("energy %d, time %.2f: %.6f, exact %.6f\n", test, simulation->time, energy, exact);
+                check(fabs(energy / exact - 1.0) < 0.02, "wrong energy");
                 check(max_value == highest, "wrong maximum of the energy");
                 check(memcmp(vertices, vertices + n * n, n * n * sizeof(float)) == 0, "the energy depends on the number of threads");
                 while (moment == 0 && simulation->time < 0.8) simulationAdvance(simulation, pool, core_count, simulation->time_step, 10, INFINITY);
@@ -617,7 +651,7 @@ int main() {
             float* vertices = averages + vertices_per_side * vertices_per_side;
             if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
             for (int row = 1; row <= n; row++) {
-                for (int column = 1; column <= n; column++) simulation->fields.displacement[simulationCell(simulation, column - 1, row - 1)] = (Real)cos(M_PI * ((column - 0.5) * cell_size - 1.0));
+                for (int column = 1; column <= n; column++) simulation->fields.velocity[simulationCell(simulation, column - 1, row - 1)] = (Real)cos(M_PI * ((column - 0.5) * cell_size - 1.0));
             }
             const int step_count = (int)ceil(2.0 / simulation->time_step);
             for (int i = 0; i < step_count; i++) {
@@ -678,8 +712,8 @@ int main() {
                 if (vertices[i] < 1e30f) highest_vertex = fmaxf(highest_vertex, vertices[i]);
             }
             printf("flow %d: power from %.4f to %.4f", test, lowest, highest);
-            // Of a plane wave: half of the square of the amplitude of the velocity, in an edge of length 2
-            const double exact = pow(2.0 * M_PI / period, 2.0);
+            // Of a plane wave: half of the square of its amplitude, in an edge of length 2
+            const double exact = 1.0;
             printf(test == 0 ? ", exact %.4f\n" : "\n", exact);
             check((highest - lowest) < 0.01 * highest, "the energy flow is not conserved");
             check(test > 0 || (fabs(lowest / exact - 1.0) < 0.02 && fabs(highest / exact - 1.0) < 0.02), "wrong energy flow of a plane wave");
@@ -1950,6 +1984,40 @@ int main() {
             const double momentum_error = hypot(gained.x - lost.x, gained.y - lost.y) / hypot(momenta[0].x, momenta[0].y);
             printf("free %s: gained momentum %.3f, %.3f of %.3f, %.3f, lost by the waves %.3f, %.3f\n", test == 0 ? "circle" : test == 1 ? "Dirichlet rectangle" : test == 2 ? "rectangle" : test == 3 ? "round lens" : "clockwise triangle", gained.x, gained.y, momenta[0].x, momenta[0].y, lost.x, lost.y);
             check(momentum_error < 0.03, "the waves don't lose the momentum that a shape gets");
+        }
+
+        // The height of a wave changes as much as its frequency in a mirror that moves, like the one of light
+        for (int test = 0; test < 4; test++) {
+            const double speed = test % 2 ? 0.24 : -0.24, exact = (1.0 - speed) / (1.0 + speed), width = 0.1;
+            double heights[2];
+            for (int i = 0; i < 2; i++) {
+                const int n = 128 << i;
+                arena.used = arena_start;
+                scratch.used = 0;
+                emptyScene(scene, {BOUNDARY_PERIODIC});
+                scene->edge_conditions[EDGE_LEFT] = scene->edge_conditions[EDGE_RIGHT] = sceneAddBoundaryCondition(scene, {BOUNDARY_ABSORBING});
+                const int condition = sceneAddBoundaryCondition(scene, {test < 2 ? BOUNDARY_NEUMANN : BOUNDARY_DIRICHLET, 0.0, 0.0, 0.0, 0.0, "mirror"});
+                sceneAddRectangle(scene, SHAPE_OBSTACLE, condition, {{0.4, 0.0}, 0.3, 2.5, 0.0});
+                scene->shapes[0].motion.velocity.x = speed;
+                if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+                for (int cell = 0; cell < n * n; cell++) {
+                    const double position = -1.0 + (cell % n + 0.5) * simulation->cell_size + 0.4;
+                    const int grid_cell = simulationCell(simulation, cell % n, cell / n);
+                    if (!simulation->has_fluid[grid_cell] || position > 0.6) continue;
+                    simulation->fields.displacement[grid_cell] = 0.5 * sqrt(M_PI) * width * erfc(position / width);
+                    simulation->fields.velocity[grid_cell] = exp(-position * position / (width * width));
+                }
+                const double end_time = speed < 0.0 ? 1.0 : 1.3;
+                const int step_count = (int)ceil(end_time / simulation->time_step);
+                simulationAdvance(simulation, pool, core_count, end_time / step_count, step_count, INFINITY);
+                heights[i] = 0.0;
+                for (int column = 0; column < n; column++) {
+                    const double value = simulationWave(simulation)[simulationCell(simulation, column, n / 2)];
+                    if (fabs(value) > fabs(heights[i])) heights[i] = value;
+                }
+            }
+            printf("%s mirror at %5.2f: reflected height %.4f with 128 cells, %.4f with 256, exact %.4f\n", test < 2 ? "Neumann" : "Dirichlet", speed, heights[0], heights[1], test < 2 ? exact : -exact);
+            check(fabs(heights[1] - (test < 2 ? exact : -exact)) < 0.01 * exact, "a mirror that moves does not reflect the right height");
         }
 
         createScene(BOUNDARY_NEUMANN, BOUNDARY_NEUMANN, 0.6);

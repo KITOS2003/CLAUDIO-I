@@ -215,8 +215,8 @@ void main() {
             EACH(k) {
                 const int vertex = (base.y - first_row + (k >> 2)) * n + base.x - first_column + (k & 3);
                 if (mixed >= 0 && amplitudes[vertex] >= 1e30) continue; // not in the fluid
-                amplitudes[vertex] = u[k];
-                most = max(most, abs(u[k]));
+                amplitudes[vertex] = v[k]; // the wave, see SimulationFields
+                most = max(most, abs(v[k]));
             }
             atomicMax(group_max, floatBitsToUint(most));
         }

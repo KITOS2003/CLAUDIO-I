@@ -98,6 +98,10 @@ const int LAYER_FIELDS = 3;
 const int LAYER_CELLS = 12;          // thickness of the layers behind the absorbing edges
 const int PACKED_LAYER_COLUMNS = 32; // of the left and right layers together, with the faces at both sides
 
+// The wave that is shown is the velocity, and the displacement its integral in time, from 0 at the start. Both follow the
+// same equation, but only the integral has the simple conditions in walls and lenses that move, and its slope turned by 90
+// degrees is the electric field when the wave is the magnetic one. The sources are integrated too, see simulationStageValues.
+// With charges, for now, the wave is the displacement: see is_integrated and simulationWave
 struct SimulationFields {
     Real* displacement;
     Real* velocity;
@@ -138,6 +142,7 @@ struct Simulation {
     double regular_coefficient; // outside of the lenses
     bool is_periodic[2];
     bool has_slope_jumps; // some corner coefficients are not zero
+    bool is_integrated;   // see SimulationFields
 
     // Only change the speed, the result is the same
     bool uses_avx2;
@@ -217,9 +222,9 @@ struct Simulation {
 
 // What can be shown of the waves
 enum Quantity {
-    QUANTITY_WAVE,              // the displacement
+    QUANTITY_WAVE,              // see simulationWave
     QUANTITY_AVERAGE_AMPLITUDE, // of the oscillation: the square root of the intensity
-    QUANTITY_INTENSITY,         // twice the average of the square of the displacement
+    QUANTITY_INTENSITY,         // twice the average of the square of the wave
     QUANTITY_ENERGY,            // density of energy, relative to the density outside of the lenses
     QUANTITY_ENERGY_FLOW,       // energy that crosses each unit of length per unit of time, on average
     QUANTITY_COUNT,
@@ -228,6 +233,10 @@ enum Quantity {
 // Index in the arrays of a cell of the domain, from (0, 0)
 static inline int simulationCell(const Simulation* simulation, int column, int row) {
     return (row + simulation->first_row + 1) * simulation->stride + column + simulation->first_column + 1;
+}
+
+static inline const Real* simulationWave(const Simulation* simulation) {
+    return simulation->is_integrated ? simulation->fields.velocity : simulation->fields.displacement;
 }
 
 // In the arrays of the fluxes of the layers, where a row of the grid starts. In the rows of the domain
@@ -248,7 +257,7 @@ const int MIN_CELLS_PER_SIDE = 8;
 const int MAX_CELLS_PER_SIDE = 8192;
 
 // For the four stages of the step that starts at a time: the values of the boundary conditions, and what multiplies the two
-// values that each beam has in a cell. Only of the pulses that are beams
+// values that each beam has in a cell. Only of the pulses that are beams. They are the integrals from the start if is_integrated
 void simulationStageValues(const Simulation* simulation, double time, double time_step, double boundary_values[4][MAX_BOUNDARY_CONDITIONS], Real beam_factors[4][MAX_PULSES][2]);
 
 size_t simulationTrailSize(const Simulation* simulation);
@@ -293,7 +302,7 @@ void simulationUpdateBoundaryPoints(Simulation* simulation);
 int simulationBoundaryVertices(const Simulation* simulation, MemoryArena* scratch, int vertices_per_side, int* vertices, Vector2* offsets);
 
 // The same as simulationWriteVertices for the averages and the energy. averages has the average of the square of the
-// displacement in each vertex, and before using it the current one is added with
+// wave in each vertex, and before using it the current one is added with
 // average_weight, from 0 to 1 (then the previous ones are not read). While something covers a vertex it has no waves. For the energy it is
 // only a copy of the result.
 float simulationWriteQuantity(const Simulation* simulation, ThreadPool* pool, int thread_count, Quantity quantity, float* averages, float average_weight,

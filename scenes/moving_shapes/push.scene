@@ -11,13 +11,13 @@ edges oscillating absorbing absorbing absorbing
 
 # floats <density>, relative to the medium
 shape obstacle circle
-    floats 30000
+    floats 18.75
     ellipse wall -0.6 0.6 0.1 0.1 0
 
 shape obstacle circle
-    floats 100000
+    floats 62.5
     ellipse wall -0.6 0 0.1 0.1 0
 
 shape obstacle circle
-    floats 300000
+    floats 187.5
     ellipse wall -0.6 -0.6 0.1 0.1 0

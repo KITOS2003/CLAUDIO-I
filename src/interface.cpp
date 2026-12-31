@@ -409,7 +409,7 @@ static float shownValue(const Interface* interface, Quantity quantity, double x,
         const float amplitude = interface->drawn_amplitudes[(size_t)row * simulation->cells_per_side + column];
         return amplitude < SOLID_AMPLITUDE ? amplitude : NAN;
     }
-    if (quantity == QUANTITY_WAVE) return (float)simulation->fields.displacement[cell];
+    if (quantity == QUANTITY_WAVE) return (float)simulationWave(simulation)[cell];
     const int vertices_per_side = (int)interface->settings.grid_size;
     const int vertex_column = (int)((x + 1.0) * 0.5 * vertices_per_side), vertex_row = (int)((y + 1.0) * 0.5 * vertices_per_side);
     if (quantity == QUANTITY_ENERGY_FLOW) {
@@ -680,7 +680,7 @@ static void motionSliders(Scene* scene, SceneItems items) {
         if (type == 2) speed = (is_charge ? 0.6 : 0.15) * wave_speed;
         else if (type == 1 && speed == 0.0) speed = (is_charge ? 0.6 : 0.2) * wave_speed;
         else if (type == 0 || type == 3) speed = 0.0;
-        motion.free_density = type == 3 ? 1e5 : 0.0;
+        motion.free_density = type == 3 ? 50.0 : 0.0;
         if (type == 3) motion.angular_velocity = 0.0;
         motion.angular_frequency = type == 2 ? speed / (is_charge ? 0.05 : 0.2) : 0.0;
     }
@@ -702,7 +702,7 @@ static void motionSliders(Scene* scene, SceneItems items) {
         }
     }
     if (type == 3) {
-        has_changed |= numberSlider("Density", &motion.free_density, 1e2, 1e8, 1.0, 1e12, "%.3g", ImGuiSliderFlags_Logarithmic);
+        has_changed |= numberSlider("Density", &motion.free_density, 1.0, 1e5, 1.0, 1e12, "%.3g", ImGuiSliderFlags_Logarithmic);
         ImGui::SetItemTooltip("Mass for each unit of area, if the medium has 1. The push grows with the square\nof the height of the waves and of their frequency. It does not make them turn");
         has_changed |= numberSlider("First speed", &speed, 0.0, max_line_speed, 0.0, max_line_speed, "%.4g");
     }
