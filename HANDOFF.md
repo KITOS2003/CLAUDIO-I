@@ -159,9 +159,22 @@ Asked by the user: "Dynamic" in the motion of a charge, with a mass and an initi
     | 256 | 6.79 | 20.2 | 2.49 | 3.65 |
 
   - Patches, tried and deleted: each charge went 16 steps ahead in a copy of what is around it. The same result as single steps to the last bit, but from 32 charges they were slower
-  - With many charges what is left is adding their currents, that also the ones with a path have
+  - Many charges, 2026-12-31: each one signs up in the rows that it touches once per pass (`findRowCharges`), so the rows don't look for them; the Gaussians and
+    their integrals come from a table (`gaussianAndIntegral`, error under 1e-11); and the bands of the threads count the work of the charges. The table above is from before.
+    After it, 250 charges at 1024: from 10.4 to 5.4 ms per step with 1 thread, and from 2.4 to 1.4 with 8. With a path, from 5.6 to 2.9 and from 2.8 to 1.0
+  - What is left there with 1 thread, in ms per step: currents 2.0, forces 1.7, tables 0.7, and about 1 of the grid. Not done, to decide with the user: `CHARGE_REACH` of 3.5
+    radii in place of 4.5, 40% fewer cells. It changes the precision
 - If shapes that move come back: `simulationMakeMovable` prepares everything again and would send them back to their start
 - Scenes: `bound_pair` and `scattering`
+- Scenes with many charges, measured at 256 cells per side (512 the mirror):
+  - `plasma`: a standing wave of 168 electrons. Frequency of 4.97, and 5 with sqrt(n q^2 / m). With ions as narrow as the electrons it was 6.5 in place of 5.3, because then each electron is
+    in the well of its own ion: the ions have to be wider than the distance between them
+  - `plasma_mirror`: 138 electrons, plasma frequency 34. A beam of 18 comes back, 4e-5 of its energy goes through; with 45 it is 58%, in the axis
+  - `two_streams`: 256 electrons. The first mode grows as exp(1.1 t), and 1.09 in theory. With shorter bunches the collisions hide it: what matters is the wavelength and the density
+  - `recombination`: 256 charges. The distance to the closest opposite one goes from 0.106 to 0.045, and to the closest equal one it stays in 0.09 to 0.1
+  - The step of most of them is limited by the plasma frequency, so `push_interval` is only 1 to 3 up to 1024
+- The start with periodic edges was slow, 24 s at 1024 with 256 charges: `stillChargeField` calculated 11 images in each cell. `addPeriodicField` has the functions of columns and rows
+  apart, 1 s, the same field up to rounding. And 256 charges of radius 0.03 now also fit in small grids (`CHARGE_EXTRA_VALUES`)
 
 ## Moving shapes, finished
 

@@ -203,7 +203,7 @@ struct Simulation {
     int* row_first_beam_run; // null without beams
     Charge* charges;
     int charge_count;
-    int free_charge_count; // that the fields push, see advanceChargesAtConstantVelocity
+    int free_charge_count; // that the fields push, see advanceCharges
     ChargeMethod charge_method;
     int push_interval, steps_since_push; // of CHARGES_CONSTANT_VELOCITY
     bool has_pushed;
@@ -213,6 +213,8 @@ struct Simulation {
     size_t charge_value_count; // numbers in charge_values for each instant
     Real* charge_values;       // see computeChargeMoments
     struct ChargeMoment* charge_moments; // of all the charges, for each step of a pass
+    struct RowCharge* row_charges;       // the ones that touch each row of the grid, see findRowCharges
+    int* row_first_charge;               // in row_charges. The last one is the end
     uint8_t* displacement_is_kept; // where it is right. Only with charges, like the next ones
     // The slopes have the static field of the charges since the start, and nothing moves it. What fades at absorbing edges leaves another one, that
     // does not push anything either: it is only here, until static_time, and it is only read to show it. static_displacement is the part of it that

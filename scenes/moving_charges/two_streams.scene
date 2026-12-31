@@ -1,0 +1,28 @@
+# Two streams of electrons go through each other, over wide ions that don't move. Where some electrons are
+# closer together they slow down the ones of the other stream, that join them: the two-stream instability.
+# After some 5 units of time they are in bunches, and soon the streams are broken and mixed.
+wave_speed 1
+damping 0
+
+boundary periodic periodic
+
+edges periodic periodic periodic periodic
+
+# the ions
+charge -0.9375 -0.875 0.15 0.2
+repeat 16 0.125 0
+rows grid 8 0 0.25
+# a stream to the right
+charge -0.9375 -0.9375 0.03 -0.1
+moves 0.6 0
+dynamic 0.0675
+repeat 16 0.125 0
+rows grid 8 0 0.25
+disorder 0.3 1
+# and the other one to the left
+charge -0.9375 -0.8125 0.03 -0.1
+moves -0.6 0
+dynamic 0.0675
+repeat 16 0.125 0
+rows grid 8 0 0.25
+disorder 0.3 2

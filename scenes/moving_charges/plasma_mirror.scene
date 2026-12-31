@@ -1,0 +1,21 @@
+# A beam reaches a plasma, light electrons over ions that don't move. Its frequency is less than the one of
+# the plasma, 34, so the electrons have time to follow it and send it back. With 45 more than half goes through.
+wave_speed 1
+damping 0
+
+boundary absorbing absorbing
+
+edges absorbing absorbing absorbing absorbing
+
+# beam <x> <y> <radius> <height> <direction> <angular_frequency>
+beam -0.75 0 0.2 1 0 18
+
+# the ions
+charge 0.1 -0.77 0.03 1
+repeat 23 0 0.07
+rows triangular 6 0.06062177826491071 0
+# the electrons
+charge 0.1 -0.77 0.03 -1
+dynamic 0.2
+repeat 23 0 0.07
+rows triangular 6 0.06062177826491071 0
