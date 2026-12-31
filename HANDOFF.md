@@ -32,7 +32,7 @@ the user: first everything with still shapes, then the graphics card, and shapes
 - Without charges it only keeps w, the integral of H (`fields.displacement`), whose differences are the slopes. The same functions do both
   (`uses_slopes`)
 - What is shown takes the slopes back to the instant of H (`readSlopes`). `simulationSynchronize` does it in the simulation, for tests
-- Passes of 8 steps over the grid. The bands of the threads have the shape of trapezoids, drawn in `simulation.cpp`. The result is the same
+- Passes of 16 steps over the grid (the table is from when they were 8). In a frame, another pass only starts if it fits in the time left. The bands of the threads have the shape of trapezoids, drawn in `simulation.cpp`. The result is the same
   to the last bit with any number of threads, steps for each pass or steps asked for each time
 - Each cell of a layer has what is added to its lower face and to its upper one, so its rows don't need the ones of others
 - Errors at 400 cells against three times more, before and after: focus 0.27 and 0.18, smith_purcell 0.067 and 0.045, cherenkov 0.064 and 0.057
@@ -46,6 +46,9 @@ the user: first everything with still shapes, then the graphics card, and shapes
 | cherenkov (charges) | 2.5, -, 0.35 | 15.2, -, 2.3 | |
 | smith_purcell (charges) | 2.2, -, 0.26 | 16.6, -, 2.2 | |
 
+- Optimizing D: it is limited by reading and writing memory, 3 numbers for each cell against 2. With 16 steps in each pass, `lens` at 1024 takes
+  1.3 to 1.7 with D and 0.9 to 1.1 with w, and at 2048 10.6 and 7.2; `ellipse` at 2048 takes 9.0 and 5.1. No gain: steps one row behind the
+  previous one and not two, more than 16 steps, separating the arrays in memory
 - Agreed with the user: w stays for now where there are no charges. First D is optimized, and then it is decided if it is used always. D is 5 to 100 times more precise in `float` after 20 units of time
   (ellipse 9e-6 against 1e-3), and there would be only one version of the loop
 - The static field pushes the waves now, so its precision matters. In closed boxes the conjugate gradients were spoiled by rounding (errors of

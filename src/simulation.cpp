@@ -1877,7 +1877,7 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
     const size_t cell_count = (size_t)simulation->stride * (simulation->rows + 2);
     simulation->cell_size = 2.0 / n;
     simulation->uses_avx2 = __builtin_cpu_supports("avx2");
-    simulation->steps_per_pass = 8; // measured
+    simulation->steps_per_pass = 16; // measured: in big grids the time is almost all of reading memory, and with more they don't fit in the cache
     simulation->damping = scene->damping;
     simulation->is_integrated = true;
     simulation->boundary_condition_count = scene->boundary_condition_count;
@@ -3135,7 +3135,7 @@ static void leapfrogTask(ThreadPool* pool, int thread_index, int thread_count, v
             clock_gettime(CLOCK_MONOTONIC, &now);
             const double seconds = (double)(now.tv_sec - start_time.tv_sec) + (double)(now.tv_nsec - start_time.tv_nsec) * 1e-9;
             task->step_count = step_count;
-            task->is_finished[pass % 2] = step_count >= task->max_step_count || seconds >= task->max_seconds;
+            task->is_finished[pass % 2] = step_count >= task->max_step_count || seconds / (pass + 1) * (pass + 2) >= task->max_seconds; // another pass would not fit
         }
         threadPoolBarrier(pool);
         if (task->is_finished[pass % 2]) break;

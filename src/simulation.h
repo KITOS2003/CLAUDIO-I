@@ -296,7 +296,7 @@ void simulationReleaseShapes(Simulation* simulation); // the ones that the waves
 void simulationShapeShifts(const Simulation* simulation, int shape_index, Vector2* shift, Vector2* target_shift);
 
 // Steps of a leapfrog, up to max_step_count or until max_seconds have passed.
-// The time is only checked every steps_per_pass steps. Returns how many were done, at least one. time_step must not be greater than
+// The time is only checked every steps_per_pass steps, and it stops if as many would not fit. Returns how many were done, at least one. time_step must not be greater than
 // simulation->time_step. The result does not depend on the number of threads.
 //
 // It leaves the displacement and the slopes half of a step later than the wave. simulationSynchronize takes them to its instant, for tests that read or
