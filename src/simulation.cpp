@@ -1278,12 +1278,12 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
     }
     threadPoolRun(pool, thread_count, prepareTask, task);
     {
-        // Measured: with all of the grid and the layers full of fluid it is already slower a bit before
+        // Measured: up to here it is always faster, and with a bit more it depends on the scene
         size_t fluid_cell_count = 0;
         for (int row = 1; row <= simulation->rows; row++) {
             for (int run = simulation->row_first_fluid_run[row]; run < simulation->row_end_fluid_run[row]; run++) fluid_cell_count += simulation->fluid_runs[run].cell_count;
         }
-        simulation->updates_in_place = simulation->updates_in_place && fluid_cell_count * 2 * sizeof(Real) <= cache_size;
+        simulation->updates_in_place = simulation->updates_in_place && (double)(fluid_cell_count * 2 * sizeof(Real)) <= 0.98 * (double)cache_size;
     }
     for (size_t i = 0; i < domain_cell_count && task->density; i++) task->density[i] = cells->volume[i] > 0.0 ? cells->mass[i] / cells->volume[i] : 0.0;
     double max_layer_stiffness = 0.0;

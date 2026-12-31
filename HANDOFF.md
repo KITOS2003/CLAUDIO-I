@@ -436,7 +436,7 @@ It was measured apart: the version before it took 0.463 at 1024 and 1.68 at 2048
   double: 1e-14 in u), so `bench_simulation.sh` prints other hashes for them
 - Pages of 2 MB (`memoryArenaCreateFromSystem` asks for them): up to 10% less at 1024, 7% to 17% at 2048, nothing clear at 512 and 4096
 - Results over the start (`updates_in_place`), when two grids don't fit in the cache but one does: here from 742 to 1072
-  cells, and only if the fluid and the layers fit too. The results are the same, bit by bit. It is slower with 16 threads
+  cells, and only if the fluid and the layers fill up to 98% of it. With more it depends on the scene. The results are the same, bit by bit. It is slower with 16 threads
   here, two in each core. In grids that don't fit it is up to 35% slower than streaming
 - With both, 8 threads, ms per step, before -> now. The table above is older, `obstacles` has layers since then.
   At 896: obstacles 0.548 -> 0.437, heart 0.222 -> 0.135, periodic 0.357 -> 0.226. At 1024: 0.70 -> 0.67,
@@ -444,6 +444,13 @@ It was measured apart: the version before it took 0.463 at 1024 and 1.68 at 2048
 - Tried and rejected on 2026-12-30: rows of u and v interleaved (no gain), fields in 16 bits with a scale for each 16 cells
   (error under 1e-4, but the conversion takes most of the gain), and computing only where there are waves (in
   all the scenes almost everything has them after 2 units of time)
+- Limits measured again on 2026-12-30 with a full box and closed edges, ms per step, program and limit: 512: 0.086 and 0.056, 896: 0.26
+  and 0.17, 1024: 0.48 and 0.24, 2048: 1.85 and 1.5, 4096: 9.0 and 5.7. Up to 1024 the limit is the vector loop alone, and in
+  the big ones moving the fields once every two steps, at 22 to 24 GB/s. They replace the next ones
+- At 2048 and speed 0.1 the program reports 100% but some frames last two refreshes of the screen: from 45 to 58 fps with
+  `obstacles` in full screen, very variable. The steps, the copy to the vertices and the graphics card, that shares the memory, hardly fit in 16.7 ms.
+  A step alone costs almost as much as a pass of two, so after whole passes it waits for the next frame: about 2 fps more, less than
+  the noise. Limiting the steps after a late frame was worse. `frame_times.sh` doesn't show this, it doesn't wait for the screen
 - Measured limits: about 2.8 GHz with all the cores and 25 GB/s reading and writing. One step per
   pass can't take less than 0.66 ms at 1024 and 2.6 at 2048
 - Three steps per pass, in a prototype: 8% less at 1024 and 4096, 5% more at 2048. Not done

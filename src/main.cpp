@@ -243,6 +243,8 @@ int main(int argument_count, char** arguments) {
             const double max_seconds_per_frame = interface->is_recording ? INFINITY : 0.012;
             pending_time += elapsed * interface->simulation_speed;
             int wanted_steps = (int)(pending_time / simulation->time_step);
+            // A step alone takes almost as long as a whole pass, so what is left after the whole ones waits for the next frame
+            if (wanted_steps > simulation->steps_per_pass) wanted_steps -= wanted_steps % simulation->steps_per_pass;
             if (wanted_steps > 0) {
                 int step_count = simulationAdvance(simulation, pool, interface->thread_count, simulation->time_step, wanted_steps, max_seconds_per_frame);
                 interfaceSampleProbes(interface);
