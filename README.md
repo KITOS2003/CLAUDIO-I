@@ -14,7 +14,8 @@ run into: obstacles, mirrors, lenses, gratings, cavities, crystals.
 - Obstacles and lenses can move at a constant speed, back and forth or turning, and the waves are reflected with
   the Doppler effect. They can also be dragged with the mouse while the waves go on,
   or be pushed by the waves
-- Electric charges that move and radiate, with u as their magnetic field
+- Electric charges that move and radiate, with u as their magnetic field. Their electric field can be shown too, also
+  with arrows
 - Lenses with another wave speed, pulses, laser-like beams, and shapes repeated in patterns
 - It can show the waves, their average amplitude or intensity, their energy and where it flows, with several palettes
 - Probes and profiles plot the waves, and the data, images and frames for videos can be saved

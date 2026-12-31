@@ -133,6 +133,9 @@ struct Interface {
     const float* flows; // see simulationAverageFlow
     bool has_flows; // they are only computed when something uses them
     bool flow_arrows_enabled;
+    const float* electric_field; // see simulationElectricField
+    bool has_electric_field;     // like has_flows
+    bool field_arrows_enabled;   // never together with the ones of the flow
     bool orbit_enabled;
     Quantity quantity; // what is shown
     double averaging_time; // simulated time that the averages remember

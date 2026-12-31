@@ -112,7 +112,7 @@ int main(int argument_count, char** arguments) {
     int max_vertices_per_side = max_cells_per_side < 2048 ? max_cells_per_side : 2048;
     if (grid_size > max_vertices_per_side) max_vertices_per_side = grid_size;
     const size_t scratch_size = simulationScratchSize(max_cells_per_side);
-    MemoryArena arena = memoryArenaCreateFromSystem(simulationArenaSize(max_cells_per_side, max_thread_count) + scratch_size + 5 * (size_t)max_vertices_per_side * max_vertices_per_side * sizeof(float) + 300 * 1024 * 1024);
+    MemoryArena arena = memoryArenaCreateFromSystem(simulationArenaSize(max_cells_per_side, max_thread_count) + scratch_size + 7 * (size_t)max_vertices_per_side * max_vertices_per_side * sizeof(float) + 300 * 1024 * 1024);
     MemoryArena scratch = memoryArenaSplit(&arena, scratch_size);
     ThreadPool* pool = memoryArenaPushArray<ThreadPool>(&arena, 1);
     threadPoolInitialize(pool, &arena, max_thread_count);
@@ -175,12 +175,14 @@ int main(int argument_count, char** arguments) {
     bool boundary_is_outdated = false;
     float* averages = memoryArenaPushArrayUncleared<float>(&arena, (size_t)max_vertices_per_side * max_vertices_per_side);
     float* flows = memoryArenaPushArrayUncleared<float>(&arena, 2 * (size_t)max_vertices_per_side * max_vertices_per_side);
+    float* electric_field = memoryArenaPushArrayUncleared<float>(&arena, 2 * (size_t)max_vertices_per_side * max_vertices_per_side);
     double average_start_time = 0.0, average_last_time = 0.0, flow_start_time = 0.0, flow_last_time = 0.0;
     Quantity last_quantity = interface->quantity;
     Simulation* simulation = memoryArenaPushArray<Simulation>(&arena, 1);
     interface->simulation = simulation;
     interface->averages = averages;
     interface->flows = flows;
+    interface->electric_field = electric_field;
     const size_t simulation_arena_start = arena.used;
     const size_t simulation_scratch_start = scratch.used;
     SimulationStatus* status = &interface->status;
@@ -213,7 +215,7 @@ int main(int argument_count, char** arguments) {
 
         // The graphics device only has the waves. What is asked for later moves the simulation to the processor
         {
-            const bool needs_processor = interface->dragged_shape >= 0 || interface->quantity != QUANTITY_WAVE || interface->probe_count > 0 || interface->has_profile || interface->flow_arrows_enabled;
+            const bool needs_processor = interface->dragged_shape >= 0 || interface->quantity != QUANTITY_WAVE || interface->probe_count > 0 || interface->has_profile || interface->flow_arrows_enabled || interface->field_arrows_enabled;
             const bool is_slow = interface->simulation_device == SIMULATION_DEVICE_AUTOMATIC && gpuSimulationIsSlow(gpu);
             if (interface->simulation_device != last_simulation_device) {
                 last_simulation_device = interface->simulation_device;
@@ -336,6 +338,12 @@ int main(int argument_count, char** arguments) {
             glfwWaitEventsTimeout(0.1);
             continue;
         }
+        if (status->is_valid && outdated_frame_count > 0 && !gpu->has_started) {
+            const bool has_vectors = interface->settings.view_mode == VIEW_MODE_2D && !interface->is_editing && (interface->flow_arrows_enabled || interface->field_arrows_enabled || interface->has_profile);
+            if (has_vectors || interface->quantity == QUANTITY_ENERGY || interface->quantity == QUANTITY_ENERGY_FLOW || interface->quantity == QUANTITY_ELECTRIC_FIELD) {
+                simulationUpdateStaticField(simulation, pool, interface->thread_count);
+            }
+        }
         if (outdated_frame_count == 0) {
             // This frame already has them
         } else if (status->is_valid && interface->quantity == QUANTITY_ENERGY_FLOW) {
@@ -376,6 +384,14 @@ int main(int argument_count, char** arguments) {
                 if (restarts_flow) last_change_time = glfwGetTime();
             }
             interface->has_flows = is_needed;
+        }
+        {
+            const bool is_needed = status->is_valid && !interface->is_editing && interface->settings.view_mode == VIEW_MODE_2D && interface->field_arrows_enabled;
+            if (is_needed && (outdated_frame_count > 0 || !interface->has_electric_field)) {
+                simulationElectricField(simulation, pool, interface->thread_count, electric_field, (int)interface->settings.grid_size);
+                last_change_time = glfwGetTime(); // they are drawn in the next frame
+            }
+            interface->has_electric_field = is_needed;
         }
         if (outdated_frame_count > 0 && boundary_is_outdated && status->is_valid) {
             const size_t scratch_start = scratch.used;

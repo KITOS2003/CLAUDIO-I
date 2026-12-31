@@ -205,6 +205,16 @@ struct Simulation {
     int *fold_row_starts, *fold_row_ends;
     Real max_displacement;
     int steps_until_fold;
+    // The static field that the trail does not have, in the same units: see staticFieldTask. The one of the charges at the start,
+    // and the one of what fades at absorbing edges until static_time. In scenes where nothing moves it does not push anything, and it is only
+    // read to show it. In the others it goes to the trail and these are zeros. static_displacement is the part of them that is the slope of
+    // something, next to walls with a fixed value
+    Real* static_slopes[2];
+    Real* static_displacement;
+    double static_time;
+    int static_iteration_count; // of the last time
+    MemoryArena* scratch; // the one of simulationInitialize
+    Real* edge_slopes[4]; // of the ones in the trail, what the layers must not see: across each edge of the domain
     BoundarySource* sources;
     int source_count;
     BoundaryPoint* boundary_points; // sorted by cell
@@ -242,6 +252,7 @@ enum Quantity {
     QUANTITY_INTENSITY,         // twice the average of the square of the wave
     QUANTITY_ENERGY,            // density of energy, relative to the density outside of the lenses
     QUANTITY_ENERGY_FLOW,       // energy that crosses each unit of length per unit of time, on average
+    QUANTITY_ELECTRIC_FIELD,    // how strong it is. The wave is the magnetic field out of the plane
     QUANTITY_COUNT,
 };
 
@@ -318,6 +329,11 @@ int simulationBoundaryVertices(const Simulation* simulation, MemoryArena* scratc
 // only a copy of the result.
 float simulationWriteQuantity(const Simulation* simulation, ThreadPool* pool, int thread_count, Quantity quantity, float* averages, float average_weight,
                               float* vertices, int vertices_per_side, float solid_value);
+// Before anything that uses the energy or the electric field: with charges that go through absorbing edges, part of it is only
+// computed when it is needed. Without them it does nothing. It uses what is free in the scratch arena of simulationInitialize
+void simulationUpdateStaticField(Simulation* simulation, ThreadPool* pool, int thread_count);
+// Electric field of every vertex at this moment, with its x and y components together. It is 0 in what the solid covers
+void simulationElectricField(const Simulation* simulation, ThreadPool* pool, int thread_count, float* electric_field, int vertices_per_side);
 // Energy flow of every vertex, with its x and y components together. The current one is added to
 // flows like in the averages of simulationWriteQuantity. What the solid covers counts as no flow, so the
 // integral of the flow along a line is all the energy that crosses it. Unless vertices is null, it

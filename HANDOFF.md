@@ -17,9 +17,8 @@ current source. The git repository starts here: earlier versions are not in it.
     build/gpu_tests_release       # the graphics card against the processor
 
 `main` has everything until the graphics card. The branch `potential-prototype` has the work agreed with the user on 2026-12-31, in this
-order: the right equation for moving conductors and light drag (done), and then the analogy with electromagnetism, computing
-the electric field (the equation is ready for it, see "The analogy with electromagnetism"). The user pushes to GitHub (`origin`)
-when they want.
+order: the right equation for moving conductors and light drag, and the analogy with electromagnetism until the electric field
+(done). The user pushes to GitHub (`origin`) when they want.
 
 ## The analogy with electromagnetism
 
@@ -27,9 +26,27 @@ when they want.
   (`fields.velocity`, what is shown, see `simulationWave`). Glass is epsilon = slope ratio = n^2, with the speed 1/n. A Neumann wall is a
   perfect conductor, a Dirichlet one a perfect magnetic conductor
 - With w the walls and the lenses that move have simple conditions: c^2 w_n + V_n w_t = 0 in a conductor
-- The electric field comes from the slope: epsilon E = D(0) + c (w_y, -w_x) - (the integral of the current). Nothing shows it yet. The
-  field of the charges at the start, D(0), is not computed: it doesn't change H, but the energy of scenes with charges
-  and the push of their static field on free shapes don't have it
+- The electric field comes from the slope: epsilon E = D(0) + c (w_y, -w_x) - (the integral of the current). "Electric field" in
+  "Show" (V) is how strong it is. "Electric field arrows" show the vector at that moment over any quantity
+  (`simulationElectricField`, 1.6 ms per frame at 1024 and 7 at 2048), in place of the ones of the energy flow. Against the exact one of a charge in a periodic domain, slower and faster than the waves: order 2
+- D(0), the static field of the charges at the start (`staticFieldTask`): the exact one of Gaussians in empty space, with its periodic copies,
+  and a slope that compensates its forces next to glass and conductors: conjugate gradients with a multigrid cycle and the same
+  coefficients of the simulation. So nothing moves until the charges do: 3e-9 in double. The charges that don't move have it too
+- In still scenes it is apart (`static_slopes`), only to show it, and the steps cost the same. If something can move it goes to the trail
+  (`includeStaticField`), and then it pushes free shapes: a charge attracts conductors and glass with the exact force
+- For the potential the boundary conditions are the other way around: Neumann is a neutral conductor (E along it is 0) and a fixed value is
+  a perfect magnetic conductor (nothing crosses it). For the second one, `staticFieldTask` first solves for the displacement of the cells of the
+  wall that takes away the slope along it, and then each wall has an unknown constant. A charge with one all around: what has to
+  cross it is spread by least squares. It pushes free shapes with the right force, but where such a wall moves to, the slope along it is not
+  corrected
+- A charge that fades at an absorbing edge leaves an opposite one, or itself, there. `updateStaticField` solves for the static field of
+  what changes, so the magnetic field doesn't notice. Where nothing moves it is only done when something shows it
+  (`simulationUpdateStaticField`), else in each fold. While a charge fades it takes 0.1 s per frame at 1024 with the energy or the electric field
+- The layers can't have static fields, so they don't see it (`edge_slopes`). Next to open edges the field that conductors and glass
+  add is wrong: 2% for a conductor that is a quarter of the way to them. And in the cells at the edges the layers change little by
+  little the field of what faded: 0.01 inside of 0.8 and up to 0.1 at the edge, 4 units of time after a charge of 1 left, and it grows. To solve it the layers
+  would need a frequency shift (absorption / (a + i w)), that changes all the scenes
+- Computing it takes longer the start of scenes with charges: at 1024 from 0.07 to 0.3 seconds in total, the most in `smith_purcell` (0.03 before)
 - Sources are integrated too. In a closed box w grows like the average of H by the time, the same everywhere: it changes nothing
 
 ## Scene browser
@@ -66,7 +83,7 @@ when they want.
 - It comes back through periodic edges. A charge that starts moving at t = 0 sends a ring: the field starts at zero. In `cherenkov` they
   start out of the domain to avoid it
 - Dirichlet walls do nothing special to the current that touches them, nor to the trail that is left there
-- They follow their path: they don't lose energy, nor feel the waves. The electric field in the plane is not computed
+- They follow their path: they don't lose energy, nor feel the waves.
 - With the speed over what the time step allows, it gets shorter so that they advance half of their radius at most
 
 ## Moving shapes, finished

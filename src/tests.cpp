@@ -211,7 +211,7 @@ int main() {
     const int max_cells = DEBUG_BUILD ? 128 : 256;
     const int doubling_count = DEBUG_BUILD ? 2 : 3;
     const int stability_step_count = DEBUG_BUILD ? 2000 : 20000;
-    MemoryArena arena = memoryArenaCreateFromSystem(simulationArenaSize(max_cells, MAX_THREADS) + simulationArenaSize(max_cells / 2, MAX_THREADS) + simulationScratchSize(max_cells) + 32 * 1024 * 1024);
+    MemoryArena arena = memoryArenaCreateFromSystem(simulationArenaSize(max_cells, MAX_THREADS) + simulationArenaSize(max_cells / 2, MAX_THREADS) + simulationScratchSize(max_cells) + 64 * 1024 * 1024);
     MemoryArena scratch = memoryArenaSplit(&arena, simulationScratchSize(max_cells));
     Scene* scene = memoryArenaPushArray<Scene>(&arena, 1);
     Simulation* simulation = memoryArenaPushArray<Simulation>(&arena, 1);
@@ -2101,6 +2101,8 @@ int main() {
     // Charges, that move in the plane and make a magnetic field out of it
     {
         printf("\ncharges\n");
+        float* const strengths = memoryArenaPushArray<float>(&arena, 384 * 384);
+        float* const vectors = memoryArenaPushArray<float>(&arena, 2 * 384 * 384);
         const size_t charges_start = arena.used;
         // Without anything else and with periodic edges, each Fourier mode of the field is an oscillator with a known
         // force: exp(-i k.V t). Slower and faster than the waves
@@ -2110,29 +2112,39 @@ int main() {
             const double radius = 0.08, charge = 0.7, wave_speed = test == 1 ? 1.4 : 1.0, end_time = 1.1;
             const int mode_count = 30, sample_side = 32;
             static double exact[sample_side * sample_side];
-            for (int sample = 0; sample < sample_side * sample_side; sample++) exact[sample] = 0.0;
+            static Vector2 fields[sample_side * sample_side];
+            // The electric field has the average that the current has left
+            for (int sample = 0; sample < sample_side * sample_side; sample++) exact[sample] = 0.0, fields[sample] = {-0.25 * charge * velocity.x * end_time, -0.25 * charge * velocity.y * end_time};
             for (int k = -mode_count; k <= mode_count; k++) {
                 for (int l = -mode_count; l <= mode_count; l++) {
                     const double x = M_PI * k, y = M_PI * l, wave_frequency = wave_speed * hypot(x, y), frequency = x * velocity.x + y * velocity.y;
                     if (k == 0 && l == 0) continue;
                     // exp(i k.(r - start)) times the solution of a'' = -w^2 a + i F exp(-i f t), that starts at rest
                     const double force = wave_speed * charge * (x * velocity.y - y * velocity.x) * exp(-0.25 * radius * radius * (x * x + y * y)) / 4.0;
-                    double real, imaginary; // of a / (i F)
+                    double real, imaginary, real_rate, imaginary_rate; // of a / (i F)
                     if (fabs(wave_frequency - fabs(frequency)) < 1e-6) {
                         real = sin(frequency * end_time) * end_time / (2.0 * frequency);
                         imaginary = (end_time * cos(frequency * end_time) - sin(frequency * end_time) / frequency) / (2.0 * frequency);
+                        real_rate = (sin(frequency * end_time) + frequency * end_time * cos(frequency * end_time)) / (2.0 * frequency);
+                        imaginary_rate = -0.5 * end_time * sin(frequency * end_time);
                     } else {
                         const double response = 1.0 / (wave_frequency * wave_frequency - frequency * frequency);
                         real = response * (cos(frequency * end_time) - cos(wave_frequency * end_time));
                         imaginary = response * (-sin(frequency * end_time) + frequency / wave_frequency * sin(wave_frequency * end_time));
+                        real_rate = response * (-frequency * sin(frequency * end_time) + wave_frequency * sin(wave_frequency * end_time));
+                        imaginary_rate = response * frequency * (cos(wave_frequency * end_time) - cos(frequency * end_time));
                     }
                     for (int sample = 0; sample < sample_side * sample_side; sample++) {
                         const double phase = x * (-1.0 + (sample % sample_side + 0.5) * 2.0 / sample_side - start.x) + y * (-1.0 + (sample / sample_side + 0.5) * 2.0 / sample_side - start.y);
                         exact[sample] -= force * (real * sin(phase) + imaginary * cos(phase));
+                        // Along the wave vector it is the field of the density, and across it what changes the magnetic one
+                        const double square = x * x + y * y, along = 0.25 * charge * exp(-0.25 * radius * radius * square) * sin(phase - frequency * end_time) / square;
+                        const double across = -force * (real_rate * cos(phase) - imaginary_rate * sin(phase)) / (wave_speed * square);
+                        fields[sample] = {fields[sample].x + along * x - across * y, fields[sample].y + along * y + across * x};
                     }
                 }
             }
-            double errors[3], max_exact = 0.0, total = 0.0;
+            double errors[3], field_errors[3] = {}, vector_errors[3] = {}, max_exact = 0.0, max_field = 0.0, total = 0.0;
             for (int i = 0; i < 3; i++) {
                 const int n = 96 << i, cells_per_sample = n / sample_side;
                 arena.used = charges_start;
@@ -2144,19 +2156,193 @@ int main() {
                 const int step_count = (int)ceil(end_time / simulation->time_step);
                 simulationAdvance(simulation, pool, core_count, end_time / step_count, step_count, INFINITY);
                 errors[i] = total = 0.0;
+                simulationWriteQuantity(simulation, pool, core_count, QUANTITY_ELECTRIC_FIELD, strengths, 1.0f, strengths, n, 0.0f);
+                simulationElectricField(simulation, pool, core_count, vectors, n);
                 for (int sample = 0; sample < sample_side * sample_side; sample++) {
                     // Between the four cells around it, or in the center of one
                     const int column = (sample % sample_side) * cells_per_sample + cells_per_sample / 2, row = (sample / sample_side) * cells_per_sample + cells_per_sample / 2;
                     double value = 0.0;
                     for (int j = 0; j < 4; j++) value += 0.25 * simulationWave(simulation)[simulationCell(simulation, column - (cells_per_sample % 2 ? 0 : j % 2), row - (cells_per_sample % 2 ? 0 : j / 2))];
                     errors[i] = fmax(errors[i], fabs(value - exact[sample]));
+                    // The squares, that are smooth where the field is 0
+                    Vector2 vector = {};
+                    for (int j = 0; j < 4; j++) {
+                        const int cell = (row - (cells_per_sample % 2 ? 0 : j / 2)) * n + column - (cells_per_sample % 2 ? 0 : j % 2);
+                        vector = {vector.x + 0.25 * vectors[2 * cell], vector.y + 0.25 * vectors[2 * cell + 1]};
+                    }
+                    vector_errors[i] = fmax(vector_errors[i], hypot(vector.x - fields[sample].x, vector.y - fields[sample].y));
+                    double square = 0.0;
+                    for (int j = 0; j < 4; j++) square += 0.25 * pow(strengths[(row - (cells_per_sample % 2 ? 0 : j / 2)) * n + column - (cells_per_sample % 2 ? 0 : j % 2)], 2.0);
+                    const double exact_square = fields[sample].x * fields[sample].x + fields[sample].y * fields[sample].y;
+                    field_errors[i] = fmax(field_errors[i], fabs(square - exact_square));
+                    max_field = fmax(max_field, exact_square);
                     max_exact = fmax(max_exact, fabs(exact[sample]));
                 }
                 for (int cell = 0; cell < n * n; cell++) total += simulationWave(simulation)[simulationCell(simulation, cell % n, cell / n)] / (n * n);
             }
             printf("at %.2f times the speed of the waves: height %.3f, errors %.1e %.1e %.1e, order %.2f, average %.1e\n", hypot(velocity.x, velocity.y) / wave_speed, max_exact, errors[0], errors[1], errors[2], log2(errors[1] / errors[2]), total);
             check(errors[2] < 0.01 * max_exact && log2(errors[1] / errors[2]) > 1.8, "the field of a charge is not the exact one");
+            printf("    square of the electric field: up to %.3f, errors %.1e %.1e %.1e, order %.2f\n", max_field, field_errors[0], field_errors[1], field_errors[2], log2(field_errors[1] / field_errors[2]));
+            printf("    electric field: errors %.1e %.1e %.1e, order %.2f\n", vector_errors[0], vector_errors[1], vector_errors[2], log2(vector_errors[1] / vector_errors[2]));
+            check(vector_errors[2] < 0.02 * sqrt(max_field) && log2(vector_errors[1] / vector_errors[2]) > 1.8, "the electric field of a charge does not point where it should");
+            check(field_errors[2] < 0.02 * max_field && log2(field_errors[1] / field_errors[2]) > 1.8, "the electric field of a charge is not the exact one");
             check(fabs(total) < 1e-5 * max_exact, "a charge changes the average of the field");
+        }
+
+        // Next to a round conductor without charge: the field has the opposite charge inside, in the inverse point, and the same one in the
+        // center. With a fixed value nothing crosses the wall, and they are the opposite ones. Each time everything is half as big with the same cells: only the edges are further, that is what has more error
+        for (int test = 0; test < 2; test++) {
+            double errors[3];
+            for (int i = 0; i < 3; i++) {
+                const int n = 96 << i;
+                const double scale = 1.0 / (1 << i), radius = 0.25 * scale, distance = 0.45 * scale, charge_radius = 0.05 * scale;
+                arena.used = charges_start;
+                scratch.used = 0;
+                emptyScene(scene, {BOUNDARY_ABSORBING});
+                const int wall = sceneAddBoundaryCondition(scene, {test == 0 ? BOUNDARY_NEUMANN : BOUNDARY_DIRICHLET, 0.0, 0.0, 0.0, 0.0, "wall"});
+                sceneAddCircle(scene, SHAPE_OBSTACLE, wall, {0.0, 0.0}, radius);
+                sceneAddCharge(scene, {distance, 0.0}, charge_radius, 1.0, {});
+                if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+                simulationWriteQuantity(simulation, pool, core_count, QUANTITY_ELECTRIC_FIELD, strengths, 1.0f, strengths, n, 0.0f);
+                double square_sum = 0.0, exact_sum = 0.0;
+                for (int cell = 0; cell < n * n; cell++) {
+                    const double x = -1.0 + (cell % n + 0.5) * simulation->cell_size, y = -1.0 + (cell / n + 0.5) * simulation->cell_size;
+                    if (hypot(x, y) < 1.12 * radius || hypot(x, y) > 0.6 * scale) continue;
+                    const double places[3] = {distance, radius * radius / distance, 0.0}, image = test == 0 ? -1.0 : 1.0, charges[3] = {1.0, image, -image};
+                    Vector2 field = {};
+                    for (int j = 0; j < 3; j++) {
+                        const double dx = x - places[j], square = dx * dx + y * y, factor = charges[j] * (j == 0 ? 1.0 - exp(-square / (charge_radius * charge_radius)) : 1.0) / (2.0 * M_PI * square);
+                        field = {field.x + factor * dx, field.y + factor * y};
+                    }
+                    const double difference = strengths[cell] - hypot(field.x, field.y);
+                    square_sum += difference * difference;
+                    exact_sum += field.x * field.x + field.y * field.y;
+                }
+                errors[i] = sqrt(square_sum / exact_sum);
+            }
+            printf("electric field next to a round %s: errors %.1e %.1e %.1e\n", test == 0 ? "conductor" : "wall with a fixed value", errors[0], errors[1], errors[2]);
+            check(errors[2] < 0.01 && errors[2] < 0.5 * errors[0], "the static field next to a wall is not right");
+        }
+
+        // What comes out of a charge has to cross a wall that goes around it, everywhere the same
+        {
+            const int n = 192;
+            arena.used = charges_start;
+            scratch.used = 0;
+            emptyScene(scene, {BOUNDARY_DIRICHLET});
+            sceneAddCircle(scene, SHAPE_CONTAINER, 0, {0.0, 0.0}, 0.8);
+            sceneAddCharge(scene, {0.0, 0.0}, 0.1, 1.0, {});
+            if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+            simulationAdvance(simulation, pool, core_count, simulation->time_step, 100, INFINITY);
+            simulationElectricField(simulation, pool, core_count, vectors, n);
+            double max_error = 0.0, highest = 0.0;
+            for (int cell = 0; cell < n * n; cell++) {
+                const double x = -1.0 + (cell % n + 0.5) * simulation->cell_size, y = -1.0 + (cell / n + 0.5) * simulation->cell_size, square = x * x + y * y;
+                highest = fmax(highest, fabs(simulationWave(simulation)[simulationCell(simulation, cell % n, cell / n)]));
+                if (square > 0.75 * 0.75) continue;
+                const double factor = (1.0 - exp(-square / 0.01)) / (2.0 * M_PI * square);
+                max_error = fmax(max_error, hypot(vectors[2 * cell] - factor * x, vectors[2 * cell + 1] - factor * y));
+            }
+            printf("electric field of a charge with a wall with a fixed value around: error %.1e, waves of %.1e\n", max_error, highest);
+            check(max_error < 0.02 && highest < (USES_DOUBLE ? 1e-7 : 1e-4), "the field of a charge inside of a wall is not right");
+        }
+
+        // It gets in through an absorbing edge, and leaves through the other one: its field has to do it too. The second time there is
+        // something that could move, and then the static field is in the trail
+        for (int test = 0; test < 2; test++) {
+            const int n = 192;
+            const double speed = 0.5, factor = 1.0 / sqrt(1.0 - speed * speed);
+            arena.used = charges_start;
+            scratch.used = 0;
+            emptyScene(scene, {BOUNDARY_ABSORBING});
+            sceneAddCharge(scene, {-1.2, 0.0}, 0.06, 1.0, {{speed, 0.0}, 0.0, 0.0, {}, 0.0});
+            if (test == 1) {
+                sceneAddCircle(scene, SHAPE_LENS, 0, {0.0, 0.6}, 0.1);
+                scene->shapes[0].slope_ratio = 1.0001;
+                scene->shapes[0].motion.free_density = 1e9;
+            }
+            if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+            double error_inside = 0.0, sum = 0.0;
+            for (int part = 0; part < 2; part++) {
+                const double end_time = part == 0 ? 2.8 : 8.0, position = -1.2 + speed * end_time;
+                const int step_count = (int)ceil((end_time - simulation->time) / simulation->time_step);
+                simulationAdvance(simulation, pool, core_count, (end_time - simulation->time) / step_count, step_count, INFINITY);
+                simulationUpdateStaticField(simulation, pool, core_count);
+                simulationElectricField(simulation, pool, core_count, vectors, n);
+                double left = 0.0;
+                for (int cell = 0; cell < n * n; cell++) {
+                    const double x = -1.0 + (cell % n + 0.5) * simulation->cell_size - position, y = -1.0 + (cell / n + 0.5) * simulation->cell_size;
+                    if (part == 0 && (hypot(x, y) < 0.2 || hypot(x, y) > 0.6)) continue;
+                    // Right at the edges the layers change static fields little by little
+                    if (part == 1 && (fabs(x + position) > 0.8 || fabs(y) > 0.8)) continue;
+                    // In two dimensions too it is narrower along the movement
+                    const double strength = part == 0 ? factor / (2.0 * M_PI * (factor * factor * x * x + y * y)) : 0.0;
+                    const double difference = hypot(vectors[2 * cell] - strength * x, vectors[2 * cell + 1] - strength * y);
+                    if (part == 0) error_inside += difference * difference, sum += strength * strength * (x * x + y * y);
+                    else left = fmax(left, difference);
+                }
+                if (part == 0) continue;
+                printf("electric field of a charge that crosses the domain: error %.3f, and %.4f after it leaves\n", sqrt(error_inside / sum), left);
+                check(sqrt(error_inside / sum) < 0.1 && left < 0.02, "a charge that goes through absorbing edges leaves its field there");
+            }
+        }
+
+        // It attracts what has no charge, like the images that it makes: the one of glass is (epsilon - 1) / (epsilon + 1) times the one of a conductor.
+        // What nothing crosses is pushed away
+        for (int test = 0; test < 3; test++) {
+            const double radius = 0.2, distance = 0.4, density = 1e4, end_time = 0.1, epsilon = 3.0;
+            const double exact_force = (distance / (distance * distance - radius * radius) - 1.0 / distance) / (2.0 * M_PI) * (test == 0 ? 1.0 : test == 2 ? -1.0 : (epsilon - 1.0) / (epsilon + 1.0));
+            double forces[2];
+            for (int i = 0; i < 2; i++) {
+                arena.used = charges_start;
+                scratch.used = 0;
+                emptyScene(scene, {BOUNDARY_ABSORBING});
+                const int wall = sceneAddBoundaryCondition(scene, {test == 2 ? BOUNDARY_DIRICHLET : BOUNDARY_NEUMANN, 0.0, 0.0, 0.0, 0.0, "wall"});
+                sceneAddCircle(scene, test == 1 ? SHAPE_LENS : SHAPE_OBSTACLE, wall, {0.0, 0.0}, radius);
+                if (test == 1) scene->shapes[0].wave_speed = sqrt(1.0 / epsilon), scene->shapes[0].slope_ratio = epsilon;
+                scene->shapes[0].motion.free_density = density;
+                sceneAddCharge(scene, {distance, 0.0}, 0.05, 1.0, {});
+                if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, 128 << i, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+                const int step_count = 2 * (int)ceil(0.5 * end_time / simulation->time_step);
+                simulationAdvance(simulation, pool, core_count, end_time / step_count, step_count, INFINITY);
+                // The velocity is the one of the middle of the last movement
+                forces[i] = simulation->preparation->free_velocities[0].x * density * M_PI * radius * radius / (end_time - 0.5 * simulation->preparation->previous_duration);
+            }
+            printf("a charge attracts %s with %.4f and %.4f, exact %.4f\n", test == 0 ? "a conductor" : test == 1 ? "glass" : "a wall with a fixed value", forces[0], forces[1], exact_force);
+            // The surface of a lens that moves is some cells wide, and that is an error of first order. The edges have the rest
+            check(fabs((2.0 * forces[1] - forces[0]) / exact_force - 1.0) < 0.04 && fabs(forces[1] / exact_force - 1.0) < 0.08, "the static field does not push as it should");
+        }
+
+        // Still charges don't send anything
+        for (int test = 0; test < 5; test++) {
+            const int n = 128;
+            arena.used = charges_start;
+            scratch.used = 0;
+            emptyScene(scene, {test == 1 ? BOUNDARY_PERIODIC : test == 2 ? BOUNDARY_NEUMANN : BOUNDARY_ABSORBING});
+            const int wall = sceneAddBoundaryCondition(scene, {test >= 3 ? BOUNDARY_DIRICHLET : BOUNDARY_NEUMANN, 0.0, 0.0, 0.0, 0.0, "wall"});
+            sceneAddCharge(scene, {0.1, 0.5}, 0.06, 1.0, {});
+            sceneAddCharge(scene, {-0.6, -0.2}, 0.06, 0.5, {});
+            sceneAddCircle(scene, SHAPE_LENS, wall, {0.35, 0.0}, 0.4);
+            scene->shapes[0].wave_speed = 0.6;
+            scene->shapes[0].slope_ratio = 1.0 / 0.36;
+            sceneAddCircle(scene, SHAPE_OBSTACLE, wall, {-0.3, 0.3}, 0.2);
+            sceneAddCircle(scene, SHAPE_LENS, wall, {0.9, -0.7}, 0.3); // through the edges
+            scene->shapes[2].slope_ratio = 2.0;
+            // So heavy that it doesn't move, but it could
+            if (test % 2 == 0) scene->shapes[0].motion.free_density = 1e9;
+            if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+            simulationAdvance(simulation, pool, core_count, simulation->time_step, 200, INFINITY);
+            if (test == 1 || test == 3) {
+                // The first time that something is dragged
+                if (!simulationMakeMovable(simulation, &arena, charges_start, &scratch, 0, pool, core_count, scene, 0b10, error, sizeof(error))) fatalError("%s", error);
+                simulationAdvance(simulation, pool, core_count, simulation->time_step, 200, INFINITY);
+            }
+            double highest = 0.0;
+            for (int cell = 0; cell < n * n; cell++) highest = fmax(highest, fabs(simulationWave(simulation)[simulationCell(simulation, cell % n, cell / n)]));
+            const float strongest = simulationWriteQuantity(simulation, pool, core_count, QUANTITY_ELECTRIC_FIELD, strengths, 1.0f, strengths, n, 0.0f);
+            printf("still charges, waves of %.1e with an electric field of %.2f\n", highest, strongest);
+            // The curves of what can move have a bit less precision
+            check(highest < (USES_DOUBLE && test % 2 == 0 ? 1e-7 : 1e-4) * strongest, "charges that don't move send waves");
         }
 
         // Far from the absorbing edges the charge does not notice them. It disappears before it goes through one, and
