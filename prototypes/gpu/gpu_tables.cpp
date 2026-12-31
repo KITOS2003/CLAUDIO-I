@@ -158,6 +158,27 @@ static void gpuPackFields(const Simulation* simulation, int format, void* fields
     }
 }
 
+// The opposite. Only the cells with fluid, the others are always 0
+static void gpuUnpackFields(Simulation* simulation, int format, const void* fields) {
+    const int n = simulation->cells_per_side;
+    for (int row = 0; row < n; row++) {
+        for (int column = 0; column < n; column++) {
+            const int cell = simulationCell(simulation, column, row);
+            if (!simulation->has_fluid[cell]) continue;
+            float values[2];
+            if (format == 2) {
+                const uint32_t* block = (const uint32_t*)fields + ((size_t)(row / 4) * (n / 4) + column / 4) * 18;
+                const uint32_t bits = block[2 + row % 4 * 4 + column % 4];
+                memcpy(values, block, sizeof(values));
+                values[0] *= (float)(int16_t)(bits & 0xffff) / 32767.0f;
+                values[1] *= (float)(int16_t)(bits >> 16) / 32767.0f;
+            } else memcpy(values, (const float*)fields + 2 * ((size_t)row * n + column), sizeof(values));
+            simulation->fields.displacement[cell] = values[0];
+            simulation->fields.velocity[cell] = values[1];
+        }
+    }
+}
+
 // Of the boundary conditions, for each stage from a time
 static void gpuBoundaryValues(const Simulation* simulation, double time, double time_step, int stage_count, float* values) {
     for (int stage = 0; stage < stage_count; stage++) {

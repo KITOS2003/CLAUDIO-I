@@ -1156,6 +1156,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             if (!interface->is_paused && status->speed_ratio < 0.9) {
                 ImGui::TextColored(ImVec4(1.0f, 0.7f, 0.25f, 1.0f), "Slow motion: %.0f%% of the requested speed", status->speed_ratio * 100.0);
             }
+            if (status->notice) ImGui::TextWrapped("%s", status->notice);
         }
 
         ImGui::SeparatorText("Resolution");

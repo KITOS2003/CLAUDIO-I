@@ -16,7 +16,7 @@ for variant in $variants; do
     IFS=_ read -r tile pass format once <<< "$variant"
     for kind in "0 0 0" "1 0 $once" "1 1 $once"; do
         read -r mixed slopes loads <<< "$kind"
-        glslang -V --quiet -DT=$tile -DSTEPS=$pass -DFORMAT=$format -DMIXED=$mixed -DSLOPES=$slopes -DLOADS_ONCE=$loads \
+        glslang -V --quiet -DT=$tile -DSTEPS=$pass -DFORMAT=$format -DMIXED=$mixed -DSLOPES=$slopes -DLOADS_ONCE=$loads -DVERTICES=0 \
             -o $out/tile_${tile}_${pass}_${format}_${mixed}_${slopes}_$loads.spv prototypes/gpu/tile.comp
     done
 done

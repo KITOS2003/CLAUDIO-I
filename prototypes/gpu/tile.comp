@@ -30,6 +30,13 @@ layout(std430, binding = 3) readonly buffer MixedCells { MixedCell mixed_cells[]
 layout(std430, binding = 4) readonly buffer Tiles { uint tiles[]; };              // column and row, 16 bits each
 layout(std430, binding = 5) readonly buffer Values { float boundary_values[]; }; // for each stage of the command buffer and condition
 const int MAX_CONDITIONS = 32;
+// With VERTICES it can also write what is drawn, like vertices.comp but without reading the fields again
+#if VERTICES
+layout(constant_id = 1) const bool WRITES_VERTICES = false;
+layout(std430, binding = 6) buffer Amplitudes { float amplitudes[]; };
+layout(std430, binding = 7) buffer Most { uint max_amplitude; };
+shared uint group_max;
+#endif
 layout(push_constant) uniform P { int n; float time_step, damping; int first_tile, first_stage; };
 shared float s[T * T];
 #define EACH(k) [[unroll]] for (int k = 0; k < 16; k++)
@@ -104,7 +111,26 @@ void main() {
         EACH(k) { u[k] = su[k] + h * v[k]; v[k] = sv[k] + h * a[k]; }
         memoryBarrierShared(); barrier();
     }
-    if (any(lessThan(own, ivec2(STEPS))) || any(greaterThanEqual(own, ivec2(B - STEPS))) || any(greaterThanEqual(base, ivec2(n)))) return;
+    const bool is_lost = any(lessThan(own, ivec2(STEPS))) || any(greaterThanEqual(own, ivec2(B - STEPS))) || any(greaterThanEqual(base, ivec2(n)));
+#if VERTICES
+    if (WRITES_VERTICES) {
+        if (gl_LocalInvocationIndex == 0) group_max = 0;
+        memoryBarrierShared(); barrier();
+        if (!is_lost && (mixed >= 0 || coefficient != 0.0)) {
+            float most = 0.0;
+            EACH(k) {
+                const int vertex = (base.y + (k >> 2)) * n + base.x + (k & 3);
+                if (mixed >= 0 && amplitudes[vertex] >= 1e30) continue; // not in the fluid
+                amplitudes[vertex] = u[k];
+                most = max(most, abs(u[k]));
+            }
+            atomicMax(group_max, floatBitsToUint(most));
+        }
+        memoryBarrierShared(); barrier();
+        if (gl_LocalInvocationIndex == 0 && group_max > 0) atomicMax(max_amplitude, group_max);
+    }
+#endif
+    if (is_lost) return;
 #if FORMAT == 2
     vec2 most = vec2(1e-30);
     EACH(k) most = max(most, abs(vec2(u[k], v[k])));

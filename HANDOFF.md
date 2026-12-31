@@ -506,15 +506,19 @@ At 2048 in full screen with vsync, 60 Hz, `obstacles`. Frames per second and per
 | | Processor | 32 bits | 16 bits |
 |---|---|---|---|
 | speed 0.3, 2D | 43, 72% | 60, 79% | 60, 100% |
-| speed 0.3, 3D | 46, 73% | 60, 40% | 60, 78% |
+| speed 0.3, 3D | 46, 73% | 60, 79% | 60, 100% |
 | speed 0.1, 2D and 3D | 60, 100% | 60, 100% | 60, 100% |
 
-At 0.3 in 3D, processor against 16 bits: `heart` 52 fps 99% / 60 100%, `lens` 47 90% / 60 75%, `crystal` 45 87% / 60 59%.
-A step takes the same as alone, 1.2 and 0.9 ms. The rest of the frame is 7 ms in 2D and 9 in 3D, and 3.2 of them write the vertices.
+At 0.3 in 3D, processor against 16 bits: `heart` 52 fps 99% / 60 100%, `lens` 47 90% / 60 100%, `crystal` 45 87% / 60 100%.
+A step takes the same as alone, 1.2 and 0.9 ms. The last pass of each frame writes the vertices, 0.9 ms more, and with `vertices.comp`, that
+is only for the frames without steps, 3.2. The rest of the frame is 4 ms in 2D and 6 in 3D.
 
 **The buffers have to be in the memory of the graphics device**, 1 GB here that is shared with the browser and the rest. When they don't fit
 the driver moves them to the one of the system without saying it, and a step goes from 1.2 to 3.0 (one of the fields) or 4.4 ms
 (both), also when it is asked for explicitly, cached or not. `drm-memory-gtt` in `/proc/PID/fdinfo` shows it.
+So the start measures the processor with the same scene, and `gpuSimulationIsSlow` compares: if the steps and vertices take longer than there,
+or a lot fewer steps fit in a frame, the processor continues from the same time until the next restart, with a notice in the panel. It takes
+20 to 40 ms. `crystal` with 32 bits moves too, with its buffers in the right place. It was tested asking for memory of the system, not filling the one of the device.
 
 ## Where things are
 
@@ -540,5 +544,7 @@ They work on a copy of the current source, edited by `instrument.py`. If a chang
 the program makes it fail to find a piece of code, that is where to update it.
 
 They need Weston, which they get with nix if it is not installed (or set `WESTON`).
-Vulkan validation is only active if its layers are found (`VK_ADD_LAYER_PATH`).
+Vulkan validation is only active if its layers are found (`VK_ADD_LAYER_PATH`). They are not installed in the system, `nix build nixpkgs#vulkan-validation-layers
+--no-link --print-out-paths` gives a directory and the variable is its `share/vulkan/explicit_layer.d`. The synchronization is only checked with a file `vk_layer_settings.txt`
+in the directory of `VK_LAYER_SETTINGS_PATH` that has `khronos_validation.validate_sync = true` and `khronos_validation.syncval_shader_accesses_heuristic = true`.
 Benchmarks need the computer to be free of other work.

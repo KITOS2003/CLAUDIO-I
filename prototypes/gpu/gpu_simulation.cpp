@@ -3,6 +3,8 @@
 
 #include "gpu_tables.cpp"
 
+#include <time.h>
+
 #include "gpu_32_plain.spirv.h"
 #include "gpu_32_mixed.spirv.h"
 #include "gpu_32_slopes.spirv.h"
@@ -28,7 +30,7 @@ struct GpuSimulation {
     VkDescriptorSetLayout set_layout;
     VkDescriptorPool descriptor_pool;
     VkPipelineLayout pipeline_layout;
-    VkPipeline pipelines[3][GPU_MAX_STEPS_PER_PASS]; // plain, mixed and with slopes. For each number of steps
+    VkPipeline pipelines[3][GPU_MAX_STEPS_PER_PASS][2]; // plain, mixed and with slopes. For each number of steps, and if they write the vertices
     VkPipeline vertices_pipeline;
     VkQueryPool queries; // 4 for each frame: start, after the steps, after the vertices, and end
     double query_period; // in milliseconds
@@ -47,18 +49,26 @@ struct GpuSimulation {
     bool has_max_amplitude[MAX_FRAMES_IN_FLIGHT];
     int frame_steps[MAX_FRAMES_IN_FLIGHT]; // -1 if there are no times
     double step_milliseconds, other_milliseconds; // smooth, 0 if they are not known yet
+
+    // If the buffers don't fit in the memory of the graphics device, the driver moves them to the one of the system without
+    // saying it, and there it can be slower than the processor. It is noticed comparing the times
+    double processor_step_milliseconds, processor_vertices_milliseconds;
+    double time_ratio; // smooth, of the frames with steps: the one here divided by the one of the processor
+    int time_ratio_count;
+    double simulation_milliseconds; // smooth, steps and vertices of those frames
+    bool is_limited; // the last frame wanted more steps than the ones that fit
 };
 
-static GpuBuffer gpuCreateBuffer(const Renderer* renderer, size_t size) {
+static GpuBuffer gpuCreateBuffer(const Renderer* renderer, size_t size, bool is_read_by_processor = false) {
     GpuBuffer result;
     VkBufferCreateInfo info = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     info.size = size > 64 ? size : 64;
-    info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     vulkanCheck(vkCreateBuffer(renderer->device, &info, nullptr, &result.buffer), "vkCreateBuffer");
     VkMemoryRequirements requirements;
     vkGetBufferMemoryRequirements(renderer->device, result.buffer, &requirements);
     result.memory = allocateGpuMemory(renderer, requirements.size, requirements.memoryTypeBits,
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, is_read_by_processor ? VK_MEMORY_PROPERTY_HOST_CACHED_BIT : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     vulkanCheck(vkBindBufferMemory(renderer->device, result.buffer, result.memory, 0), "vkBindBufferMemory");
     vulkanCheck(vkMapMemory(renderer->device, result.memory, 0, VK_WHOLE_SIZE, 0, &result.data), "vkMapMemory");
     return result;
@@ -70,13 +80,14 @@ static void gpuDestroyBuffer(const Renderer* renderer, GpuBuffer* buffer) {
     *buffer = {};
 }
 
-static VkPipeline gpuCreatePipeline(const GpuSimulation* gpu, const uint32_t* code, size_t size, int step_count) {
+static VkPipeline gpuCreatePipeline(const GpuSimulation* gpu, const uint32_t* code, size_t size, int step_count, bool writes_vertices) {
     VkDevice device = gpu->renderer->device;
     VkShaderModuleCreateInfo module_info = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     module_info.codeSize = size;
     module_info.pCode = code;
-    const VkSpecializationMapEntry entry = {0, 0, sizeof(int)};
-    const VkSpecializationInfo specialization = {1, &entry, sizeof(int), &step_count};
+    const uint32_t constants[2] = {(uint32_t)step_count, writes_vertices};
+    const VkSpecializationMapEntry entries[2] = {{0, 0, 4}, {1, 4, 4}};
+    const VkSpecializationInfo specialization = {2, entries, sizeof(constants), constants};
     VkComputePipelineCreateInfo info = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     info.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
     info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -106,6 +117,12 @@ static void gpuRecordStart(void* data, VkCommandBuffer commands, uint32_t frame)
         auto update = [](double* smooth, double value) { *smooth = *smooth == 0.0 ? value : *smooth + 0.1 * (value - *smooth); };
         if (gpu->frame_steps[frame] > 0) update(&gpu->step_milliseconds, (double)(times[1] - times[0]) * gpu->query_period / gpu->frame_steps[frame]);
         update(&gpu->other_milliseconds, (double)(times[3] - times[1]) * gpu->query_period);
+        if (gpu->frame_steps[frame] > 0) {
+            const double processor_time = gpu->frame_steps[frame] * gpu->processor_step_milliseconds + gpu->processor_vertices_milliseconds;
+            update(&gpu->time_ratio, (double)(times[2] - times[0]) * gpu->query_period / processor_time);
+            update(&gpu->simulation_milliseconds, (double)(times[2] - times[0]) * gpu->query_period);
+            gpu->time_ratio_count++;
+        }
     }
     vkCmdResetQueryPool(commands, gpu->queries, first_query, 4);
     gpuBarrier(commands); // the previous frame could still be reading
@@ -114,6 +131,11 @@ static void gpuRecordStart(void* data, VkCommandBuffer commands, uint32_t frame)
     const int step_count = gpu->requested_steps, n = gpu->simulation->cells_per_side;
     gpu->requested_steps = 0;
     gpu->frame_steps[frame] = step_count;
+    const bool needs_vertices = step_count > 0 || gpu->frame_versions[frame] != gpu->step_count;
+    if (needs_vertices) {
+        *(uint32_t*)gpu->max_amplitudes[frame].data = 0;
+        gpu->has_max_amplitude[frame] = true;
+    }
     gpuBoundaryValues(gpu->simulation, gpu->time, gpu->simulation->time_step, 4 * step_count, (float*)gpu->values[frame].data);
     for (int step = 0; step < step_count;) {
         const int steps = step_count - step < gpu->steps_per_pass ? step_count - step : gpu->steps_per_pass;
@@ -121,9 +143,10 @@ static void gpuRecordStart(void* data, VkCommandBuffer commands, uint32_t frame)
         for (int kind = 0; kind < 2; kind++) {
             if (gpu->tile_counts[kind] == 0) continue;
             const GpuConstants constants = {n, (float)gpu->simulation->time_step, (float)gpu->simulation->damping, kind * gpu->tile_counts[0], 4 * step};
-            vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, gpu->pipelines[kind == 1 && gpu->has_slopes ? 2 : kind][steps - 1]);
+            vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, gpu->pipelines[kind == 1 && gpu->has_slopes ? 2 : kind][steps - 1][step + steps == step_count]);
             vkCmdPushConstants(commands, gpu->pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(constants), &constants);
             vkCmdDispatch(commands, (uint32_t)gpu->tile_counts[kind], 1, 1);
+            if (DEBUG_BUILD) gpuBarrier(commands); // not needed, each tile writes its own cells, but the validation layers only see the whole buffer
         }
         gpuBarrier(commands);
         gpu->current ^= 1;
@@ -133,10 +156,8 @@ static void gpuRecordStart(void* data, VkCommandBuffer commands, uint32_t frame)
     gpu->step_count += step_count;
     vkCmdWriteTimestamp(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, gpu->queries, first_query + 1);
 
-    if (gpu->frame_versions[frame] != gpu->step_count) {
-        gpu->frame_versions[frame] = gpu->step_count;
-        gpu->has_max_amplitude[frame] = true;
-        *(uint32_t*)gpu->max_amplitudes[frame].data = 0;
+    gpu->frame_versions[frame] = gpu->step_count;
+    if (needs_vertices && step_count == 0) { // the last pass has not written them
         const GpuConstants constants = {n, 0.0f, 0.0f, 0, 0};
         vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_COMPUTE, gpu->pipeline_layout, 0, 1, &gpu->sets[frame][gpu->current], 0, nullptr);
         vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, gpu->vertices_pipeline);
@@ -156,7 +177,7 @@ static void gpuSimulationInitialize(GpuSimulation* gpu, Renderer* renderer, int 
     gpu->renderer = renderer;
     gpu->format = bits == 16 ? 2 : 0;
     gpu->steps_per_pass = bits == 16 ? 2 : 3;
-    gpu->arena = memoryArenaCreateFromSystem((size_t)max_cells_per_side * max_cells_per_side * 64 + (1 << 20));
+    gpu->arena = memoryArenaCreateFromSystem((size_t)max_cells_per_side * max_cells_per_side * 80 + (1 << 20));
     VkDevice device = renderer->device;
 
     VkDescriptorSetLayoutBinding bindings[GPU_BINDINGS] = {};
@@ -192,9 +213,11 @@ static void gpuSimulationInitialize(GpuSimulation* gpu, Renderer* renderer, int 
     };
     const auto& shaders = codes[bits == 16];
     for (int kind = 0; kind < 3; kind++) {
-        for (int steps = 1; steps <= gpu->steps_per_pass; steps++) gpu->pipelines[kind][steps - 1] = gpuCreatePipeline(gpu, shaders[kind].code, shaders[kind].size, steps);
+        for (int steps = 1; steps <= gpu->steps_per_pass; steps++) {
+            for (int writes = 0; writes < 2; writes++) gpu->pipelines[kind][steps - 1][writes] = gpuCreatePipeline(gpu, shaders[kind].code, shaders[kind].size, steps, writes);
+        }
     }
-    gpu->vertices_pipeline = gpuCreatePipeline(gpu, shaders[3].code, shaders[3].size, 0);
+    gpu->vertices_pipeline = gpuCreatePipeline(gpu, shaders[3].code, shaders[3].size, 0, false);
 
     VkQueryPoolCreateInfo query_info = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
     query_info.queryType = VK_QUERY_TYPE_TIMESTAMP;
@@ -219,12 +242,44 @@ static void gpuSimulationStop(GpuSimulation* gpu) {
     for (GpuBuffer& buffer : gpu->max_amplitudes) gpuDestroyBuffer(gpu->renderer, &buffer);
 }
 
+static double gpuMilliseconds() {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (double)now.tv_sec * 1e3 + (double)now.tv_nsec * 1e-6;
+}
+
+// How long the processor would take. The simulation stays as it was
+static void gpuMeasureProcessor(GpuSimulation* gpu, Simulation* simulation, ThreadPool* pool, int thread_count) {
+    const int n = simulation->cells_per_side;
+    const size_t arena_start = gpu->arena.used, row_size = n * sizeof(Real);
+    const double time = simulation->time;
+    Real* start = memoryArenaPushArrayUncleared<Real>(&gpu->arena, 2 * (size_t)n * n);
+    for (int row = 0; row < n; row++) {
+        memcpy(start + 2 * (size_t)row * n, simulation->fields.displacement + simulationCell(simulation, 0, row), row_size);
+        memcpy(start + (2 * (size_t)row + 1) * n, simulation->fields.velocity + simulationCell(simulation, 0, row), row_size);
+    }
+    simulationAdvance(simulation, pool, thread_count, simulation->time_step, 4, INFINITY); // the first ones are slower
+    double before = gpuMilliseconds();
+    const int step_count = simulationAdvance(simulation, pool, thread_count, simulation->time_step, 1000, 0.006);
+    gpu->processor_step_milliseconds = (gpuMilliseconds() - before) / step_count;
+    before = gpuMilliseconds();
+    simulationWriteVertices(simulation, pool, thread_count, gpu->renderer->frames[0].amplitudes, n, SOLID_AMPLITUDE); // the program writes them again
+    gpu->processor_vertices_milliseconds = gpuMilliseconds() - before;
+    for (int row = 0; row < n; row++) {
+        memcpy(simulation->fields.displacement + simulationCell(simulation, 0, row), start + 2 * (size_t)row * n, row_size);
+        memcpy(simulation->fields.velocity + simulationCell(simulation, 0, row), start + (2 * (size_t)row + 1) * n, row_size);
+    }
+    simulation->time = time;
+    gpu->arena.used = arena_start;
+}
+
 // From what the simulation has now. If it returns false it can't be done here
-static bool gpuSimulationStart(GpuSimulation* gpu, const Simulation* simulation, int vertices_per_side) {
+static bool gpuSimulationStart(GpuSimulation* gpu, Simulation* simulation, ThreadPool* pool, int thread_count, int vertices_per_side) {
     gpuSimulationStop(gpu);
     const int n = simulation->cells_per_side;
     if (vertices_per_side != n || n % 4 != 0) return false;
     gpu->arena.used = 0;
+    gpuMeasureProcessor(gpu, simulation, pool, thread_count);
     GpuTables tables;
     if (!gpuBuildTables(&tables, simulation, &gpu->arena, GPU_TILE_SIZE, gpu->steps_per_pass)) return false;
     const Renderer* renderer = gpu->renderer;
@@ -266,18 +321,58 @@ static bool gpuSimulationStart(GpuSimulation* gpu, const Simulation* simulation,
     gpu->time = simulation->time;
     gpu->step_count = 0;
     gpu->requested_steps = 0;
-    gpu->step_milliseconds = gpu->other_milliseconds = 0.0;
+    gpu->step_milliseconds = gpu->other_milliseconds = gpu->time_ratio = gpu->simulation_milliseconds = 0.0;
+    gpu->is_limited = false;
+    gpu->time_ratio_count = 0;
     gpu->has_started = true;
     return true;
+}
+
+static double gpuStepsPerFrame(const GpuSimulation* gpu) { return (15.0 - gpu->other_milliseconds) / gpu->step_milliseconds; }
+
+// With margins, because the processor was measured without anything else to do and it loses frames when it has a lot
+static bool gpuSimulationIsSlow(const GpuSimulation* gpu) {
+    if (!gpu->has_started || gpu->time_ratio_count < 30 || gpu->simulation_milliseconds < 4.0) return false; // if it is little it doesn't matter
+    const double processor_steps_per_frame = 12.0 / gpu->processor_step_milliseconds; // see the main loop
+    return gpu->time_ratio > 1.25 || (gpu->is_limited && gpuStepsPerFrame(gpu) < 0.6 * processor_steps_per_frame);
+}
+
+// The simulation of the processor continues from where this one is
+static void gpuSimulationMoveToProcessor(GpuSimulation* gpu, Simulation* simulation) {
+    const Renderer* renderer = gpu->renderer;
+    vkDeviceWaitIdle(renderer->device);
+    // The processor reads the memory of the graphics device very slowly
+    const size_t cell_count = (size_t)simulation->cells_per_side * simulation->cells_per_side, size = gpu->format == 2 ? cell_count / 16 * 72 : cell_count * 8;
+    GpuBuffer copy = gpuCreateBuffer(renderer, size, true);
+    const FrameResources* frame = &renderer->frames[renderer->frame_index]; // it is recorded again when the frame ends
+    vulkanCheck(vkResetCommandPool(renderer->device, frame->command_pool, 0), "vkResetCommandPool");
+    VkCommandBufferBeginInfo begin_info = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vulkanCheck(vkBeginCommandBuffer(frame->command_buffer, &begin_info), "vkBeginCommandBuffer");
+    const VkBufferCopy region = {0, 0, size};
+    vkCmdCopyBuffer(frame->command_buffer, gpu->fields[gpu->current].buffer, copy.buffer, 1, &region);
+    VkMemoryBarrier barrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
+    vkCmdPipelineBarrier(frame->command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+    vulkanCheck(vkEndCommandBuffer(frame->command_buffer), "vkEndCommandBuffer");
+    VkSubmitInfo submit_info = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit_info.commandBufferCount = 1;
+    submit_info.pCommandBuffers = &frame->command_buffer;
+    vulkanCheck(vkQueueSubmit(renderer->queue, 1, &submit_info, VK_NULL_HANDLE), "vkQueueSubmit");
+    vulkanCheck(vkQueueWaitIdle(renderer->queue), "vkQueueWaitIdle");
+    gpuUnpackFields(simulation, gpu->format, copy.data);
+    simulation->time = gpu->time;
+    gpuDestroyBuffer(renderer, &copy);
+    gpuSimulationStop(gpu);
 }
 
 // Returns how many will be done in the next frame, less if they don't fit in one of a screen of 60 Hz with the drawing
 static int gpuSimulationRequest(GpuSimulation* gpu, int wanted_steps) {
     int most = 12;
-    if (gpu->step_milliseconds > 0.0) most = (int)fmin((15.0 - gpu->other_milliseconds) / gpu->step_milliseconds, GPU_MAX_STEPS_PER_FRAME);
+    if (gpu->step_milliseconds > 0.0) most = (int)fmin(gpuStepsPerFrame(gpu), GPU_MAX_STEPS_PER_FRAME);
     most -= most % gpu->steps_per_pass;
     if (most < gpu->steps_per_pass) most = gpu->steps_per_pass;
     gpu->requested_steps = wanted_steps < most ? wanted_steps : most;
+    gpu->is_limited = wanted_steps > most;
     return gpu->requested_steps;
 }
 
@@ -285,7 +380,7 @@ static void gpuSimulationShutdown(GpuSimulation* gpu) {
     VkDevice device = gpu->renderer->device;
     vkDeviceWaitIdle(device);
     gpuSimulationStop(gpu);
-    for (auto& pipelines : gpu->pipelines) for (VkPipeline pipeline : pipelines) vkDestroyPipeline(device, pipeline, nullptr);
+    for (auto& kind : gpu->pipelines) for (auto& pipelines : kind) for (VkPipeline pipeline : pipelines) vkDestroyPipeline(device, pipeline, nullptr);
     vkDestroyPipeline(device, gpu->vertices_pipeline, nullptr);
     vkDestroyPipelineLayout(device, gpu->pipeline_layout, nullptr);
     vkDestroyDescriptorPool(device, gpu->descriptor_pool, nullptr);

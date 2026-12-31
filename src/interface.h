@@ -85,6 +85,7 @@ struct SimulationStatus {
     char error[512]; // why the current scene can't be simulated
     double time, time_step;
     double speed_ratio; // simulated speed / requested speed
+    const char* notice;  // can be null
     int cells_per_side, irregular_cell_count;
 };
 

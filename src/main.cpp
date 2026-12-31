@@ -215,6 +215,14 @@ int main(int argument_count, char** arguments) {
             simulationReleaseShapes(simulation);
         }
 
+        if (gpuSimulationIsSlow(gpu)) {
+            gpuSimulationMoveToProcessor(gpu, simulation);
+            status->notice = "The graphics card was slower than the processor, that continues until the next restart. If its memory is full, closing other programs can help.";
+            outdated_frame_count = MAX_FRAMES_IN_FLIGHT;
+            previous_time = last_change_time = glfwGetTime();
+            elapsed = 0.0;
+        }
+
         // A scene with errors leaves the previous simulation as it was
         if (interface->should_restart) {
             const Scene* scene = &interface->history[interface->history_position];
@@ -239,7 +247,8 @@ int main(int argument_count, char** arguments) {
                 status->is_valid = simulationInitialize(simulation, &arena, &scratch, pool, interface->thread_count, scene, status->cells_per_side, max_thread_count, status->error, sizeof(status->error));
                 status->time_step = simulation->time_step;
                 status->speed_ratio = 1.0;
-                if (gpu_bits > 0 && status->is_valid) gpuSimulationStart(gpu, simulation, (int)interface->settings.grid_size);
+                if (gpu_bits > 0 && status->is_valid) gpuSimulationStart(gpu, simulation, pool, interface->thread_count, (int)interface->settings.grid_size);
+                status->notice = nullptr;
                 boundary_vertex_count = last_movement_count = 0;
                 boundary_is_outdated = true;
             }
