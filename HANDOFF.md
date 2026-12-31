@@ -481,6 +481,9 @@ while. In `src/gpu_simulation.cpp`, `src/gpu_tables.cpp` and `shaders/simulation
 - It can start from any moment of the simulation of the processor and go back to it, so changing the device doesn't restart the scene
 - It does all the scenes but the ones with charges or shapes that move, only with one cell per vertex and from 64 cells per side. It only shows
   the wave: dragging, probes, averages, profile and flow move the simulation to the processor when they are asked for, until the next restart
+- **When something new changes how the waves are computed, `gpuBuildTables` has to return false for the scenes that use it** until the shaders
+  have it. Without that the graphics card ignores it and shows wrong waves without saying it. Add a scene that uses it too, and what
+  `can_be_done` in `src/gpu_tests.cpp` expects, so that the tests cover it. What is only measured or shown goes in `needs_processor` of `src/main.cpp`
 - "Automatic" also goes to the processor if the graphics card is clearly slower (`gpuSimulationIsSlow`). "Graphics card" never does it for that
 - The program uses 16 bits for the fields, and 32 when it is compiled with double
 - Without the limits that the shaders need (`gpuSimulationInitialize`) the option is not shown, and without memory the processor does it
