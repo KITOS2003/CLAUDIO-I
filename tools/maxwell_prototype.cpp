@@ -1,7 +1,9 @@
 // Prototype: Maxwell's equations with the magnetic field H in the cells and the electric displacement D in their faces, in place
 // of the integral of H and the trail of the charges. D is kept as the slope that it is in the simulation, turned by 90 degrees
 // and with its units: slope_t = grad(H) + p, density H_t = div(stiffness * slope). The geometry, the coefficients and the static
-// field are the ones of the simulation. Only for shapes that don't move.
+// field are the ones of the simulation, and also what moves its shapes. The Runge-Kutta is only for shapes that don't move.
+//
+// It only compiles with the src of the commit a901d26. The simulation has this loop since then, but not the shapes that move, that are here
 //
 // Usage: maxwell_prototype compare SCENE CELLS TIME       the largest difference of H with the simulation, with the same time steps
 //        maxwell_prototype converge SCENE CELLS TIME      errors of each one, against the simulation with 3 times more cells
@@ -17,11 +19,12 @@
 #include "scene_file.cpp"
 #include "simulation.cpp"
 #include "thread_pool.cpp"
+#include <stdlib.h>
 
 static const int MAX_PASS_STEPS = 16;
 
 struct Maxwell {
-    const Simulation* simulation;
+    Simulation* simulation;
     Real* wave;
     Real* slopes[2];       // across the left and the lower faces, multiplied by the size of a cell
     Real* integral;        // of the wave in time. Only in the layers and next to walls with a fixed value, or in all the cells
@@ -31,6 +34,15 @@ struct Maxwell {
     double time;
     double time_step;      // of the leapfrog: the slopes are half of one ahead
     ChargeMoment* moments; // of each step of a pass
+    Real* old_wave;        // of the start of the step and of the previous iteration, where some lens drags it
+    Real* previous_wave;
+    Real* iterated_wave;
+    int drag_iterations;
+    Real* wall_displacement; // zeros but while the shapes move, see leapfrogMoveShapes
+    int* wall_cells;
+    uint8_t* is_wall_cell;
+    Real* current_rows;      // two of each thread
+    uint8_t* shifted_tiles;  // where the movement of the shapes can change something
     Real* moment_values;
 };
 
@@ -40,8 +52,9 @@ static bool isFixed(const IrregularCell* irregular) {
     return flux > 1e-5 * (double)irregular->diagonal;
 }
 
-static void maxwellInitialize(Maxwell* maxwell, const Simulation* simulation, MemoryArena* arena) {
+static void maxwellInitialize(Maxwell* maxwell, Simulation* simulation, MemoryArena* arena) {
     *maxwell = {};
+    maxwell->drag_iterations = 3;
     maxwell->simulation = simulation;
     const size_t count = (size_t)simulation->stride * (simulation->rows + 2);
     Real** const arrays[7] = {&maxwell->wave, &maxwell->slopes[0], &maxwell->slopes[1], &maxwell->integral, &maxwell->layer_fluxes[0], &maxwell->layer_fluxes[1], &maxwell->layer_fluxes[2]};
@@ -50,8 +63,25 @@ static void maxwellInitialize(Maxwell* maxwell, const Simulation* simulation, Me
     for (Real*& values : maxwell->edge_slopes) values = memoryArenaPushArray<Real>(arena, simulation->cells_per_side + 1);
     maxwell->moments = memoryArenaPushArray<ChargeMoment>(arena, (size_t)MAX_PASS_STEPS * CHARGE_MOMENTS * (simulation->charge_count + 1));
     maxwell->moment_values = memoryArenaPushArray<Real>(arena, MAX_PASS_STEPS * (simulation->charge_value_count + 1));
+    if (simulation->preparation) {
+        maxwell->old_wave = memoryArenaPushArray<Real>(arena, count);
+        maxwell->previous_wave = memoryArenaPushArray<Real>(arena, count);
+        maxwell->iterated_wave = memoryArenaPushArray<Real>(arena, count);
+        maxwell->wall_displacement = memoryArenaPushArray<Real>(arena, count);
+        maxwell->wall_cells = memoryArenaPushArray<int>(arena, count);
+        maxwell->is_wall_cell = memoryArenaPushArray<uint8_t>(arena, count);
+        maxwell->shifted_tiles = memoryArenaPushArray<uint8_t>(arena, count);
+        maxwell->current_rows = memoryArenaPushArray<Real>(arena, 4 * MAX_THREADS * (size_t)simulation->stride);
+    }
     if (!simulation->trail[0]) return;
     const int n = simulation->cells_per_side;
+    if (simulation->preparation) {
+        // The static field is already in the trail
+        for (int i = 0; i < 2; i++) memcpy(maxwell->slopes[i], simulation->trail[i], count * sizeof(Real));
+        memcpy(maxwell->integral, simulation->fields.displacement, count * sizeof(Real));
+        for (int i = 0; i < 4; i++) memcpy(maxwell->edge_slopes[i], simulation->edge_slopes[i], n * sizeof(Real));
+        return;
+    }
     for (int i = 0; i < 2; i++) memcpy(maxwell->slopes[i], simulation->static_slopes[i], count * sizeof(Real));
     for (int i = 0; i < simulation->irregular_cell_count; i++) {
         const IrregularCell* irregular = &simulation->irregular_cells[i];
@@ -287,6 +317,10 @@ struct LeapfrogTask {
     double boundary_values[MAX_PASS_STEPS][MAX_BOUNDARY_CONDITIONS];
     double next_boundary_values[MAX_PASS_STEPS][MAX_BOUNDARY_CONDITIONS]; // at the end of the step
     Real beam_factors[MAX_PASS_STEPS][MAX_PULSES][2];
+    Real wall_times[MAX_PASS_STEPS]; // in the middle of the step, since the one of the moving walls
+    Real sign;                       // of leapfrogShiftTask
+    bool uses_tiles;                 // the same
+    int next_row;
 };
 
 #pragma GCC push_options
@@ -324,6 +358,7 @@ static void leapfrogWaveRow(const LeapfrogTask* task, int step, int row) {
             if (simulation->has_slope_jumps) acceleration += corners[0] * lower[i - 1] + corners[1] * lower[i + 1] + corners[2] * upper[i - 1] + corners[3] * upper[i + 1];
             for (int k = 0; k < irregular->source_count; k++) acceleration += (Real)(simulation->sources[irregular->first_source + k].coefficient * boundary_values[simulation->sources[irregular->first_source + k].boundary_condition]);
         } else acceleration = irregularAcceleration(simulation, irregular, &fields, below, row_start, above, boundary_values);
+        if (simulation->preparation) acceleration += irregular->wall_push * task->wall_times[step];
         const Real damping = half_step * irregular->damping;
         Real* value = &fields.wave[irregular->cell];
         *value = ((1 - damping) * *value + time_step * acceleration) / (1 + damping);
@@ -406,6 +441,68 @@ static void leapfrogSlopeRow(const LeapfrogTask* task, int step, int row) {
     }
 }
 
+// The rest of the equation of the cells that a moving lens drags, see drag_fluxes: how the wave changes has already been computed without it. What
+// depends on the slopes is the same as in addCharges
+static void leapfrogDragSlopes(const LeapfrogTask* task, int step, int thread_index, int row) {
+    const Maxwell* maxwell = task->maxwell;
+    const Simulation* simulation = maxwell->simulation;
+    const size_t stride = simulation->stride, row_start = row * stride;
+    const size_t below = simulation->is_periodic[1] && row == 1 ? simulation->rows * stride : row_start - stride, above = simulation->is_periodic[1] && row == simulation->rows ? stride : row_start + stride;
+    const Real *left = maxwell->slopes[0] + row_start, *left_below = maxwell->slopes[0] + below, *left_above = maxwell->slopes[0] + above, *bottom = maxwell->slopes[1] + row_start, *top = maxwell->slopes[1] + above;
+    const Real *u = maxwell->integral + row_start, *lower = maxwell->integral + below, *upper = maxwell->integral + above;
+    const Real *xx = simulation->drag_corners[0] + row_start, *xy = simulation->drag_corners[1] + row_start, *yy = simulation->drag_corners[2] + row_start;
+    const Real *xx_above = xx + stride, *xy_above = xy + stride, *yy_above = yy + stride, *ratios = simulation->drag_ratios + row_start, *inverse_masses = simulation->drag_inverse_masses + row_start;
+    const Real *old_wave = maxwell->old_wave + row_start, time_step = (Real)maxwell->time_step;
+    Real* wave = maxwell->wave + row_start;
+    const bool uses_integral = maxwell->uses_integral;
+    #pragma GCC ivdep
+    for (int i = simulation->drag_row_starts[row]; i <= simulation->drag_row_ends[row]; i++) {
+        // Slopes in the four corners, of the two pairs of cells in each direction
+        Real x0, y0, x1, y1, x2, y2, x3, y3;
+        if (uses_integral) {
+            const Real right = u[i + 1] - u[i], left_side = u[i] - u[i - 1], up = upper[i] - u[i], down = u[i] - lower[i];
+            x0 = left_side + (lower[i] - lower[i - 1]), y0 = down + (u[i - 1] - lower[i - 1]), x1 = right + (lower[i + 1] - lower[i]), y1 = down + (u[i + 1] - lower[i + 1]);
+            x2 = left_side + (upper[i] - upper[i - 1]), y2 = up + (upper[i - 1] - u[i - 1]), x3 = right + (upper[i + 1] - upper[i]), y3 = up + (upper[i + 1] - u[i + 1]);
+        } else {
+            x0 = left[i] + left_below[i], y0 = bottom[i] + bottom[i - 1], x1 = left[i + 1] + left_below[i + 1], y1 = bottom[i] + bottom[i + 1];
+            x2 = left[i] + left_above[i], y2 = top[i] + top[i - 1], x3 = left[i + 1] + left_above[i + 1], y3 = top[i] + top[i + 1];
+        }
+        Real force = (xx[i] + xy[i]) * x0 + (xy[i] + yy[i]) * y0;
+        force += (xy[i + 1] - xx[i + 1]) * x1 + (yy[i + 1] - xy[i + 1]) * y1;
+        force += (xx_above[i] - xy_above[i]) * x2 + (xy_above[i] - yy_above[i]) * y2;
+        force -= (xx_above[i + 1] + xy_above[i + 1]) * x3 + (xy_above[i + 1] + yy_above[i + 1]) * y3;
+        wave[i] = old_wave[i] + (ratios[i] * (wave[i] - old_wave[i]) + time_step * inverse_masses[i] * force);
+    }
+    if (simulation->charge_count == 0) return;
+    // The current in the middle of the step changes the slope, and with it the momentum
+    Real* const currents = maxwell->current_rows + 4 * thread_index * stride;
+    memset(currents, 0, 4 * stride * sizeof(Real));
+    const double weight = 1.0;
+    for (int i = 0; i < 2; i++) addCurrents(simulation, maxwell->moments + (size_t)step * CHARGE_MOMENTS * simulation->charge_count + 1, &weight, 1, row + i, 1, simulation->columns + 1, currents + 2 * i * stride, currents + (2 * i + 1) * stride);
+    const Real *drag_left = simulation->drag_fluxes[0] + row_start, *drag_bottom = simulation->drag_fluxes[1] + row_start, *drag_top = drag_bottom + stride;
+    for (int i = simulation->drag_row_starts[row]; i <= simulation->drag_row_ends[row]; i++) {
+        wave[i] -= time_step * inverse_masses[i] * (Real)0.5 * (drag_left[i] * currents[i] + drag_left[i + 1] * currents[i + 1] + drag_bottom[i] * currents[stride + i] + drag_top[i] * currents[3 * stride + i]);
+    }
+}
+
+// What depends on the wave has the average of the ones before and after the step. start_wave is the result without it, and each time it is computed
+// with the previous result. After three, what is left always takes away energy and never adds it
+static void leapfrogDragWaves(const LeapfrogTask* task, const Real* previous_wave, const Real* start_wave, Real* result_wave, int row) {
+    const Maxwell* maxwell = task->maxwell;
+    const Simulation* simulation = maxwell->simulation;
+    const size_t stride = simulation->stride, row_start = row * stride;
+    const ptrdiff_t below = simulation->is_periodic[1] && row == 1 ? (ptrdiff_t)((simulation->rows - 1) * stride) : -(ptrdiff_t)stride, above = simulation->is_periodic[1] && row == simulation->rows ? -(ptrdiff_t)((simulation->rows - 1) * stride) : (ptrdiff_t)stride;
+    const Real *left = simulation->drag_fluxes[0] + row_start, *bottom = simulation->drag_fluxes[1] + row_start, *top = bottom + stride, *inverse_masses = simulation->drag_inverse_masses + row_start;
+    const Real *old_wave = maxwell->old_wave + row_start, half_step = (Real)(0.5 * maxwell->time_step);
+    const Real *previous = previous_wave + row_start, *start = start_wave + row_start;
+    Real* result = result_wave + row_start;
+    #pragma GCC ivdep
+    for (int i = simulation->drag_row_starts[row]; i <= simulation->drag_row_ends[row]; i++) {
+        const Real force = (left[i] * (previous[i - 1] + old_wave[i - 1]) - left[i + 1] * (previous[i + 1] + old_wave[i + 1])) + (bottom[i] * (previous[i + below] + old_wave[i + below]) - top[i] * (previous[i + above] + old_wave[i + above]));
+        result[i] = start[i] + half_step * inverse_masses[i] * force;
+    }
+}
+
 #pragma GCC pop_options
 
 // Several steps each time that the grid is read. The rows of each step go two behind the ones of the previous step, so all of it is done
@@ -429,6 +526,7 @@ static void leapfrogTask(ThreadPool* pool, int thread_index, int thread_count, v
                 simulationStageValues(simulation, maxwell->time + 0.5 * maxwell->time_step, 0.0, boundary_values, beam_factors);
                 memcpy(task->boundary_values[step], boundary_values[0], sizeof(boundary_values[0]));
                 memcpy(task->beam_factors[step], beam_factors[0], sizeof(beam_factors[0]));
+                task->wall_times[step] = (Real)(maxwell->time + 0.5 * maxwell->time_step - simulation->wall_time);
                 maxwell->time += maxwell->time_step;
                 simulationStageValues(simulation, maxwell->time, 0.0, boundary_values, beam_factors);
                 memcpy(task->next_boundary_values[step], boundary_values[0], sizeof(boundary_values[0]));
@@ -453,6 +551,238 @@ static void leapfrogTask(ThreadPool* pool, int thread_index, int thread_count, v
         threadPoolBarrier(pool);
         done += steps;
     }
+}
+
+// One step each time that the grid is read, for the ones with drag
+static void leapfrogDragTask(ThreadPool* pool, int thread_index, int thread_count, void* data) {
+    LeapfrogTask* task = (LeapfrogTask*)data;
+    Maxwell* maxwell = task->maxwell;
+    const Simulation* simulation = maxwell->simulation;
+    const int rows = simulation->rows, columns = simulation->columns;
+    const size_t stride = simulation->stride;
+    const int start = 1 + (int)((int64_t)rows * thread_index / thread_count), end = 1 + (int)((int64_t)rows * (thread_index + 1) / thread_count);
+    // The rows that some row with drag reads
+    auto isRead = [&](int row) {
+        for (int i = row - 1; i <= row + 1; i++) {
+            const int other = simulation->is_periodic[1] ? (i + rows - 1) % rows + 1 : i;
+            if (other >= 1 && other <= rows && simulation->drag_row_ends[other] > 0) return true;
+        }
+        return false;
+    };
+    // Only the columns of the drag of the rows around, and one more at each side
+    auto copyRow = [&](Real* result, const Real* values, int row) {
+        int low = columns, high = 1;
+        for (int i = row - 1; i <= row + 1; i++) {
+            const int other = simulation->is_periodic[1] ? (i + rows - 1) % rows + 1 : i;
+            if (other < 1 || other > rows || simulation->drag_row_ends[other] == 0) continue;
+            low = low < simulation->drag_row_starts[other] ? low : simulation->drag_row_starts[other];
+            high = high > simulation->drag_row_ends[other] ? high : simulation->drag_row_ends[other];
+        }
+        if (low <= high) memcpy(result + row * stride + low - 1, values + row * stride + low - 1, (high - low + 3) * sizeof(Real));
+        // With periodic edges the copies of the last cells are read from the first ones
+        if (low <= high && simulation->is_periodic[0] && (low == 1 || high == columns)) result[row * stride + 1] = values[row * stride + 1], result[row * stride + columns] = values[row * stride + columns];
+    };
+    for (int step = 0; step < task->step_count; step++) {
+        for (int row = start; row < end; row++) {
+            const bool is_read = isRead(row);
+            if (is_read) copyRow(maxwell->old_wave, maxwell->wave, row);
+            leapfrogWaveRow(task, step, row);
+            if (simulation->drag_row_ends[row] > 0) leapfrogDragSlopes(task, step, thread_index, row);
+            if (simulation->is_periodic[0]) maxwell->wave[row * stride] = maxwell->wave[row * stride + columns], maxwell->wave[row * stride + columns + 1] = maxwell->wave[row * stride + 1];
+            if (is_read) copyRow(maxwell->previous_wave, maxwell->wave, row);
+        }
+        threadPoolBarrier(pool);
+        // There are two arrays with the previous results, and the start is the wave without this until the end
+        for (int i = 0; i < maxwell->drag_iterations; i++) {
+            const Real* previous = i % 2 == 0 ? maxwell->previous_wave : maxwell->iterated_wave;
+            Real* result = i % 2 == 0 ? maxwell->iterated_wave : maxwell->previous_wave;
+            for (int row = start; row < end; row++) {
+                if (!isRead(row)) continue;
+                copyRow(result, maxwell->wave, row);
+                if (simulation->drag_row_ends[row] > 0) leapfrogDragWaves(task, previous, maxwell->wave, result, row);
+                if (simulation->is_periodic[0]) result[row * stride] = result[row * stride + columns], result[row * stride + columns + 1] = result[row * stride + 1];
+            }
+            threadPoolBarrier(pool);
+        }
+        for (int row = start; row < end; row++) {
+            if (simulation->drag_row_ends[row] > 0) copyRow(maxwell->wave, maxwell->drag_iterations % 2 == 1 ? maxwell->iterated_wave : maxwell->previous_wave, row);
+        }
+        threadPoolBarrier(pool);
+        for (int row = start; row < (end == rows + 1 && !simulation->is_periodic[1] ? end + 1 : end); row++) leapfrogSlopeRow(task, step, row);
+        threadPoolBarrier(pool);
+    }
+}
+
+// Takes the slopes to the instant of the wave, or half of a step ahead again
+static void leapfrogShiftTask(ThreadPool*, int, int, void* data) {
+    LeapfrogTask* task = (LeapfrogTask*)data;
+    Maxwell* maxwell = task->maxwell;
+    const Simulation* simulation = maxwell->simulation;
+    const int columns = simulation->columns, rows = simulation->rows;
+    const Real part = task->sign * (Real)(0.5 * maxwell->time_step);
+    int first, last;
+    // All of the grid at the start, and then only the tiles of the domain that are asked for
+    const int n = simulation->cells_per_side, tiles_per_side = (n + TILE_CELLS - 1) / TILE_CELLS;
+    while (task->uses_tiles && threadPoolNextItems(&task->next_row, n, TILE_CELLS, &first, &last)) {
+        const uint8_t* tiles = maxwell->shifted_tiles + first / TILE_CELLS * tiles_per_side;
+        for (int tile = 0; tile < tiles_per_side; tile++) {
+            if (!tiles[tile]) continue;
+            int end_tile = tile;
+            while (end_tile < tiles_per_side && tiles[end_tile]) end_tile++;
+            const int start = simulation->first_column + 1 + tile * TILE_CELLS, end = simulation->first_column + 1 + (end_tile * TILE_CELLS < n ? end_tile * TILE_CELLS : n);
+            for (int row = simulation->first_row + first + 1; row <= simulation->first_row + last; row++) {
+                const size_t stride = simulation->stride, row_start = row * stride, below = simulation->is_periodic[1] && row == 1 ? rows * stride : row_start - stride;
+                const Real *wave = maxwell->wave + row_start, *lower_wave = maxwell->wave + below;
+                Real *__restrict left = maxwell->slopes[0] + row_start, *__restrict bottom = maxwell->slopes[1] + row_start, *__restrict u = maxwell->integral + row_start;
+                if (maxwell->uses_integral) {
+                    for (int i = start; i < end; i++) u[i] += part * wave[i];
+                    continue;
+                }
+                for (int i = start; i < end; i++) left[i] += part * (wave[i] - wave[i - 1]);
+                for (int i = start; i < end; i++) bottom[i] += part * (wave[i] - lower_wave[i]);
+                const double weight = (double)part;
+                if (simulation->charge_count > 0) addCurrents(simulation, maxwell->moments, &weight, 1, row, start, end - 1, left, bottom);
+                for (int j = simulation->row_first_irregular[row]; j < simulation->row_end_irregular[row]; j++) {
+                    const int cell = simulation->irregular_cells[j].cell, i = cell - (int)row_start;
+                    if (i >= start && i < end) maxwell->integral[cell] += part * maxwell->wave[cell];
+                }
+            }
+            tile = end_tile;
+        }
+    }
+    while (!task->uses_tiles && threadPoolNextItems(&task->next_row, simulation->is_periodic[1] ? rows : rows + 1, 16, &first, &last)) {
+        for (int row = first + 1; row <= last; row++) {
+            const size_t stride = simulation->stride, row_start = row * stride, below = simulation->is_periodic[1] && row == 1 ? rows * stride : row_start - stride;
+            const Real *wave = maxwell->wave + row_start, *lower_wave = maxwell->wave + below;
+            Real *__restrict left = maxwell->slopes[0] + row_start, *__restrict bottom = maxwell->slopes[1] + row_start, *__restrict u = maxwell->integral + row_start;
+            if (maxwell->uses_integral) {
+                for (int i = 0; i <= columns + 1; i++) u[i] += part * wave[i];
+                continue;
+            }
+            for (int i = 1; i <= columns + 1; i++) {
+                left[i] += part * (wave[i] - wave[i - 1]);
+                bottom[i] += part * (wave[i] - lower_wave[i]);
+            }
+            const double weight = (double)part;
+            if (simulation->charge_count > 0) addCurrents(simulation, maxwell->moments, &weight, 1, row, 1, columns + 1, left, bottom);
+            if (simulation->is_periodic[0]) left[0] = left[columns], left[columns + 1] = left[1], bottom[0] = bottom[columns], bottom[columns + 1] = bottom[1];
+            for (int j = row <= rows ? simulation->row_first_irregular[row] : 0; row <= rows && j < simulation->row_end_irregular[row]; j++) maxwell->integral[simulation->irregular_cells[j].cell] += part * maxwell->wave[simulation->irregular_cells[j].cell];
+        }
+    }
+}
+
+// The movement of the simulation, with these fields in place of its own. The slopes are like a trail that has everything, and then the displacement
+// only is next to fixed values
+static void leapfrogMoveShapes(Maxwell* maxwell, ThreadPool* pool, int thread_count) {
+    Simulation* simulation = maxwell->simulation;
+    static LeapfrogTask task;
+    task = {};
+    task.maxwell = maxwell;
+    task.sign = -1;
+    {
+        // Where the shapes were touching something, what is inside of the lenses, and two tiles more at each side
+        const PrepareTask* preparation = simulation->preparation;
+        const int tiles_per_side = (simulation->cells_per_side + TILE_CELLS - 1) / TILE_CELLS;
+        const uint8_t *touched = preparation->touched_tiles, *lens = preparation->cells->lens_tiles;
+        task.uses_tiles = touched != nullptr;
+        memset(maxwell->shifted_tiles, 0, (size_t)tiles_per_side * tiles_per_side);
+        for (int i = 0; i < tiles_per_side * tiles_per_side && touched; i++) {
+            if (!touched[i] && !(lens && lens[i])) continue;
+            for (int j = 0; j < 25; j++) {
+                int x = i % tiles_per_side + j % 5 - 2, y = i / tiles_per_side + j / 5 - 2;
+                if (simulation->is_periodic[0]) x = (x + tiles_per_side) % tiles_per_side;
+                if (simulation->is_periodic[1]) y = (y + tiles_per_side) % tiles_per_side;
+                if (x >= 0 && x < tiles_per_side && y >= 0 && y < tiles_per_side) maxwell->shifted_tiles[y * tiles_per_side + x] = 1;
+            }
+        }
+    }
+    chargeMoments(simulation, maxwell->time + 0.25 * maxwell->time_step, 0, maxwell->moments, maxwell->moment_values);
+    threadPoolRun(pool, thread_count, leapfrogShiftTask, &task);
+    const PrepareTask* preparation = simulation->preparation;
+    const int n = simulation->cells_per_side, stride = simulation->stride, domain_stride = preparation->cells->stride;
+    // The four faces of a cell get the slope of a displacement that only it has
+    auto addSlopes = [&](int cell, Real value) {
+        const int right = simulation->is_periodic[0] && cell % stride == n ? cell + 1 - n : cell + 1, above = simulation->is_periodic[1] && cell / stride == n ? cell + stride - n * stride : cell + stride;
+        maxwell->slopes[0][cell] += value;
+        maxwell->slopes[0][right] -= value;
+        maxwell->slopes[1][cell] += value;
+        maxwell->slopes[1][above] -= value;
+    };
+    // Next to walls with a fixed value the movement needs the displacement from the wall, also in the cells where it is going to be. It comes from the
+    // slopes, that lose it meanwhile
+    Real* displacement = maxwell->wall_displacement;
+    int wall_cell_count = 0;
+    const int tiles_per_side = (n + TILE_CELLS - 1) / TILE_CELLS;
+    for (int row = 0; row < n && !maxwell->uses_integral; row++) {
+        // Only near the shapes, the rest does not change
+        const uint8_t* tiles = maxwell->shifted_tiles + row / TILE_CELLS * tiles_per_side;
+        if (task.uses_tiles && !memchr(tiles, 1, tiles_per_side)) continue;
+        const int grid_row = row + simulation->first_row + 1;
+        for (int i = simulation->row_first_irregular[grid_row]; i < simulation->row_end_irregular[grid_row]; i++) {
+            const int cell = simulation->irregular_cells[i].cell, column = cell % stride - simulation->first_column - 1;
+            if (column < 0 || column >= n || (task.uses_tiles && !tiles[column / TILE_CELLS])) continue;
+            if (!isFixed(&simulation->irregular_cells[i])) continue;
+            displacement[cell] = maxwell->integral[cell];
+            maxwell->is_wall_cell[cell] = 1;
+            maxwell->wall_cells[wall_cell_count++] = cell;
+        }
+    }
+    for (int distance = 0, first = 0; distance < 3; distance++) {
+        const int last = wall_cell_count;
+        for (; first < last; first++) {
+            const int cell = maxwell->wall_cells[first], column = cell % stride - simulation->first_column - 1, row = cell / stride - simulation->first_row - 1;
+            for (int j = 0; j < 4; j++) {
+                int x = column + (j == 0 ? -1 : j == 1), y = row + (j == 2 ? -1 : j == 3);
+                if (simulation->is_periodic[0]) x = (x + n) % n;
+                if (simulation->is_periodic[1]) y = (y + n) % n;
+                if (x < 0 || x >= n || y < 0 || y >= n) continue;
+                const int neighbor = simulationCell(simulation, x, y);
+                if (maxwell->is_wall_cell[neighbor] || !simulation->has_fluid[neighbor]) continue;
+                const Real slope = j % 2 == 0 ? -maxwell->slopes[j / 2][cell] : maxwell->slopes[j / 2][neighbor];
+                displacement[neighbor] = displacement[cell] + slope;
+                maxwell->is_wall_cell[neighbor] = 1;
+                maxwell->wall_cells[wall_cell_count++] = neighbor;
+            }
+        }
+    }
+    for (int i = 0; i < wall_cell_count; i++) addSlopes(maxwell->wall_cells[i], -displacement[maxwell->wall_cells[i]]);
+    const SimulationFields fields = simulation->fields;
+    Real* const trail[2] = {simulation->trail[0], simulation->trail[1]};
+    simulation->fields.velocity = maxwell->wave;
+    if (!maxwell->uses_integral) simulation->trail[0] = maxwell->slopes[0], simulation->trail[1] = maxwell->slopes[1];
+    simulation->fields.displacement = maxwell->uses_integral ? maxwell->integral : displacement;
+    simulation->time = maxwell->time;
+    const int previous_movement_count = simulation->movement_count;
+    moveShapes(simulation, pool, thread_count, maxwell->time_step);
+    // All of it goes back to the slopes, also the one of the cells that have been uncovered
+    const int changed_cell_count = simulation->movement_count != previous_movement_count ? preparation->changed_cell_count : 0;
+    // The threads find them in any order, and the rounding depends on it
+    if (changed_cell_count > 1) qsort(preparation->changed_cells, changed_cell_count, sizeof(int), [](const void* a, const void* b) { return *(const int*)a - *(const int*)b; });
+    for (int i = 0; i < wall_cell_count + changed_cell_count && !maxwell->uses_integral; i++) {
+        const int changed = i < wall_cell_count ? 0 : preparation->changed_cells[i - wall_cell_count];
+        const int cell = i < wall_cell_count ? maxwell->wall_cells[i] : simulationCell(simulation, changed % domain_stride - 1, changed / domain_stride - 1);
+        maxwell->is_wall_cell[cell] = 0;
+        maxwell->integral[cell] = 0;
+        if (displacement[cell] == 0) continue;
+        addSlopes(cell, displacement[cell]);
+        int first = simulation->row_first_irregular[cell / stride], last = simulation->row_end_irregular[cell / stride] - 1;
+        while (first < last) {
+            const int middle = (first + last) / 2;
+            if (simulation->irregular_cells[middle].cell < cell) first = middle + 1;
+            else last = middle;
+        }
+        if (first == last && simulation->irregular_cells[first].cell == cell && isFixed(&simulation->irregular_cells[first])) maxwell->integral[cell] = displacement[cell];
+        displacement[cell] = 0;
+    }
+    simulation->fields = fields;
+    simulation->trail[0] = trail[0], simulation->trail[1] = trail[1];
+    for (int row = 0; row <= simulation->rows + 1 && simulation->is_periodic[0]; row++) {
+        Real* const arrays[4] = {maxwell->wave, maxwell->integral, maxwell->slopes[0], maxwell->slopes[1]};
+        for (Real* values : arrays) values[row * stride] = values[row * stride + n], values[row * stride + n + 1] = values[row * stride + 1];
+    }
+    task.sign = 1;
+    task.next_row = 0;
+    threadPoolRun(pool, thread_count, leapfrogShiftTask, &task);
 }
 
 // Puts the slopes half of a step ahead
@@ -485,7 +815,44 @@ static void leapfrogAdvance(Maxwell* maxwell, ThreadPool* pool, int thread_count
     if (thread_count > rows / 8) thread_count = rows / 8;
     if (steps_per_pass > (rows / thread_count - 4) / 4) steps_per_pass = (rows / thread_count - 4) / 4;
     task.steps_per_pass = steps_per_pass < 1 ? 1 : steps_per_pass > MAX_PASS_STEPS ? MAX_PASS_STEPS : steps_per_pass;
-    threadPoolRun(pool, thread_count, leapfrogTask, &task);
+    Simulation* simulation = maxwell->simulation;
+    PrepareTask* preparation = simulation->preparation;
+    if (!preparation) {
+        threadPoolRun(pool, thread_count, leapfrogTask, &task);
+        return;
+    }
+    for (int done = 0; done < step_count;) {
+        if (preparation->steps_left == 0) {
+            if (!preparation->is_resting) leapfrogMoveShapes(maxwell, pool, thread_count);
+            preparation->steps_left = preparation->is_resting ? step_count - done : preparation->steps_per_movement;
+        }
+        const int steps = step_count - done < preparation->steps_left ? step_count - done : preparation->steps_left;
+        for (int first = 0; first < steps; first += MAX_PASS_STEPS) {
+            task.step_count = steps - first < MAX_PASS_STEPS ? steps - first : MAX_PASS_STEPS;
+            if (!simulation->drag_ratios) {
+                threadPoolRun(pool, thread_count, leapfrogTask, &task);
+                continue;
+            }
+            Real* values = maxwell->moment_values;
+            for (int step = 0; step < task.step_count; step++) {
+                ChargeMoment* moments = maxwell->moments + (size_t)step * CHARGE_MOMENTS * simulation->charge_count;
+                values = chargeMoments(simulation, maxwell->time + 0.5 * maxwell->time_step, 1, moments, values);
+                values = chargeMoments(simulation, maxwell->time + maxwell->time_step, 0, moments, values);
+                static double boundary_values[4][MAX_BOUNDARY_CONDITIONS];
+                static Real beam_factors[4][MAX_PULSES][2];
+                simulationStageValues(simulation, maxwell->time + 0.5 * maxwell->time_step, 0.0, boundary_values, beam_factors);
+                memcpy(task.boundary_values[step], boundary_values[0], sizeof(boundary_values[0]));
+                memcpy(task.beam_factors[step], beam_factors[0], sizeof(beam_factors[0]));
+                task.wall_times[step] = (Real)(maxwell->time + 0.5 * maxwell->time_step - simulation->wall_time);
+                maxwell->time += maxwell->time_step;
+                simulationStageValues(simulation, maxwell->time, 0.0, boundary_values, beam_factors);
+                memcpy(task.next_boundary_values[step], boundary_values[0], sizeof(boundary_values[0]));
+            }
+            threadPoolRun(pool, thread_count, leapfrogDragTask, &task);
+        }
+        preparation->steps_left -= steps;
+        done += steps;
+    }
 }
 
 // The simulation can do steps of 2.5 or 2.7 divided by the highest frequency of the grid, and this of 2
@@ -507,7 +874,7 @@ int main(int argument_count, char** arguments) {
     const int max_cells = strcmp(mode, "converge") == 0 ? 3 * cells : cells;
     const bool uses_integral = argument_count > 5;
     const size_t scratch_size = simulationScratchSize(max_cells);
-    MemoryArena arena = memoryArenaCreateFromSystem(simulationArenaSize(max_cells, 16) + scratch_size + (size_t)(max_cells + 32) * (max_cells + 32) * 22 * sizeof(Real) + (64 << 20));
+    MemoryArena arena = memoryArenaCreateFromSystem(simulationArenaSize(max_cells, 16) + scratch_size + (size_t)(max_cells + 32) * (max_cells + 32) * 32 * sizeof(Real) + (64 << 20));
     MemoryArena scratch = memoryArenaSplit(&arena, scratch_size);
     static ThreadPool pool;
     static Scene scene;
@@ -530,7 +897,7 @@ int main(int argument_count, char** arguments) {
         for (int run = 0; run < 4; run++) {
             const int thread_counts[4] = {core_count, 1, 3, core_count}, steps_per_pass[4] = {8, 1, 5, 16};
             start(cells);
-            maxwell.uses_integral = run == 3 && !simulation.trail[0];
+            maxwell.uses_integral = run == 3 && simulation.charge_count == 0;
             leapfrogStart(&maxwell, leapfrogTimeStep(&simulation));
             leapfrogAdvance(&maxwell, &pool, thread_counts[run], (int)ceil(end_time / maxwell.time_step), steps_per_pass[run]);
             for (int i = 0; i < cells * cells; i++) {
@@ -541,6 +908,11 @@ int main(int argument_count, char** arguments) {
                 highest[run] = fmax(highest[run], fabs((double)value));
             }
         }
+        start(cells);
+        simulationAdvance(&simulation, &pool, core_count, simulation.time_step, (int)ceil(end_time / simulation.time_step), INFINITY);
+        double simulation_highest = 0.0;
+        for (int i = 0; i < cells * cells; i++) simulation_highest = fmax(simulation_highest, fabs((double)simulation.fields.velocity[simulationCell(&simulation, i % cells, i / cells)]));
+        printf("simulation %.4g, ", simulation_highest);
         printf("%s: %s with other threads, highest wave at %.0f %.4g, with %s %.4g\n", path, hashes[0] == hashes[1] && hashes[0] == hashes[2] ? "the same" : "DIFFERENT", end_time, highest[0], simulation.trail[0] ? "16 steps" : "the integral", highest[3]);
     } else if (strcmp(mode, "compare") == 0) {
         start(cells);
@@ -589,11 +961,19 @@ int main(int argument_count, char** arguments) {
         for (int kind = 0; kind < kind_count; kind++) {
             start(cells);
             maxwell.uses_integral = kind == 1;
-            leapfrogStart(&maxwell, leapfrogTimeStep(&simulation));
+            // Both move the same geometry, so not at the same time
             for (int i = 0; i < 6; i++) {
                 double start_time = seconds();
                 simulationAdvance(&simulation, &pool, thread_count, simulation.time_step, 48, INFINITY);
                 best = fmin(best, (seconds() - start_time) * 1e3 / (48 * simulation.time_step / 0.01));
+            }
+            if (simulation.preparation) {
+                start(cells);
+                maxwell.uses_integral = kind == 1;
+            }
+            leapfrogStart(&maxwell, leapfrogTimeStep(&simulation));
+            for (int i = 0; i < 6; i++) {
+                double start_time;
                 for (int k = 0; k < 3; k++) {
                     start_time = seconds();
                     leapfrogAdvance(&maxwell, &pool, thread_count, 48, 4 << k);
