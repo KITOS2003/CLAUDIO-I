@@ -206,6 +206,22 @@ static void check(bool condition, const char* description) {
     failure_count++;
 }
 
+// The slopes of a displacement that was written in all the cells
+static void setSlopes(Simulation* simulation) {
+    const int rows = simulation->rows, columns = simulation->columns, stride = simulation->stride;
+    const Real* u = simulation->fields.displacement;
+    for (int row = 0; row <= rows + 1; row++) {
+        for (int column = 0; column <= columns + 1; column++) {
+            // Of the other side, or without slope
+            const int x = simulation->is_periodic[0] ? (column + columns - 1) % columns + 1 : column, y = simulation->is_periodic[1] ? (row + rows - 1) % rows + 1 : row;
+            const int before = simulation->is_periodic[0] && x == 1 ? columns : x - 1, below = simulation->is_periodic[1] && y == 1 ? rows : y - 1;
+            const int cell = row * stride + column;
+            simulation->slopes[0][cell] = before >= 1 && x <= columns && y >= 1 && y <= rows ? u[y * stride + x] - u[y * stride + before] : (Real)0;
+            simulation->slopes[1][cell] = below >= 1 && y <= rows && x >= 1 && x <= columns ? u[y * stride + x] - u[below * stride + x] : (Real)0;
+        }
+    }
+}
+
 int main() {
     // Without optimizations the full tests would take minutes
     const int max_cells = DEBUG_BUILD ? 128 : 256;
@@ -235,8 +251,10 @@ int main() {
 
             double square_sum = 0.0, max_error = 0.0;
             int count = 0;
+            const int cell_count = simulation->stride * (simulation->rows + 2);
+            double* integral = memoryArenaPushArray<double>(&arena, cell_count);
             for (int pass = 0; pass < 2; pass++) {
-                for (int cell = 0; cell < simulation->stride * (simulation->rows + 2); cell++) {
+                for (int cell = 0; cell < cell_count; cell++) {
                     if (!simulation->has_fluid[cell]) continue;
                     double x = -1.0 + (cell % simulation->stride - simulation->first_column - 0.5) * simulation->cell_size;
                     double y = -1.0 + (cell / simulation->stride - simulation->first_row - 0.5) * simulation->cell_size;
@@ -245,15 +263,20 @@ int main() {
                         simulation->fields.displacement[cell] = solution.evaluate(x, y, 0.0);
                         simulation->fields.velocity[cell] = (solution.evaluate(x, y, epsilon) - solution.evaluate(x, y, -epsilon)) / (2.0 * epsilon);
                     } else if (!simulation->center_is_solid[cell]) {
-                        double error = fabs(simulation->fields.displacement[cell] - solution.evaluate(x, y, solution.end_time));
+                        double error = fabs(integral[cell] - solution.evaluate(x, y, solution.end_time));
                         square_sum += error * error;
                         max_error = fmax(max_error, error);
                         count++;
                     }
                 }
                 if (pass == 0) {
-                    simulationAdvance(simulation, pool, core_count, time_step, step_count, INFINITY);
-                    simulationSynchronize(simulation, pool, core_count);
+                    setSlopes(simulation);
+                    // The simulation only has the displacement in some cells
+                    for (int cell = 0; cell < cell_count; cell++) integral[cell] = simulation->fields.displacement[cell] + 0.5 * time_step * simulation->fields.velocity[cell];
+                    for (int step = 1; step <= step_count; step++) {
+                        simulationAdvance(simulation, pool, core_count, time_step, 1, INFINITY);
+                        for (int cell = 0; cell < cell_count; cell++) integral[cell] += (step < step_count ? 1.0 : 0.5) * time_step * simulation->fields.velocity[cell];
+                    }
                 }
             }
             double rms_error = sqrt(square_sum / count);
@@ -398,6 +421,7 @@ int main() {
                         both[i]->fields.velocity[cell] = (Real)(envelope * sin(kx * x) * cos(ky * y));
                     }
                 }
+                setSlopes(both[i]);
             }
             const double time_step = fmin(simulation->time_step, big->time_step), end_time = is_pulse ? 1.3 : 1.6 / cos(angle);
             double reflected = 0.0;
@@ -563,7 +587,7 @@ int main() {
                 arena.used = arena_start;
                 if (!sceneFileLoad(scene, path, &scratch, error, sizeof(error))) fatalError("%s", error);
                 size_t size = (size_t)(n + 2) * (n + 2) * sizeof(Real);
-                Real* expected = memoryArenaPushArray<Real>(&arena, 2 * (size_t)(n + 2) * (n + 2));
+                Real* expected = memoryArenaPushArray<Real>(&arena, 4 * (size_t)(n + 2) * (n + 2));
                 float* vertices = memoryArenaPushArray<float>(&arena, 2 * (size_t)n * n);
                 const size_t simulation_start = arena.used;
                 bool is_equal = true;
@@ -583,8 +607,8 @@ int main() {
                     // Without the halo, it only matters inside of a step
                     for (int row = 1; row <= n; row++) {
                         const int cell = simulationCell(simulation, 0, row - 1);
-                        Real* results[2] = {simulation->fields.displacement + cell, simulation->fields.velocity + cell};
-                        for (int i = 0; i < 2; i++) {
+                        Real* results[4] = {simulation->fields.displacement + cell, simulation->fields.velocity + cell, simulation->slopes[0] + cell, simulation->slopes[1] + cell};
+                        for (int i = 0; i < 4; i++) {
                             Real* expected_row = expected + i * size / sizeof(Real) + row * (n + 2) + 1;
                             if (thread_count == 1) memcpy(expected_row, results[i], n * sizeof(Real));
                             else is_equal = is_equal && memcmp(expected_row, results[i], n * sizeof(Real)) == 0;
@@ -816,35 +840,39 @@ int main() {
                 random_state ^= random_state << 5;
                 simulation->fields.displacement[cell] = random_state / 4294967296.0 - 0.5;
             }
+            setSlopes(simulation);
             double* asymmetry = memoryArenaPushArray<double>(&arena, 4 * (size_t)stride * stride);
             double* corner_asymmetry = memoryArenaPushArray<double>(&arena, 4 * (size_t)stride * stride);
             for (int moment = 0; moment < 2; moment++) {
                 simulationSynchronize(simulation, pool, core_count);
                 const double lead = 0.5 * simulation->time_step;
-                Real *u = simulation->fields.displacement, *v = simulation->fields.velocity;
+                const Real *u = simulation->fields.displacement, *left = simulation->slopes[0];
+                Real* bottom = simulation->slopes[1];
+                Real* v = simulation->fields.velocity;
                 const int n = simulation->cells_per_side;
-                Real* const both_fields[2] = {u, v};
-                for (Real* field : both_fields) for (int i = 1; i <= n && simulation->is_periodic[0]; i++) {
-                    field[i * stride] = field[i * stride + n];
-                    field[i * stride + n + 1] = field[i * stride + 1];
-                    field[i] = field[n * stride + i];
-                    field[(n + 1) * stride + i] = field[stride + i];
+                for (int i = 1; i <= n && simulation->is_periodic[0]; i++) {
+                    v[i * stride] = v[i * stride + n];
+                    v[i * stride + n + 1] = v[i * stride + 1];
+                    v[i] = v[n * stride + i];
+                    v[(n + 1) * stride + i] = v[stride + i];
                 }
-                for (Real* field : both_fields) if (simulation->is_periodic[0]) {
-                    field[0] = field[n * stride + n];
-                    field[n + 1] = field[n * stride + 1];
-                    field[(n + 1) * stride] = field[stride + n];
-                    field[(n + 1) * stride + n + 1] = field[stride + 1];
+                // The simulation does not use this row, it reads the first one
+                if (simulation->is_periodic[1]) memcpy(bottom + (n + 1) * stride, bottom + stride, stride * sizeof(Real));
+                if (simulation->is_periodic[0]) {
+                    v[0] = v[n * stride + n];
+                    v[n + 1] = v[n * stride + 1];
+                    v[(n + 1) * stride] = v[stride + n];
+                    v[(n + 1) * stride + n + 1] = v[stride + 1];
                 }
                 for (int i = 0; i < simulation->regular_run_count; i++) {
                     for (int j = 0; j < simulation->regular_runs[i].cell_count; j++) {
                         int cell = simulation->regular_runs[i].first_cell + j;
-                        double forces[2];
-                        for (int k = 0; k < 2; k++) {
-                            const Real* field = both_fields[k];
-                            forces[k] = simulation->regular_runs[i].coefficient * ((double)field[cell - 1] + field[cell + 1] + field[cell - stride] + field[cell + stride] - 4.0 * field[cell]);
-                        }
-                        energies[moment] += 0.5 * simulation->mass[cell] * (v[cell] * v[cell] - u[cell] * forces[0] + lead * lead * v[cell] * forces[1]);
+                        const double coefficient = simulation->regular_runs[i].coefficient, force = coefficient * ((double)v[cell - 1] + v[cell + 1] + v[cell - stride] + v[cell + stride] - 4.0 * v[cell]);
+                        const double slopes[4] = {left[cell], left[cell + 1], bottom[cell], bottom[cell + stride]};
+                        // Half of each face is of the other cell
+                        double square_sum = 0.0;
+                        for (double slope : slopes) square_sum += 0.5 * coefficient * slope * slope;
+                        energies[moment] += 0.5 * simulation->mass[cell] * (v[cell] * v[cell] + square_sum + lead * lead * v[cell] * force);
                         for (int side = 0; side < 4; side++) asymmetry[4 * cell + side] = simulation->regular_runs[i].coefficient * simulation->mass[cell];
                     }
                 }
@@ -853,13 +881,14 @@ int main() {
                     int cell = irregular->cell;
                     const Real* c = irregular->neighbor_coefficients;
                     const Real* corners = irregular->corner_coefficients;
-                    double forces[2];
-                    for (int k = 0; k < 2; k++) {
-                        const Real* field = both_fields[k];
-                        forces[k] = c[0] * field[cell - 1] + c[1] * field[cell + 1] + c[2] * field[cell - stride] + c[3] * field[cell + stride] - irregular->diagonal * field[cell];
-                        forces[k] += corners[0] * field[cell - stride - 1] + corners[1] * field[cell - stride + 1] + corners[2] * field[cell + stride - 1] + corners[3] * field[cell + stride + 1];
-                    }
-                    energies[moment] += 0.5 * simulation->mass[cell] * (v[cell] * v[cell] - u[cell] * forces[0] + lead * lead * v[cell] * forces[1]);
+                    double force = c[0] * v[cell - 1] + c[1] * v[cell + 1] + c[2] * v[cell - stride] + c[3] * v[cell + stride] - irregular->diagonal * v[cell];
+                    force += corners[0] * v[cell - stride - 1] + corners[1] * v[cell - stride + 1] + corners[2] * v[cell + stride - 1] + corners[3] * v[cell + stride + 1];
+                    // Without charges the slope to a corner is the same by any path
+                    const double slopes[4] = {left[cell], left[cell + 1], bottom[cell], bottom[cell + stride]};
+                    const double corner_slopes[4] = {-(double)left[cell] - bottom[cell - 1], (double)left[cell + 1] - bottom[cell + 1], -(double)left[cell] + bottom[cell + stride - 1], (double)left[cell + 1] + bottom[cell + stride + 1]};
+                    double square_sum = irregular->wall_coefficient * u[cell] * u[cell];
+                    for (int k = 0; k < 4; k++) square_sum += 0.5 * (c[k] * slopes[k] * slopes[k] + corners[k] * corner_slopes[k] * corner_slopes[k]);
+                    energies[moment] += 0.5 * simulation->mass[cell] * (v[cell] * v[cell] + square_sum + lead * lead * v[cell] * force);
                     for (int side = 0; side < 4; side++) {
                         asymmetry[4 * cell + side] = c[side] * simulation->mass[cell];
                         corner_asymmetry[4 * cell + side] = corners[side] * simulation->mass[cell];
@@ -880,8 +909,8 @@ int main() {
             }
             double relative_time_step = simulation->time_step / simulation->cell_size;
             printf("%2d: energy %.3e -> %.3e, asymmetry %.1e, time step %.2f cells\n", test, energies[0], energies[1], max_asymmetry, relative_time_step);
-            // In all the steps the rounding adds up to 4e-7
-            check(energies[1] <= energies[0] * (1.0 + (USES_DOUBLE ? 1e-12 : 2e-6)) && energies[1] >= 0.0, "the energy grew");
+            // With float the rounding changes it up to 1e-5, the same with 4 times more steps
+            check(energies[1] <= energies[0] * (1.0 + (USES_DOUBLE ? 1e-12 : 2e-5)) && energies[1] >= 0.0, "the energy grew");
             check(max_asymmetry < (USES_DOUBLE ? 1e-9 : 1e-6), "the discretization is not symmetric");
         }
     }
@@ -2512,7 +2541,7 @@ int main() {
                 double max_height = 0.0;
                 for (int cell = 0; cell < n * n; cell++) {
                     const int grid_cell = simulationCell(simulation, cell % n, cell / n);
-                    const Real values[2] = {simulation->fields.displacement[grid_cell], simulation->fields.velocity[grid_cell]};
+                    const Real values[4] = {simulation->fields.displacement[grid_cell], simulation->fields.velocity[grid_cell], simulation->slopes[0][grid_cell], simulation->slopes[1][grid_cell]};
                     for (Real value : values) {
                         uint64_t bits = 0;
                         memcpy(&bits, &value, sizeof(value));

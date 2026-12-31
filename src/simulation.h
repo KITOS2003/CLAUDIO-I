@@ -99,9 +99,9 @@ const int LAYER_FIELDS = 4;
 const int LAYER_CELLS = 12;          // thickness of the layers behind the absorbing edges
 const int PACKED_LAYER_COLUMNS = 32; // of the left and right layers together, with the faces at both sides
 
-// The wave that is shown is the velocity, and the displacement its integral in time, from 0 at the start. Both follow the
-// same equation, but only the integral has the simple conditions in walls and lenses that move, and its slope turned by 90
-// degrees is the electric field when the wave is the magnetic one. The sources are integrated too, see simulationSourceValues.
+// The wave is the velocity: the magnetic field when its slopes are the electric displacement, see Charge. The displacement is its integral in time,
+// from 0 at the start, that is only right where it is needed: next to walls with a fixed value and in the layers. The sources are integrated too,
+// see simulationSourceValues.
 struct SimulationFields {
     Real* displacement;
     Real* velocity;
@@ -153,9 +153,8 @@ struct Simulation {
 
     // Zero in cells without fluid
     SimulationFields fields;
-    // Without charges only the displacement is needed. With them it is only right next to walls with a fixed value and in the layers, and the
-    // slopes are apart: across the left and the lower face of each cell, multiplied by its size. The rows and columns out of the grid have the ones
-    // of the other side if it is periodic. They are the electric displacement turned by 90 degrees
+    // Across the left and the lower face of each cell, multiplied by its size. The rows and columns out of the grid have the ones of the other side if
+    // it is periodic. They are the electric displacement turned by 90 degrees
     Real* slopes[2];
     double slope_lead; // how much later than the wave are the displacement and the slopes, see simulationAdvance
     int max_thread_count;
@@ -190,7 +189,7 @@ struct Simulation {
     size_t charge_value_count; // numbers in charge_values for each instant
     Real* charge_values;       // see computeChargeMoments
     struct ChargeMoment* charge_moments; // of all the charges, for each step of a pass
-    uint8_t* displacement_is_kept; // where it is right with charges
+    uint8_t* displacement_is_kept; // where it is right. Only with charges, like the next ones
     // The slopes have the static field of the charges since the start, and nothing moves it. What fades at absorbing edges leaves another one, that
     // does not push anything either: it is only here, until static_time, and it is only read to show it. static_displacement is the part of it that
     // is the slope of something, next to walls with a fixed value
@@ -247,7 +246,7 @@ static inline int simulationCell(const Simulation* simulation, int column, int r
 }
 
 static inline const Real* simulationWave(const Simulation* simulation) {
-    return simulation->is_integrated ? simulation->fields.velocity : simulation->fields.displacement;
+    return simulation->fields.velocity;
 }
 
 // In the arrays of the fluxes of the layers, where a row of the grid starts. In the rows of the domain

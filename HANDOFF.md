@@ -29,14 +29,17 @@ the user: first everything with still shapes, then the graphics card, and shapes
 - The wave H is in the centers of the cells, and the slopes in their faces, half of a step later: the electric displacement D turned by 90
   degrees. `slope_t = grad(H) + p`, `density H_t = div(stiffness slope)`. There is no trail: the current of the charges and their static field go
   straight into the slopes (`slopes`), that are all the electric field
-- Without charges it only keeps w, the integral of H (`fields.displacement`), whose differences are the slopes. The same functions do both
-  (`uses_slopes`)
+- Only D, agreed with the user on 2026-12-31: there was a version with w, the integral of H, for scenes without charges. It was faster in big grids,
+  but D has much less rounding, and one loop is easier to extend. `fields.displacement` is w only next to walls with a fixed value and in
+  the layers. Tests that need it everywhere add it up (exact solutions) or write the slopes with `setSlopes`
+- What this leaves for later: the code of shapes that move still takes the slope as grad(w) + the trail, and the tables of the graphics card
+  read w in all the cells. Both need the slopes when they come back
 - What is shown takes the slopes back to the instant of H (`readSlopes`). `simulationSynchronize` does it in the simulation, for tests
 - Passes of 16 steps over the grid (the table is from when they were 8). In a frame, another pass only starts if it fits in the time left. The bands of the threads have the shape of trapezoids, drawn in `simulation.cpp`. The result is the same
   to the last bit with any number of threads, steps for each pass or steps asked for each time
 - Each cell of a layer has what is added to its lower face and to its upper one, so its rows don't need the ones of others
 - Errors at 400 cells against three times more, before and after: focus 0.27 and 0.18, smith_purcell 0.067 and 0.045, cherenkov 0.064 and 0.057
-- ms for each 0.01 of time, 8 threads: before, now with w, and with D everywhere
+- ms for each 0.01 of time, 8 threads: before, with w (not in the code anymore), and with D
 
 | Scene | 512 | 1024 | 2048 (now) |
 |---|---|---|---|
@@ -49,8 +52,6 @@ the user: first everything with still shapes, then the graphics card, and shapes
 - Optimizing D: it is limited by reading and writing memory, 3 numbers for each cell against 2. With 16 steps in each pass, `lens` at 1024 takes
   1.3 to 1.7 with D and 0.9 to 1.1 with w, and at 2048 10.6 and 7.2; `ellipse` at 2048 takes 9.0 and 5.1. No gain: steps one row behind the
   previous one and not two, more than 16 steps, separating the arrays in memory
-- Agreed with the user: w stays for now where there are no charges. First D is optimized, and then it is decided if it is used always. D is 5 to 100 times more precise in `float` after 20 units of time
-  (ellipse 9e-6 against 1e-3), and there would be only one version of the loop
 - The static field pushes the waves now, so its precision matters. In closed boxes the conjugate gradients were spoiled by rounding (errors of
   1e-3 in `float`): they stop when only the constant is left. Now 1e-5 to 5e-5, and up to 3e-4 with walls with a fixed value at 1536 cells
 - `tools/maxwell_prototype.cpp` has the leapfrog with light drag and shapes that move, needed at the end. It only compiles with the

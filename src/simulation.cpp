@@ -842,7 +842,7 @@ static void prepareTask(ThreadPool* pool, int thread_index, int, void* data) {
                     const Pulse* pulse = &scene->pulses[near_pulses[i].pulse];
                     const double dx = x - near_pulses[i].center.x, dy = y - near_pulses[i].center.y;
                     if (fabs(dx) > max_distance * pulse->radius) continue;
-                    (simulation->is_integrated ? simulation->fields.velocity : simulation->fields.displacement)[grid_cell] += pulse->height * exp(-(dx * dx + dy * dy) / (pulse->radius * pulse->radius));
+                    simulation->fields.velocity[grid_cell] += pulse->height * exp(-(dx * dx + dy * dy) / (pulse->radius * pulse->radius));
                 }
 
                 if (!is_irregular[cell]) {
@@ -1098,11 +1098,9 @@ static Real slopeMomentum(const Simulation* simulation, int row, int column) {
     const size_t below = simulation->is_periodic[1] && row == 1 ? cell + (simulation->rows - 1) * stride : cell - stride;
     const size_t above = simulation->is_periodic[1] && row == simulation->rows ? cell - (simulation->rows - 1) * stride : cell + stride;
     Real slopes[4] = {u[cell] - u[before], u[after] - u[cell], u[cell] - u[below], u[above] - u[cell]};
-    if (simulation->slopes[0]) {
-        const Real *slopes_left = simulation->slopes[0] + cell, *slopes_bottom = simulation->slopes[1] + cell;
-        const Real face_slopes[4] = {slopes_left[0], slopes_left[1], slopes_bottom[0], slopes_bottom[stride]};
-        for (int i = 0; i < 4; i++) slopes[i] += face_slopes[i];
-    }
+    const Real *slopes_left = simulation->slopes[0] + cell, *slopes_bottom = simulation->slopes[1] + cell;
+    const Real face_slopes[4] = {slopes_left[0], slopes_left[1], slopes_bottom[0], slopes_bottom[stride]};
+    for (int i = 0; i < 4; i++) slopes[i] += face_slopes[i];
     return (Real)0.5 * (left[cell + 1] * slopes[1] + left[cell] * slopes[0] + bottom[cell + stride] * slopes[3] + bottom[cell] * slopes[2]);
 }
 
@@ -1815,7 +1813,7 @@ static void includeStaticField(Simulation* simulation) {
 // The equations keep the charge that fades at an absorbing edge where it was, or its opposite one, and its field stays there. The
 // static field of what has appeared or disappeared along the way solves it. As it is static the waves don't notice
 static void updateStaticField(Simulation* simulation, ThreadPool* pool, int thread_count) {
-    if (!simulation->slopes[0] || !simulation->has_layers || simulation->time <= simulation->static_time) return;
+    if (!simulation->static_slopes[0] || !simulation->has_layers || simulation->time <= simulation->static_time) return;
     const double start_time = simulation->static_time, end_time = simulation->time;
     StillCharge charges[256];
     int charge_count = 0;
@@ -1890,6 +1888,8 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
     // The big arrays are filled by the threads in prepareTask
     simulation->fields.displacement = memoryArenaPushArrayUncleared<Real>(arena, cell_count);
     simulation->fields.velocity = memoryArenaPushArrayUncleared<Real>(arena, cell_count);
+    for (Real*& slopes : simulation->slopes) slopes = memoryArenaPushArray<Real>(arena, cell_count);
+    for (Real*& slopes : simulation->edge_slopes) slopes = memoryArenaPushArray<Real>(arena, n);
     simulation->max_thread_count = max_thread_count;
     simulation->thread_rows = (Real*)memoryArenaPushUncleared(arena, (size_t)max_thread_count * THREAD_ROWS * threadRowStride(simulation) * sizeof(Real), 64);
     simulation->has_fluid = memoryArenaPushArrayUncleared<uint8_t>(arena, cell_count);
@@ -2049,7 +2049,7 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
                         }
                         const int cell = row * simulation->stride + column;
                         const double dx = (column - center_column) / radius, dy = (row - center_row) / radius;
-                        if (simulation->has_fluid[cell]) (simulation->is_integrated ? simulation->fields.velocity : simulation->fields.displacement)[cell] += pulse->height * exp(-(dx * dx + dy * dy));
+                        if (simulation->has_fluid[cell]) simulation->fields.velocity[cell] += pulse->height * exp(-(dx * dx + dy * dy));
                     }
                 }
             }
@@ -2109,7 +2109,6 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
         simulation->charge_value_count = (simulation->charge_value_count + 15) & ~(size_t)15;
         simulation->charge_values = (Real*)memoryArenaPushUncleared(arena, simulation->charge_value_count * (MAX_STEPS_PER_PASS + 1) * sizeof(Real), 64);
         simulation->charge_moments = memoryArenaPushArray<ChargeMoment>(arena, (size_t)simulation->charge_count * (MAX_STEPS_PER_PASS + 1));
-        for (Real*& slopes : simulation->slopes) slopes = memoryArenaPushArray<Real>(arena, cell_count);
         simulation->displacement_is_kept = memoryArenaPushArray<uint8_t>(arena, cell_count);
         memset(simulation->displacement_is_kept, 1, cell_count);
         for (int row = 0; row < n; row++) memset(simulation->displacement_is_kept + simulationCell(simulation, 0, row), 0, n);
@@ -2118,7 +2117,6 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
         }
         for (Real*& slopes : simulation->static_slopes) slopes = memoryArenaPushArray<Real>(arena, cell_count);
         simulation->static_displacement = memoryArenaPushArray<Real>(arena, cell_count);
-        for (Real*& slopes : simulation->edge_slopes) slopes = memoryArenaPushArray<Real>(arena, n);
         if (!start) {
             const size_t charges_start = scratch->used;
             StillCharge* still_charges = memoryArenaPushArray<StillCharge>(scratch, still_charge_count);
@@ -2232,7 +2230,7 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
     simulation->boundary_point_count = findBoundaryPoints(task, nullptr);
     simulation->boundary_points = memoryArenaPushArrayUncleared<BoundaryPoint>(arena, task->is_moving ? (size_t)n * n : simulation->boundary_point_count);
     findBoundaryPoints(task, simulation->boundary_points);
-    if (simulation->slopes[0]) includeStaticField(simulation);
+    if (simulation->static_slopes[0]) includeStaticField(simulation);
     if (task->is_moving) simulation->preparation = task;
     else scratch->used = scratch_start;
     return true;
@@ -2259,8 +2257,8 @@ bool simulationMakeMovable(Simulation* simulation, MemoryArena* arena, size_t ar
     const double time = simulation->time;
     const size_t cell_count = (size_t)simulation->stride * (simulation->rows + 2);
     const size_t flux_count = simulation->has_layers ? layerRowOffset(simulation, simulation->rows + 1) : 0;
-    const size_t slope_count = simulation->slopes[0] ? cell_count : 0, edge_count = simulation->slopes[0] ? simulation->cells_per_side : 0;
-    if (simulation->slopes[0] && !simulation->preparation) {
+    const size_t slope_count = cell_count, edge_count = simulation->cells_per_side;
+    if (simulation->static_slopes[0] && !simulation->preparation) {
         updateStaticField(simulation, pool, thread_count);
         includeStaticField(simulation);
     }
@@ -2278,8 +2276,8 @@ bool simulationMakeMovable(Simulation* simulation, MemoryArena* arena, size_t ar
     memcpy(kept_values, simulation->fields.displacement, cell_count * sizeof(Real));
     memcpy(kept_values + cell_count, simulation->fields.velocity, cell_count * sizeof(Real));
     for (int i = 0; i < LAYER_FIELDS && flux_count > 0; i++) memcpy(kept_values + 2 * cell_count + i * flux_count, simulation->fields.layer_fluxes[i], flux_count * sizeof(Real));
-    for (int i = 0; i < 2 && slope_count > 0; i++) memcpy(kept_slopes + i * slope_count, simulation->slopes[i], slope_count * sizeof(Real));
-    for (int i = 0; i < 4 && edge_count > 0; i++) memcpy(kept_slopes + 2 * slope_count + i * edge_count, simulation->edge_slopes[i], edge_count * sizeof(Real));
+    for (int i = 0; i < 2; i++) memcpy(kept_slopes + i * slope_count, simulation->slopes[i], slope_count * sizeof(Real));
+    for (int i = 0; i < 4; i++) memcpy(kept_slopes + 2 * slope_count + i * edge_count, simulation->edge_slopes[i], edge_count * sizeof(Real));
     memcpy(had_fluid, simulation->has_fluid, cell_count);
 
     arena->used = arena_start;
@@ -2288,8 +2286,8 @@ bool simulationMakeMovable(Simulation* simulation, MemoryArena* arena, size_t ar
     if (!is_valid) return false;
     simulation->time = time;
     simulation->wall_time = start.time;
-    for (int i = 0; i < 2 && slope_count > 0; i++) memcpy(simulation->slopes[i], kept_slopes + i * slope_count, slope_count * sizeof(Real));
-    for (int i = 0; i < 4 && edge_count > 0; i++) memcpy(simulation->edge_slopes[i], kept_slopes + 2 * slope_count + i * edge_count, edge_count * sizeof(Real));
+    for (int i = 0; i < 2; i++) memcpy(simulation->slopes[i], kept_slopes + i * slope_count, slope_count * sizeof(Real));
+    for (int i = 0; i < 4; i++) memcpy(simulation->edge_slopes[i], kept_slopes + 2 * slope_count + i * edge_count, edge_count * sizeof(Real));
     simulation->static_time = static_time;
     memcpy(simulation->preparation->shifts, shifts, sizeof(shifts));
     memcpy(simulation->preparation->target_shifts, target_shifts, sizeof(target_shifts));
@@ -2543,7 +2541,7 @@ static void computeFreeAccelerations(Simulation* simulation, uint64_t shapes, Ve
             Vector2 slope = {(fieldAt(simulation, u, {point.x + 0.5, point.y}) - fieldAt(simulation, u, {point.x - 0.5, point.y})) / cell_size,
                                    (fieldAt(simulation, u, {point.x, point.y + 0.5}) - fieldAt(simulation, u, {point.x, point.y - 0.5})) / cell_size};
             // Each face is half a cell before its center
-            if (simulation->slopes[0]) slope = {slope.x + fieldAt(simulation, simulation->slopes[0], {point.x + 0.5, point.y}) / cell_size, slope.y + fieldAt(simulation, simulation->slopes[1], {point.x, point.y + 0.5}) / cell_size};
+            slope = {slope.x + fieldAt(simulation, simulation->slopes[0], {point.x + 0.5, point.y}) / cell_size, slope.y + fieldAt(simulation, simulation->slopes[1], {point.x, point.y + 0.5}) / cell_size};
             int position[2] = {(int)floor(point.x), (int)floor(point.y)};
             for (int axis = 0; axis < 2; axis++) position[axis] = simulation->is_periodic[axis] ? (position[axis] % n + n) % n : position[axis] < 0 ? 0 : position[axis] >= n ? n - 1 : position[axis];
             const int cell = (position[1] + 1) * cells->stride + position[0] + 1;
@@ -2590,7 +2588,7 @@ static void computeFreeAccelerations(Simulation* simulation, uint64_t shapes, Ve
                         is_valid = false;
                         break;
                     }
-                    const double sign = side % 2 ? 0.5 : -0.5, other_volume = cells->volume[neighbor], face_slope = simulation->slopes[0] ? (double)simulation->slopes[side / 2][side == 1 ? own + 1 : side == 3 ? own + simulation->stride : own] : 0.0;
+                    const double sign = side % 2 ? 0.5 : -0.5, other_volume = cells->volume[neighbor], face_slope = (double)simulation->slopes[side / 2][side == 1 ? own + 1 : side == 3 ? own + simulation->stride : own];
                     const double difference = ((double)(u[other] - u[own]) + (side % 2 ? face_slope : -face_slope)) / cell_size;
                     const double other_inverse = cells->stiffness ? other_volume / cells->stiffness[neighbor] : 1.0, face_stiffness = 2.0 / (inverse_stiffness + other_inverse);
                     slopes[side / 2] += sign * difference;
@@ -2743,7 +2741,7 @@ static void computeFreeAccelerations(Simulation* simulation, uint64_t shapes, Ve
         for (int i = 0; i < 4; i++) {
             uncovered->neighbors[i] = neighbors[i];
             uncovered->fluxes[i] = fmax(fluxes.neighbors[i], 0.0);
-            if (simulation->slopes[0]) uncovered->face_slopes[i] = (i % 2 ? 1.0 : -1.0) * simulation->slopes[i / 2][grid_cell + (i == 1 ? 1 : i == 3 ? simulation->stride : 0)];
+            uncovered->face_slopes[i] = (i % 2 ? 1.0 : -1.0) * simulation->slopes[i / 2][grid_cell + (i == 1 ? 1 : i == 3 ? simulation->stride : 0)];
             sum -= fluxes.neighbors[i] + fluxes.corners[i];
             if (uncovered->fluxes[i] == 0.0) continue;
             if (simulation->has_fluid[neighbors[i]] == just_uncovered) continue;
@@ -2819,8 +2817,8 @@ static void computeFreeAccelerations(Simulation* simulation, uint64_t shapes, Ve
 //
 //     v += time_step * (div(stiffness * slope) / density + sources)      slope += time_step * (grad(v) + p)
 //
-// Each one is written over its previous values, that nothing needs again. Without charges the slopes are the ones of the
-// displacement, and it is enough to have this: u += time_step * v. What is proportional to v has the average of both instants.
+// Each one is written over its previous values, that nothing needs again. What is proportional to v has the average
+// of both instants.
 //
 // Reading the memory of big grids is much slower than computing, so a pass over the grid does several steps. The rows of
 // each step go two behind the ones of the previous step, that are still in the cache. The threads can't do that across the limits
@@ -2893,12 +2891,12 @@ static ChargeMoment* computeChargeMoments(const Simulation* simulation, double t
 
 // A step of some cells of a layer, all of them in the same row and the same part of it. Each cell has what is added to its lower face and
 // to its upper one, and then no row needs the ones of others. What is added has the times of the wave
-static inline __attribute__((always_inline)) void leapfrogLayerCells(const LeapfrogTask* task, Real* thread_rows, int step, int row, int first_column, int last_column, bool uses_slopes) {
+static inline __attribute__((always_inline)) void leapfrogLayerCells(const LeapfrogTask* task, Real* thread_rows, int step, int row, int first_column, int last_column) {
     if (first_column > last_column) return;
     const Simulation* simulation = task->simulation;
     const int rows = simulation->rows, n = simulation->cells_per_side, count = last_column - first_column + 1;
     const size_t stride = simulation->stride, row_start = row * stride + first_column;
-    const size_t below = simulation->is_periodic[1] && row == 1 ? rows * stride + first_column : row_start - stride, above = simulation->is_periodic[1] && row == rows ? stride + first_column : row_start + stride;
+    const size_t above = simulation->is_periodic[1] && row == rows ? stride + first_column : row_start + stride;
     const bool is_in_domain = row > simulation->first_row && row <= simulation->first_row + n, is_left = first_column <= simulation->first_column;
     const AbsorbingLayer* layer = &simulation->layers[!is_in_domain ? (row <= simulation->first_row ? EDGE_BOTTOM : EDGE_TOP) : is_left ? EDGE_LEFT : EDGE_RIGHT];
     const Real time_step = (Real)task->time_step, half_step = (Real)(0.5 * task->time_step);
@@ -2910,22 +2908,15 @@ static inline __attribute__((always_inline)) void leapfrogLayerCells(const Leapf
     // Slopes across the left faces, one more than cells, the lower ones and the upper ones
     const size_t row_stride = threadRowStride(simulation);
     Real *__restrict left_slopes = thread_rows, *__restrict bottom_slopes = thread_rows + row_stride, *__restrict top_slopes = thread_rows + 2 * row_stride;
-    if (uses_slopes) {
-        memcpy(left_slopes, simulation->slopes[0] + row_start, (count + 1) * sizeof(Real));
-        memcpy(bottom_slopes, simulation->slopes[1] + row_start, count * sizeof(Real));
-        memcpy(top_slopes, simulation->slopes[1] + above, count * sizeof(Real));
-        // The layers don't see the static field that there is at their edge
-        const int domain_row = row - simulation->first_row - 1;
-        if (is_in_domain && is_left) left_slopes[count] -= simulation->edge_slopes[EDGE_LEFT][domain_row];
-        if (is_in_domain && !is_left) left_slopes[0] -= simulation->edge_slopes[EDGE_RIGHT][domain_row];
-        for (int i = 0; i < n && domain_row == n; i++) bottom_slopes[simulation->first_column + i] -= simulation->edge_slopes[EDGE_TOP][i];
-        for (int i = 0; i < n && domain_row == -1; i++) top_slopes[simulation->first_column + i] -= simulation->edge_slopes[EDGE_BOTTOM][i];
-    } else {
-        const Real *lower = simulation->fields.displacement + below, *upper = simulation->fields.displacement + above;
-        for (int i = 0; i <= count; i++) left_slopes[i] = u[i] - u[i - 1];
-        for (int i = 0; i < count; i++) bottom_slopes[i] = u[i] - lower[i];
-        for (int i = 0; i < count; i++) top_slopes[i] = upper[i] - u[i];
-    }
+    memcpy(left_slopes, simulation->slopes[0] + row_start, (count + 1) * sizeof(Real));
+    memcpy(bottom_slopes, simulation->slopes[1] + row_start, count * sizeof(Real));
+    memcpy(top_slopes, simulation->slopes[1] + above, count * sizeof(Real));
+    // The layers don't see the static field that there is at their edge
+    const int domain_row = row - simulation->first_row - 1;
+    if (is_in_domain && is_left) left_slopes[count] -= simulation->edge_slopes[EDGE_LEFT][domain_row];
+    if (is_in_domain && !is_left) left_slopes[0] -= simulation->edge_slopes[EDGE_RIGHT][domain_row];
+    for (int i = 0; i < n && domain_row == n; i++) bottom_slopes[simulation->first_column + i] -= simulation->edge_slopes[EDGE_TOP][i];
+    for (int i = 0; i < n && domain_row == -1; i++) top_slopes[simulation->first_column + i] -= simulation->edge_slopes[EDGE_BOTTOM][i];
 
     // The fluxes across the faces at the left
     const Real row_absorption = simulation->row_absorptions[row];
@@ -2982,44 +2973,32 @@ static inline __attribute__((always_inline)) void leapfrogLayerCells(const Leapf
     }
 }
 
-static inline __attribute__((always_inline)) void leapfrogWaveRow(const LeapfrogTask* task, Real* thread_rows, int step, int row, bool uses_slopes) {
+static inline __attribute__((always_inline)) void leapfrogWaveRow(const LeapfrogTask* task, Real* thread_rows, int step, int row) {
     const Simulation* simulation = task->simulation;
     const int columns = simulation->columns, rows = simulation->rows, n = simulation->cells_per_side;
     if (simulation->is_periodic[1]) row = row < 1 ? row + rows : row > rows ? row - rows : row;
     const size_t stride = simulation->stride, row_start = row * stride, below = simulation->is_periodic[1] && row == 1 ? rows * stride : row_start - stride, above = simulation->is_periodic[1] && row == rows ? stride : row_start + stride;
     const Real time_step = (Real)task->time_step, half_step = (Real)(0.5 * task->time_step);
     Real* __restrict v = simulation->fields.velocity + row_start;
-    const Real *u = simulation->fields.displacement + row_start, *lower = simulation->fields.displacement + below, *upper = simulation->fields.displacement + above;
-    const Real *left = uses_slopes ? simulation->slopes[0] + row_start : nullptr, *bottom = uses_slopes ? simulation->slopes[1] + row_start : nullptr, *top = uses_slopes ? simulation->slopes[1] + above : nullptr;
+    const Real *u = simulation->fields.displacement + row_start, *left = simulation->slopes[0] + row_start, *bottom = simulation->slopes[1] + row_start, *top = simulation->slopes[1] + above;
     const double half_damping = 0.5 * task->time_step * simulation->damping;
     const Real kept = (Real)((1.0 - half_damping) / (1.0 + half_damping)), regular_step = (Real)(task->time_step / (1.0 + half_damping));
     for (int run = simulation->row_first_run[row]; run < simulation->row_end_run[row]; run++) {
         const RegularRun* regular = &simulation->regular_runs[run];
         const Real factor = regular_step * regular->coefficient;
         const int first = (int)(regular->first_cell - row_start), last = first + regular->cell_count - 1;
-        if (uses_slopes) {
 #pragma GCC ivdep
-            for (int i = first; i <= last; i++) v[i] = kept * v[i] + factor * ((left[i + 1] - left[i]) + (top[i] - bottom[i]));
-        } else {
-#pragma GCC ivdep
-            for (int i = first; i <= last; i++) v[i] = kept * v[i] + factor * ((u[i - 1] + u[i + 1]) + (lower[i] + upper[i]) - 4 * u[i]);
-        }
+        for (int i = first; i <= last; i++) v[i] = kept * v[i] + factor * ((left[i + 1] - left[i]) + (top[i] - bottom[i]));
     }
     for (int j = simulation->row_first_irregular[row]; j < simulation->row_end_irregular[row]; j++) {
         const IrregularCell* irregular = &simulation->irregular_cells[j];
         const int i = (int)(irregular->cell - row_start);
         const Real *coefficients = irregular->neighbor_coefficients, *corners = irregular->corner_coefficients;
-        Real acceleration;
-        if (uses_slopes) {
-            acceleration = coefficients[EDGE_RIGHT] * left[i + 1] - coefficients[EDGE_LEFT] * left[i] + coefficients[EDGE_TOP] * top[i] - coefficients[EDGE_BOTTOM] * bottom[i] - irregular->wall_coefficient * u[i];
-            if (simulation->has_slope_jumps) {
-                double slopes[4];
-                cornerSlopes(slopes, simulation->slopes[0] + below, left, simulation->slopes[0] + above, bottom, top, i);
-                for (int k = 0; k < 4; k++) acceleration += corners[k] * (Real)slopes[k];
-            }
-        } else {
-            acceleration = coefficients[EDGE_LEFT] * u[i - 1] + coefficients[EDGE_RIGHT] * u[i + 1] + coefficients[EDGE_BOTTOM] * lower[i] + coefficients[EDGE_TOP] * upper[i] - irregular->diagonal * u[i];
-            if (simulation->has_slope_jumps) acceleration += corners[0] * lower[i - 1] + corners[1] * lower[i + 1] + corners[2] * upper[i - 1] + corners[3] * upper[i + 1];
+        Real acceleration = coefficients[EDGE_RIGHT] * left[i + 1] - coefficients[EDGE_LEFT] * left[i] + coefficients[EDGE_TOP] * top[i] - coefficients[EDGE_BOTTOM] * bottom[i] - irregular->wall_coefficient * u[i];
+        if (simulation->has_slope_jumps) {
+            double slopes[4];
+            cornerSlopes(slopes, simulation->slopes[0] + below, left, simulation->slopes[0] + above, bottom, top, i);
+            for (int k = 0; k < 4; k++) acceleration += corners[k] * (Real)slopes[k];
         }
         for (int k = 0; k < irregular->source_count; k++) {
             const BoundarySource* source = &simulation->sources[irregular->first_source + k];
@@ -3037,27 +3016,21 @@ static inline __attribute__((always_inline)) void leapfrogWaveRow(const Leapfrog
     }
     if (simulation->has_layers) {
         const bool is_in_domain = row > simulation->first_row && row <= simulation->first_row + n;
-        leapfrogLayerCells(task, thread_rows, step, row, 1, is_in_domain ? simulation->first_column : columns, uses_slopes);
-        if (is_in_domain) leapfrogLayerCells(task, thread_rows, step, row, simulation->first_column + n + 1, columns, uses_slopes);
+        leapfrogLayerCells(task, thread_rows, step, row, 1, is_in_domain ? simulation->first_column : columns);
+        if (is_in_domain) leapfrogLayerCells(task, thread_rows, step, row, simulation->first_column + n + 1, columns);
     }
     // Copies of the cells of the other side
     if (simulation->is_periodic[0]) v[0] = v[columns], v[columns + 1] = v[1];
 }
 
 // Adds to the slopes of a row what they change in some time, with the wave and the currents in its middle
-static inline __attribute__((always_inline)) void advanceSlopes(const Simulation* simulation, const ChargeMoment* moments, double duration, int row, bool uses_slopes) {
+static inline __attribute__((always_inline)) void advanceSlopes(const Simulation* simulation, const ChargeMoment* moments, double duration, int row) {
     const int columns = simulation->columns, rows = simulation->rows;
     if (simulation->is_periodic[1]) row = row < 1 ? row + rows : row > rows ? row - rows : row;
     const size_t stride = simulation->stride, row_start = row * stride, below = simulation->is_periodic[1] && row == 1 ? rows * stride : row_start - stride;
     const Real step = (Real)duration;
     const Real *__restrict v = simulation->fields.velocity + row_start, *__restrict lower_v = simulation->fields.velocity + below;
     Real* __restrict u = simulation->fields.displacement + row_start;
-    if (!uses_slopes) {
-        if (row > rows) return;
-        for (int i = 1; i <= columns; i++) u[i] += step * v[i];
-        if (simulation->is_periodic[0]) u[0] = u[columns], u[columns + 1] = u[1];
-        return;
-    }
     Real *__restrict left = simulation->slopes[0] + row_start, *__restrict bottom = simulation->slopes[1] + row_start;
     for (int i = 1; i <= columns + 1; i++) {
         left[i] += step * (v[i] - v[i - 1]);
@@ -3084,10 +3057,8 @@ typedef void LeapfrogRowFunction(const LeapfrogTask* task, Real* thread_rows, in
 static inline __attribute__((always_inline)) void leapfrogRow(const LeapfrogTask* task, Real* thread_rows, int step, int row, bool is_wave) {
     const Simulation* simulation = task->simulation;
     const ChargeMoment* moments = simulation->charge_moments + (size_t)step * simulation->charge_count;
-    if (is_wave && simulation->slopes[0]) leapfrogWaveRow(task, thread_rows, step, row, true);
-    else if (is_wave) leapfrogWaveRow(task, thread_rows, step, row, false);
-    else if (simulation->slopes[0]) advanceSlopes(simulation, moments, task->time_step, row, true);
-    else advanceSlopes(simulation, moments, task->time_step, row, false);
+    if (is_wave) leapfrogWaveRow(task, thread_rows, step, row);
+    else advanceSlopes(simulation, moments, task->time_step, row);
 }
 
 static void leapfrogRowSse2(const LeapfrogTask* task, Real* thread_rows, int step, int row, bool is_wave) {
@@ -3146,9 +3117,9 @@ static void shiftSlopesTask(ThreadPool*, int, int, void* data) {
     LeapfrogTask* task = (LeapfrogTask*)data;
     const Simulation* simulation = task->simulation;
     int first, last;
-    // With slopes there is one row more of faces
+    // There is one row more of faces
     while (threadPoolNextItems(&task->next_row, simulation->is_periodic[1] ? simulation->rows : simulation->rows + 1, 16, &first, &last)) {
-        for (int row = first + 1; row <= last; row++) advanceSlopes(simulation, simulation->charge_moments, task->time_step, row, simulation->slopes[0] != nullptr);
+        for (int row = first + 1; row <= last; row++) advanceSlopes(simulation, simulation->charge_moments, task->time_step, row);
     }
 }
 
@@ -3281,8 +3252,8 @@ struct WriteQuantityTask {
     float* electric_field; // if it isn't null only this is written
 };
 
-// All the slopes of a row of the domain, multiplied by the size of a cell, at the instant of the wave: from the differences of the displacement
-// or from the slopes, with the static field that is only shown. The columns start at 1, and left has one more
+// All the slopes of a row of the domain, multiplied by the size of a cell, at the instant of the wave,
+// with the static field that is only shown. The columns start at 1, and left has one more
 static void readSlopes(const Simulation* simulation, int row, float* left, float* bottom) {
     const int n = simulation->cells_per_side, rows = simulation->rows, first_column = simulation->first_column;
     if (simulation->is_periodic[1]) row = row < 1 ? row + n : row > n ? row - n : row;
@@ -3291,21 +3262,13 @@ static void readSlopes(const Simulation* simulation, int row, float* left, float
     if (row < 1 || row > rows) return;
     const size_t stride = simulation->stride, row_start = row * stride + first_column, below = simulation->is_periodic[1] && row == 1 ? rows * stride + first_column : row_start - stride;
     const Real *v = simulation->fields.velocity + row_start, *lower_v = simulation->fields.velocity + below, lead = (Real)simulation->slope_lead;
-    if (!simulation->slopes[0]) {
-        const Real *u = simulation->fields.displacement + row_start, *lower = simulation->fields.displacement + below;
-        for (int i = 1; i <= n + 1; i++) left[i] = (float)((u[i] - u[i - 1]) - lead * (v[i] - v[i - 1]));
-        for (int i = 0; i <= n + 1; i++) bottom[i] = (float)((u[i] - lower[i]) - lead * (v[i] - lower_v[i]));
-        if (!simulation->is_periodic[0]) return;
-        // Before the first step there are no copies of the other side
-        left[1] = left[n + 1] = (float)((u[1] - u[n]) - lead * (v[1] - v[n]));
-        bottom[0] = bottom[n];
-        bottom[n + 1] = bottom[1];
-        return;
-    }
     const Real *left_slopes = simulation->slopes[0] + row_start, *bottom_slopes = simulation->slopes[1] + row_start;
-    const Real *static_left = simulation->static_slopes[0] + row_start, *static_bottom = simulation->static_slopes[1] + row_start;
-    for (int i = 1; i <= n + 1; i++) left[i] = (float)(left_slopes[i] + static_left[i] - lead * (v[i] - v[i - 1]));
-    for (int i = 0; i <= n + 1; i++) bottom[i] = (float)(bottom_slopes[i] + static_bottom[i] - lead * (v[i] - lower_v[i]));
+    for (int i = 1; i <= n + 1; i++) left[i] = (float)(left_slopes[i] - lead * (v[i] - v[i - 1]));
+    for (int i = 0; i <= n + 1; i++) bottom[i] = (float)(bottom_slopes[i] - lead * (v[i] - lower_v[i]));
+    for (int i = 0; i <= n + 1 && simulation->static_slopes[0]; i++) {
+        left[i] += (float)simulation->static_slopes[0][row_start + i];
+        bottom[i] += (float)simulation->static_slopes[1][row_start + i];
+    }
     if (simulation->slope_lead != 0.0) addCurrents(simulation, simulation->charge_moments + (size_t)SHOWN_MOMENTS * simulation->charge_count, -simulation->slope_lead, row, first_column, first_column + n + 1, left - first_column, bottom - first_column);
 }
 
