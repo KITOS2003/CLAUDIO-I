@@ -4,7 +4,11 @@ struct BlockInfo { float coefficient; int mixed; };
 struct MixedCell { float neighbors[4]; float diagonal, damping, source; int condition; float corners[4]; };
 struct LayerCell { float left, right, bottom, top, wall, factor, damping, absorption_x, absorption_y, face_absorption_x, face_absorption_y, source; int condition; };
 struct LayerFlux { float left, bottom, wall; };
-struct GpuConstants { int n; float time_step, damping; int first_tile, first_stage, columns, rows, first_column, first_row, tile_shift_x, tile_shift_y; };
+struct GpuConstants { int n; float time_step, damping; int first_tile, first_stage, columns, rows, first_column, first_row, tile_shift_x, tile_shift_y, periodic; };
+struct BeamBlock { int pulse, next; float values[16][2]; }; // the cells that a beam pushes in a block
+
+static_assert(MAX_BOUNDARY_CONDITIONS == 32 && MAX_PULSES == 16);
+const int GPU_VALUES_PER_STAGE = MAX_BOUNDARY_CONDITIONS + 2 * MAX_PULSES;
 
 const int GPU_TILE_KINDS = 4; // without boundaries, with them, with simple absorbing layers and no boundaries, and with any layers and boundaries
 
@@ -18,25 +22,18 @@ struct GpuTables {
     uint32_t* tiles; // by kind. Column and row, 16 bits each
     int tile_counts[GPU_TILE_KINDS];
     int tile_count, solid_tile_count;
+    BeamBlock* beam_blocks;
+    int beam_block_count; // 0 without beams
+    int* first_beams;     // for each block, or -1
     int tile_shift_x, tile_shift_y; // cells of the first tiles that are out of the grid, so that what is left over is at both sides
 };
 
-static int blockOutside(int block, int blocks_per_side) { return block < 0 ? -1 - block : block >= blocks_per_side ? 2 * blocks_per_side - 1 - block : block; }
-
-// Takes out what the prototype doesn't have: periodic edges are closed, and there are no beams, charges nor motions
-static void gpuSimplifyScene(Scene* scene) {
-    const int closed = sceneAddBoundaryCondition(scene, {BOUNDARY_NEUMANN, 0.0, 0.0, 0.0, 0.0, "closed_edge"});
-    for (int& condition : scene->edge_conditions) {
-        const BoundaryType type = scene->boundary_conditions[condition].type;
-        if (type == BOUNDARY_PERIODIC) condition = closed;
-    }
-    int kept = 0;
-    for (int i = 0; i < scene->pulse_count; i++) if (scene->pulses[i].angular_frequency == 0.0 && !scene->pulses[i].is_charge) scene->pulses[kept++] = scene->pulses[i];
-    for (int i = kept; i < scene->pulse_count; i++) scene->pulses[i] = {};
-    scene->pulse_count = kept;
-    if (kept == 0) sceneAddPulse(scene, {-0.6, -0.7}, 0.08, 1.0);
-    for (int i = 0; i < scene->shape_count; i++) scene->shapes[i].motion = {};
+static int blockOutside(int block, int blocks_per_side, bool is_periodic) {
+    if (is_periodic) return (block + blocks_per_side) % blocks_per_side;
+    return block < 0 ? -1 - block : block >= blocks_per_side ? 2 * blocks_per_side - 1 - block : block;
 }
+
+static int gpuPeriodicEdges(const Simulation* simulation) { return (simulation->is_periodic[0] ? 1 : 0) | (simulation->is_periodic[1] ? 2 : 0); }
 
 // Column and row of the grid, starting at 1. Returns false if it has two walls that oscillate
 static bool gpuFillLayerCell(const Simulation* simulation, int column, int row, LayerCell* result) {
@@ -77,13 +74,13 @@ static bool gpuLayerBlockIsSimple(const Simulation* simulation, const LayerCell*
         const LayerCell* cell = &cells[k];
         const int column = first_column + k % 4, row = first_row + k / 4;
         if (cell->wall != 0.0f || cell->condition >= 0 || cell->factor != factor || cell->damping != (float)simulation->damping) return false;
-        if (cell->left != (column == 0 ? 0.0f : flux) || cell->right != (column == simulation->columns - 1 ? 0.0f : flux)) return false;
-        if (cell->bottom != (row == 0 ? 0.0f : flux) || cell->top != (row == simulation->rows - 1 ? 0.0f : flux)) return false;
+        if (cell->left != (column == 0 && !simulation->is_periodic[0] ? 0.0f : flux) || cell->right != (column == simulation->columns - 1 && !simulation->is_periodic[0] ? 0.0f : flux)) return false;
+        if (cell->bottom != (row == 0 && !simulation->is_periodic[1] ? 0.0f : flux) || cell->top != (row == simulation->rows - 1 && !simulation->is_periodic[1] ? 0.0f : flux)) return false;
     }
     return true;
 }
 
-// The arena needs room for 70 bytes per cell, although most of it is not touched
+// The arena needs room for 130 bytes per cell, although most of it is not touched
 // Returns false if the prototype can't do the scene
 static bool gpuBuildTables(GpuTables* tables, const Simulation* simulation, MemoryArena* arena, int tile_size, int steps_per_pass) {
     // With the layers
@@ -92,6 +89,8 @@ static bool gpuBuildTables(GpuTables* tables, const Simulation* simulation, Memo
     const size_t cell_count = (size_t)columns * rows;
     static_assert(LAYER_CELLS % 4 == 0);
     *tables = {};
+    // Nor what moves. And a tile can't have both sides of the grid
+    if (simulation->charge_count > 0 || simulation->preparation || n % 4 != 0 || n < tile_size) return false;
     tables->has_slopes = simulation->has_slope_jumps;
 
     // The equation of every cell. Cells without fluid have zeros
@@ -107,7 +106,7 @@ static bool gpuBuildTables(GpuTables* tables, const Simulation* simulation, Memo
             const int column = irregular->cell - row * simulation->stride - 1;
             const size_t cell = (size_t)(row - 1) * columns + column;
             // Next to a closed edge, a cell is a regular one whose neighbor outside is its own mirror image
-            const bool is_outside[4] = {column == 0, column == columns - 1, row == 1, row == rows};
+            const bool is_outside[4] = {column == 0 && !simulation->is_periodic[0], column == columns - 1 && !simulation->is_periodic[0], row == 1 && !simulation->is_periodic[1], row == rows && !simulation->is_periodic[1]};
             int inside_count = 0;
             float coefficient = 0.0f;
             for (int j = 0; j < 4; j++) if (!is_outside[j]) { inside_count++; coefficient = irregular->neighbor_coefficients[j]; }
@@ -176,6 +175,30 @@ static bool gpuBuildTables(GpuTables* tables, const Simulation* simulation, Memo
     tables->mixed_cells = mixed_cells;
     tables->mixed_count = mixed_count;
 
+    // Beams
+    const int block_count = blocks_x * blocks_y;
+    tables->first_beams = memoryArenaPushArrayUncleared<int>(arena, block_count);
+    for (int block = 0; block < block_count; block++) tables->first_beams[block] = -1;
+    const int beam_run_count = simulation->row_first_beam_run ? simulation->row_first_beam_run[rows + 1] : 0;
+    size_t max_beam_blocks = 0;
+    for (int i = 0; i < beam_run_count; i++) max_beam_blocks += simulation->beam_runs[i].cell_count / 4 + 2;
+    tables->beam_blocks = memoryArenaPushArrayUncleared<BeamBlock>(arena, max_beam_blocks);
+    for (int i = 0; i < beam_run_count; i++) {
+        const BeamRun* run = &simulation->beam_runs[i];
+        const int row = run->first_cell / simulation->stride - 1, run_column = run->first_cell % simulation->stride - 1;
+        for (int j = 0; j < run->cell_count; j++) {
+            const int column = run_column + j, block = row / 4 * blocks_x + column / 4;
+            int index = tables->first_beams[block];
+            while (index >= 0 && tables->beam_blocks[index].pulse != run->pulse) index = tables->beam_blocks[index].next;
+            if (index < 0) {
+                index = tables->beam_block_count++;
+                tables->beam_blocks[index] = {run->pulse, tables->first_beams[block], {}};
+                tables->first_beams[block] = index;
+            }
+            for (int k = 0; k < 2; k++) tables->beam_blocks[index].values[row % 4 * 4 + column % 4][k] += (float)simulation->beam_values[run->first_value + 2 * j + k];
+        }
+    }
+
     // Tiles without boundaries first, and then the ones with them
     const int inner = tile_size - 2 * border, tiles_x = (columns + inner - 1) / inner, tiles_y = (rows + inner - 1) / inner;
     tables->tile_shift_x = (tiles_x * inner - columns) / 8 * 4;
@@ -190,11 +213,11 @@ static bool gpuBuildTables(GpuTables* tables, const Simulation* simulation, Memo
             for (int i = 0; i < tile_size / 4; i++) {
                 for (int j = 0; j < tile_size / 4; j++) {
                     const int y = first_row + i, x = first_column + j;
-                    if (blockOutside(x, blocks_x) < 0 || blockOutside(y, blocks_y) < 0) continue; // far outside, not needed
-                    const int block = blockOutside(y, blocks_y) * blocks_x + blockOutside(x, blocks_x);
+                    if (blockOutside(x, blocks_x, simulation->is_periodic[0]) < 0 || blockOutside(y, blocks_y, simulation->is_periodic[1]) < 0) continue; // far outside, not needed
+                    const int block = blockOutside(y, blocks_y, simulation->is_periodic[1]) * blocks_x + blockOutside(x, blocks_x, simulation->is_periodic[0]);
                     const bool is_inner = i >= steps_per_pass && i < tile_size / 4 - steps_per_pass && j >= steps_per_pass && j < tile_size / 4 - steps_per_pass;
                     has_fluid = has_fluid || (is_inner && x >= 0 && y >= 0 && x < blocks_x && y < blocks_y && !is_solid[block]);
-                    has_mixed = has_mixed || tables->blocks[block].mixed >= 0;
+                    has_mixed = has_mixed || tables->blocks[block].mixed >= 0 || tables->first_beams[block] >= 0;
                     if (tables->blocks[block].mixed < -1) {
                         has_layer = true;
                         has_complex_layer = has_complex_layer || !is_simple[(-2 - tables->blocks[block].mixed) / 16];
@@ -281,8 +304,8 @@ static void gpuUnpackFields(Simulation* simulation, const BlockInfo* blocks, int
     }
 }
 
-// Of the boundary conditions, for each stage from a time
-static void gpuBoundaryValues(const Simulation* simulation, double time, double time_step, int stage_count, float* values) {
+// Of the boundary conditions and the beams, for each stage from a time
+static void gpuStageValues(const Simulation* simulation, double time, double time_step, int stage_count, float* values) {
     for (int stage = 0; stage < stage_count; stage++) {
         for (int i = 0; i < simulation->boundary_condition_count; i++) {
             const BoundaryCondition* condition = &simulation->boundary_conditions[i];
@@ -290,7 +313,18 @@ static void gpuBoundaryValues(const Simulation* simulation, double time, double 
             for (int moment = 0; moment < 3; moment++) {
                 value += STAGE_WEIGHTS[stage % 4][moment] * condition->amplitude * sin(condition->angular_frequency * (time + (stage / 4 + 0.5 * moment) * time_step) + condition->phase * M_PI / 180.0);
             }
-            values[stage * MAX_BOUNDARY_CONDITIONS + i] = (float)value;
+            values[stage * GPU_VALUES_PER_STAGE + i] = (float)value;
+        }
+        for (int i = 0; i < MAX_PULSES; i++) {
+            double cosine = 0.0, sine = 0.0;
+            for (int moment = 0; moment < 3 && simulation->beam_frequencies[i] != 0.0; moment++) {
+                const double phase = simulation->beam_frequencies[i] * (time + (stage / 4 + 0.5 * moment) * time_step);
+                const double growth = fmin(phase / (2.0 * M_PI * BEAM_START_PERIODS), 1.0), envelope = growth * growth * (3.0 - 2.0 * growth);
+                cosine += STAGE_WEIGHTS[stage % 4][moment] * envelope * cos(phase);
+                sine += STAGE_WEIGHTS[stage % 4][moment] * envelope * sin(phase);
+            }
+            values[stage * GPU_VALUES_PER_STAGE + MAX_BOUNDARY_CONDITIONS + 2 * i] = (float)cosine;
+            values[stage * GPU_VALUES_PER_STAGE + MAX_BOUNDARY_CONDITIONS + 2 * i + 1] = (float)sine;
         }
     }
 }

@@ -13,7 +13,7 @@ struct BlockInfo { float coefficient; int mixed; };
 layout(std430, binding = 2) readonly buffer Blocks { BlockInfo blocks[]; };
 layout(std430, binding = 6) buffer Amplitudes { float amplitudes[]; };
 layout(std430, binding = 7) buffer Most { uint max_amplitude; }; // the bits of a positive float have the same order as the float
-layout(push_constant) uniform P { int n; float time_step, damping; int first_tile, first_stage, columns, rows, first_column, first_row, tile_shift_x, tile_shift_y; };
+layout(push_constant) uniform P { int n; float time_step, damping; int first_tile, first_stage, columns, rows, first_column, first_row, tile_shift_x, tile_shift_y, periodic; };
 shared uint group_max;
 void main() {
     if (gl_LocalInvocationIndex == 0) group_max = 0;

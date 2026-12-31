@@ -119,6 +119,7 @@ struct Interface {
     // Of the main program, only read to know the height of the waves
     const Simulation* simulation;
     const float* averages;
+    const float* drawn_amplitudes; // of a recent frame, when the graphics card has the simulation, with a cell per vertex. Slow to read
     const float* flows; // see simulationAverageFlow
     bool has_flows; // they are only computed when something uses them
     bool flow_arrows_enabled;

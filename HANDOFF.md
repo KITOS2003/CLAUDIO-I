@@ -469,9 +469,8 @@ of `Interface`, or it stops 0.25 s after the last input. The tools don't wait, e
 
 ## Simulation in the graphics card, a prototype
 
-In `prototypes/gpu`, the program doesn't use it. `run.sh` explains how to compare it with the processor. It has closed and absorbing edges, obstacles,
-lenses, slopes that jump and walls that oscillate. Missing: periodic edges, beams, charges, motions, and computing
-there what is shown.
+In `prototypes/gpu`, the program only uses it with `--gpu-prototype`. `run.sh` explains how to compare it with the processor. It has all the
+scenes but the ones with charges or shapes that move.
 
 - Memory of this one (shared with the processor): reads 39 GB/s, writes 12, both 21.5 with two grids. One dispatch for each stage
   would be about 17 ms per step at 2048, so each group does several steps of a tile in its shared memory
@@ -496,10 +495,10 @@ At 1024 it goes from 0.75 to 1.5 times the speed of the processor with 32 bits.
 
 ### In the program
 
-`--gpu-prototype 16` or `32` (bits) uses it, only with one cell per vertex and showing the wave. With `0` the processor does it, with the
-same simplified scenes, to compare. The commands go before the drawing ones of each frame (`record_start` of the renderer), and
+`--gpu-prototype 16` or `32` (bits) uses it, only with one cell per vertex and showing the wave. With charges, motions, less than 64 cells per
+side or more cells per vertex the processor does it. Dragging, probes, averages, profile and flow move the simulation to the processor when they are
+asked for, until the next restart. The panel says it in both cases. The commands go before the drawing ones of each frame (`record_start` of the renderer), and
 `prototypes/gpu/vertices.comp` writes the amplitudes. How many steps fit in a frame comes from the times of the previous ones.
-Dragging, probes, averages and flow don't work with it.
 
 The next numbers are from before the absorbing edges, that were closed. At 2048 in full screen with vsync, 60 Hz, `obstacles`. Frames per second and percentage of the requested speed:
 
@@ -514,12 +513,15 @@ A step takes the same as alone, 1.2 and 0.9 ms. The last pass of each frame writ
 is only for the frames without steps, 3.2. The rest of the frame is 4 ms in 2D and 6 in 3D.
 
 With the absorbing edges, 3D at speed 0.3, processor against 16 bits: `obstacles` 43 fps 53% / 60 73%, `lens` 43 61% / 60 85%, `crystal` 43 59% / 60 56%,
-`brewster` 43 61% / 60 56%. With 32 bits `obstacles` has 60 37%. ms per step alone: `obstacles` 1.25 (processor 2.1, 32 bits 1.62), `crystal` 1.63 (2.2, 2.12).
+`brewster` 43 61% / 60 56%. `laser` 41 57% / 60 56%, `focus` 43 58% / 60 56%, `beats` 43 53% / 60 73%, `periodic` 45 79% / 60 100%.
+With 32 bits `obstacles` has 60 37%. ms per step alone: `obstacles` 1.25 (processor 2.1, 32 bits 1.62), `crystal` 1.63 (2.2, 2.12).
 
 - The 12 cells of a layer are 3 blocks, so the grid of the shaders has the layers too, and the values that they add to the fluxes are in other buffers
 - The tiles with layers of a single medium without walls have their own shader (`LAYERS` 1). The general one (2) takes all the registers and is 3 or 4 times slower
 - Nothing comes from the end of a layer, and next to a layer the cells of a closed edge don't use mirror images: those would need the ones of the layer
 - The tiles are centered, or with 16 bits the ones that touch the edges are 255 instead of 172
+- The cells that a beam pushes are in a list for each block, that only the shaders with boundaries read
+- With periodic edges the border of a tile is read from the other side, so the grid has to be bigger than a tile
 - `RADV_DEBUG=shaderstats,nocache` shows registers and instructions of each shader
 
 **The buffers have to be in the memory of the graphics device**, 1 GB here that is shared with the browser and the rest. When they don't fit

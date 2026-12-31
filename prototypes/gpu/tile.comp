@@ -31,8 +31,15 @@ struct MixedCell {
 layout(std430, binding = 2) readonly buffer Blocks { BlockInfo blocks[]; };
 layout(std430, binding = 3) readonly buffer MixedCells { MixedCell mixed_cells[]; };
 layout(std430, binding = 4) readonly buffer Tiles { uint tiles[]; };              // column and row, 16 bits each
-layout(std430, binding = 5) readonly buffer Values { float boundary_values[]; }; // for each stage of the command buffer and condition
-const int MAX_CONDITIONS = 32;
+layout(std430, binding = 5) readonly buffer Values { float stage_values[]; }; // for each stage of the command buffer: boundary conditions, and cosine and sine of each beam
+const int MAX_CONDITIONS = 32, VALUES_PER_STAGE = 64;
+#if MIXED
+// Beams that push the cells of a block, only in the tiles of this shader
+layout(constant_id = 2) const bool HAS_BEAMS = false;
+struct BeamBlock { int pulse, next; vec2 values[16]; }; // that multiply the cosine and the sine
+layout(std430, binding = 11) readonly buffer BeamBlocks { BeamBlock beam_blocks[]; };
+layout(std430, binding = 12) readonly buffer FirstBeams { int first_beams[]; }; // for each block, or -1
+#endif
 // With VERTICES it can also write what is drawn, like vertices.comp but without reading the fields again
 #if VERTICES
 layout(constant_id = 1) const bool WRITES_VERTICES = false;
@@ -55,7 +62,7 @@ layout(std430, binding = 10) writeonly buffer LayersOut { LayerFlux result_fluxe
 shared float shared_left[T / 4 * T], shared_bottom[T / 4 * T]; // of the first column and the first row of each block
 #endif
 // The grid has the layers, the domain is n x n cells from first_column and first_row
-layout(push_constant) uniform P { int n; float time_step, damping; int first_tile, first_stage, columns, rows, first_column, first_row, tile_shift_x, tile_shift_y; };
+layout(push_constant) uniform P { int n; float time_step, damping; int first_tile, first_stage, columns, rows, first_column, first_row, tile_shift_x, tile_shift_y, periodic; }; // periodic: 1 along x, 2 along y
 shared float s[T * T];
 #define EACH(k) [[unroll]] for (int k = 0; k < 16; k++)
 int at(ivec2 block, int k) {
@@ -69,13 +76,22 @@ void main() {
     const ivec2 own = ivec2(gl_LocalInvocationID.xy), tile = ivec2(tiles[first_tile + gl_WorkGroupID.x] & 0xffffu, tiles[first_tile + gl_WorkGroupID.x] >> 16), base = tile * I - ivec2(tile_shift_x, tile_shift_y) - H + own * 4;
     float u[16], v[16], su[16], sv[16], coefficient;
     int mixed, flip;
-    {   // closed edges are mirrors
+#if MIXED
+    int first_beam;
+#endif
+    {   // closed edges are mirrors, and periodic ones continue in the other side
         const bvec2 flips = bvec2(base.x < 0 || base.x >= columns, base.y < 0 || base.y >= rows);
-        const ivec2 mirrored = ivec2(base.x < 0 ? -4 - base.x : base.x >= columns ? 2 * columns - 4 - base.x : base.x, base.y < 0 ? -4 - base.y : base.y >= rows ? 2 * rows - 4 - base.y : base.y) / 4;
-        flip = (flips.x ? 3 : 0) | (flips.y ? 12 : 0);
+        ivec2 mirrored = ivec2(base.x < 0 ? -4 - base.x : base.x >= columns ? 2 * columns - 4 - base.x : base.x, base.y < 0 ? -4 - base.y : base.y >= rows ? 2 * rows - 4 - base.y : base.y) / 4;
+        const bool wraps_x = flips.x && (periodic & 1) != 0, wraps_y = flips.y && (periodic & 2) != 0;
+        if (wraps_x) mirrored.x = (base.x < 0 ? base.x + columns : base.x - columns) / 4;
+        if (wraps_y) mirrored.y = (base.y < 0 ? base.y + rows : base.y - rows) / 4;
+        flip = (flips.x && !wraps_x ? 3 : 0) | (flips.y && !wraps_y ? 12 : 0);
         const BlockInfo info = blocks[mirrored.y * (columns / 4) + mirrored.x];
         coefficient = info.coefficient;
         mixed = info.mixed;
+#if MIXED
+        first_beam = HAS_BEAMS ? first_beams[mirrored.y * (columns / 4) + mirrored.x] : -1;
+#endif
 #if FORMAT == 2
         const int b = mirrored.y * (columns / 4) + mirrored.x;
         const vec2 scale = start[b].scale;
@@ -148,7 +164,7 @@ void main() {
                 if ((flip & 3) != 0) neighbors = neighbors.yxzw;
                 if ((flip & 12) != 0) neighbors = neighbors.xywz;
                 a[k] = dot(neighbors, vec4(l, r, d, t)) - CELL.diagonal * u[k] - CELL.damping * v[k];
-                if (CELL.condition >= 0) a[k] += CELL.source * boundary_values[(first_stage + stage) * MAX_CONDITIONS + CELL.condition];
+                if (CELL.condition >= 0) a[k] += CELL.source * stage_values[(first_stage + stage) * VALUES_PER_STAGE + CELL.condition];
 #if SLOPES
                 vec4 corners = CELL.corners;
                 if ((flip & 3) != 0) corners = corners.yxwz;
@@ -165,14 +181,14 @@ void main() {
                 const float ax = LAYER.absorption_x, ay = LAYER.absorption_y, fx = LAYER.face_absorption_x, fy = LAYER.face_absorption_y;
                 const float left_flux = LAYER.left * (u[k] - l), right_flux = LAYER.right * (r - u[k]), bottom_flux = LAYER.bottom * (u[k] - d), top_flux = LAYER.top * (t - u[k]);
                 float wall_flux = LAYER.wall * u[k];
-                if (LAYER.condition >= 0) wall_flux -= LAYER.source * boundary_values[(first_stage + stage) * MAX_CONDITIONS + LAYER.condition];
+                if (LAYER.condition >= 0) wall_flux -= LAYER.source * stage_values[(first_stage + stage) * VALUES_PER_STAGE + LAYER.condition];
                 #define FACTOR LAYER.factor
                 #define DAMPING LAYER.damping
 #else
                 const float ax = absorption_x[x], ay = absorption_y[y], fx = face_absorption_x[x], fy = face_absorption_y[y];
                 // Nothing goes through the end
-                const float left_flux = x == 0 && base.x == 0 ? 0.0 : flux * (u[k] - l), right_flux = x == 3 && base.x + 4 == columns ? 0.0 : flux * (r - u[k]);
-                const float bottom_flux = y == 0 && base.y == 0 ? 0.0 : flux * (u[k] - d), top_flux = y == 3 && base.y + 4 == rows ? 0.0 : flux * (t - u[k]);
+                const float left_flux = x == 0 && base.x == 0 && (periodic & 1) == 0 ? 0.0 : flux * (u[k] - l), right_flux = x == 3 && base.x + 4 == columns && (periodic & 1) == 0 ? 0.0 : flux * (r - u[k]);
+                const float bottom_flux = y == 0 && base.y == 0 && (periodic & 2) == 0 ? 0.0 : flux * (u[k] - d), top_flux = y == 3 && base.y + 4 == rows && (periodic & 2) == 0 ? 0.0 : flux * (t - u[k]);
                 #define FACTOR factor
                 #define DAMPING damping
 #endif
@@ -190,6 +206,13 @@ void main() {
             }
 #endif
         }
+#if MIXED
+        for (int b = first_beam; HAS_BEAMS && b >= 0; b = beam_blocks[b].next) {
+            const int i = (first_stage + stage) * VALUES_PER_STAGE + MAX_CONDITIONS + 2 * beam_blocks[b].pulse;
+            const vec2 factors = vec2(stage_values[i], stage_values[i + 1]);
+            EACH(k) a[k] += dot(beam_blocks[b].values[k ^ flip], factors);
+        }
+#endif
         EACH(k) { u[k] = su[k] + h * v[k]; v[k] = sv[k] + h * a[k]; }
         memoryBarrierShared(); barrier();
     }

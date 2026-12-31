@@ -1,7 +1,6 @@
 // Prototype of the time steps in the graphics card, compared with the processor. See run.sh for the arguments.
 //
-// It has closed and absorbing edges, obstacles, lenses and oscillating walls. What it doesn't have is taken out of the scenes:
-// periodic edges are closed, and there are no beams, charges nor motions.
+// It has everything but charges and shapes that move.
 #include <vulkan/vulkan.h>
 
 #include "base.cpp"
@@ -18,7 +17,7 @@
 struct Buffer { VkBuffer buffer; void* data; };
 
 static const int MAX_PASSES = 200; // in each command buffer
-static const int BINDINGS = 11;
+static const int BINDINGS = 13;
 
 static VkDevice device;
 static VkQueue queue;
@@ -113,7 +112,7 @@ static Buffer createBuffer(size_t size) {
     return result;
 }
 
-static VkPipeline createPipeline(const char* path) {
+static VkPipeline createPipeline(const char* path, bool has_beams) {
     static uint32_t code[1 << 20];
     FILE* file = fopen(path, "rb");
     if (!file) fatalError("%s is missing", path);
@@ -125,6 +124,10 @@ static VkPipeline createPipeline(const char* path) {
     info.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
     info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     info.stage.pName = "main";
+    const VkBool32 constant = has_beams;
+    const VkSpecializationMapEntry entry = {2, 0, 4};
+    const VkSpecializationInfo specialization = {1, &entry, 4, &constant};
+    info.stage.pSpecializationInfo = &specialization;
     info.layout = pipeline_layout;
     check(vkCreateShaderModule(device, &module_info, nullptr, &info.stage.module), "vkCreateShaderModule");
     VkPipeline pipeline;
@@ -141,7 +144,7 @@ int main(int argument_count, char** arguments) {
     if (n % 4 != 0 || compared_steps % 12 != 0) fatalError("cells must be multiple of 4, and steps of 12");
 
     const size_t scratch_size = simulationScratchSize(n);
-    MemoryArena arena = memoryArenaCreateFromSystem(simulationArenaSize(n, 16) + scratch_size + (size_t)(n + 24) * (n + 24) * (32 + sizeof(MixedCell)) + (100 << 20));
+    MemoryArena arena = memoryArenaCreateFromSystem(simulationArenaSize(n, 16) + scratch_size + (size_t)(n + 24) * (n + 24) * (82 + sizeof(MixedCell)) + (100 << 20));
     MemoryArena scratch = memoryArenaSplit(&arena, scratch_size);
     static ThreadPool pool;
     threadPoolInitialize(&pool, &arena, 16);
@@ -150,7 +153,6 @@ int main(int argument_count, char** arguments) {
     static Simulation simulation;
     char error[256];
     if (!sceneFileLoad(&scene, scene_path, &scratch, error, sizeof(error))) fatalError("%s", error);
-    gpuSimplifyScene(&scene);
     if (!simulationInitialize(&simulation, &arena, &scratch, &pool, 8, &scene, n, 16, error, sizeof(error))) fatalError("%s", error);
     GpuTables tables;
     if (!gpuBuildTables(&tables, &simulation, &arena, tile_size, steps_per_pass)) fatalError("the prototype can't do this scene");
@@ -164,11 +166,14 @@ int main(int argument_count, char** arguments) {
     for (int i = 0; i < tables.mixed_count; i++) memcpy((uint8_t*)mixed.data + i * mixed_size, &tables.mixed_cells[i], mixed_size);
     Buffer tiles = createBuffer((size_t)tables.tile_count * 4);
     memcpy(tiles.data, tables.tiles, (size_t)tables.tile_count * 4);
-    Buffer fields[2], values = createBuffer((size_t)MAX_PASSES * 4 * steps_per_pass * MAX_BOUNDARY_CONDITIONS * sizeof(float));
+    Buffer fields[2], values = createBuffer((size_t)MAX_PASSES * 4 * steps_per_pass * GPU_VALUES_PER_STAGE * sizeof(float));
     for (Buffer& field : fields) field = createBuffer(gpuFieldsSize(&simulation, format));
     Buffer layer_cells = createBuffer(tables.layer_cell_count * sizeof(LayerCell)), layer_fluxes[2];
     memcpy(layer_cells.data, tables.layer_cells, tables.layer_cell_count * sizeof(LayerCell));
     for (Buffer& fluxes : layer_fluxes) fluxes = createBuffer(tables.layer_cell_count * sizeof(LayerFlux));
+    Buffer beam_blocks = createBuffer(tables.beam_block_count * sizeof(BeamBlock)), first_beams = createBuffer((size_t)(simulation.columns / 4) * (simulation.rows / 4) * sizeof(int));
+    memcpy(beam_blocks.data, tables.beam_blocks, tables.beam_block_count * sizeof(BeamBlock));
+    memcpy(first_beams.data, tables.first_beams, (size_t)(simulation.columns / 4) * (simulation.rows / 4) * sizeof(int));
     VkDescriptorSet sets[2];
     {
         VkDescriptorPoolSize pool_size = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 * BINDINGS};
@@ -183,7 +188,7 @@ int main(int argument_count, char** arguments) {
         check(vkAllocateDescriptorSets(device, &info, sets), "vkAllocateDescriptorSets");
         for (int i = 0; i < 2; i++) {
             const VkBuffer buffers[BINDINGS] = {fields[i].buffer, fields[1 - i].buffer, blocks.buffer, mixed.buffer, tiles.buffer, values.buffer,
-                values.buffer, values.buffer /* these two are only used by the program */, layer_cells.buffer, layer_fluxes[i].buffer, layer_fluxes[1 - i].buffer};
+                values.buffer, values.buffer /* these two are only used by the program */, layer_cells.buffer, layer_fluxes[i].buffer, layer_fluxes[1 - i].buffer, beam_blocks.buffer, first_beams.buffer};
             for (int j = 0; j < BINDINGS; j++) {
                 VkDescriptorBufferInfo buffer_info = {buffers[j], 0, VK_WHOLE_SIZE};
                 VkWriteDescriptorSet write = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, sets[i], (uint32_t)j, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &buffer_info, nullptr};
@@ -195,7 +200,7 @@ int main(int argument_count, char** arguments) {
     for (int kind = 0; kind < GPU_TILE_KINDS; kind++) {
         char path[128];
         snprintf(path, sizeof(path), "build/gpu_prototype/tile_%d_%d_%d_%d_%d_%d_%d.spv", tile_size, steps_per_pass, format, kind == 1 || kind == 3, (kind == 1 || kind == 3) && has_slopes, (kind == 1 || kind == 3) && loads_once, kind < 2 ? 0 : kind - 1);
-        pipelines[kind] = createPipeline(path);
+        pipelines[kind] = createPipeline(path, tables.beam_block_count > 0);
     }
 
     gpuPackFields(&simulation, tables.blocks, format, fields[0].data, (LayerFlux*)layer_fluxes[0].data);
@@ -204,7 +209,7 @@ int main(int argument_count, char** arguments) {
     double time = 0.0;
     int current = 0;
     auto run = [&](int pass_count) { // returns the milliseconds
-        gpuBoundaryValues(&simulation, time, time_step, pass_count * 4 * steps_per_pass, (float*)values.data);
+        gpuStageValues(&simulation, time, time_step, pass_count * 4 * steps_per_pass, (float*)values.data);
         time += pass_count * steps_per_pass * time_step;
         VkCommandBufferBeginInfo begin_info = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         check(vkBeginCommandBuffer(commands, &begin_info), "vkBeginCommandBuffer");
@@ -215,7 +220,7 @@ int main(int argument_count, char** arguments) {
             int first_tile = 0;
             for (int kind = 0; kind < GPU_TILE_KINDS; first_tile += tile_counts[kind++]) {
                 if (tile_counts[kind] == 0) continue;
-                const GpuConstants constants = {n, (float)time_step, (float)simulation.damping, first_tile, pass * 4 * steps_per_pass, simulation.columns, simulation.rows, simulation.first_column, simulation.first_row, tables.tile_shift_x, tables.tile_shift_y};
+                const GpuConstants constants = {n, (float)time_step, (float)simulation.damping, first_tile, pass * 4 * steps_per_pass, simulation.columns, simulation.rows, simulation.first_column, simulation.first_row, tables.tile_shift_x, tables.tile_shift_y, gpuPeriodicEdges(&simulation)};
                 vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines[kind]);
                 vkCmdPushConstants(commands, pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(constants), &constants);
                 vkCmdDispatch(commands, (uint32_t)tile_counts[kind], 1, 1);

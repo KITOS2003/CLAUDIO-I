@@ -405,6 +405,10 @@ static float shownValue(const Interface* interface, Quantity quantity, double x,
     const int column = (int)((x + 1.0) * 0.5 * simulation->cells_per_side), row = (int)((y + 1.0) * 0.5 * simulation->cells_per_side);
     const int cell = simulationCell(simulation, column, row);
     if (!simulation->has_fluid[cell] || simulation->center_is_solid[cell]) return NAN;
+    if (quantity == QUANTITY_WAVE && interface->drawn_amplitudes) {
+        const float amplitude = interface->drawn_amplitudes[(size_t)row * simulation->cells_per_side + column];
+        return amplitude < SOLID_AMPLITUDE ? amplitude : NAN;
+    }
     if (quantity == QUANTITY_WAVE) return (float)simulation->fields.displacement[cell];
     const int vertices_per_side = (int)interface->settings.grid_size;
     const int vertex_column = (int)((x + 1.0) * 0.5 * vertices_per_side), vertex_row = (int)((y + 1.0) * 0.5 * vertices_per_side);

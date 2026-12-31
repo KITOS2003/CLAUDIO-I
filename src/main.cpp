@@ -45,7 +45,7 @@ int main(int argument_count, char** arguments) {
     bool pins_threads = true;
     bool starts_in_3d = false, starts_editing = false, ambient_occlusion_enabled = true;
     const char* scene_name = "obstacles";
-    int gpu_bits = -1; // of the prototype. With 0 only the scenes are simplified, to compare
+    int gpu_bits = 0; // of the prototype of the simulation in the graphics card, without it 0
 
     for (int i = 1; i < argument_count; i++) {
         if (strcmp(arguments[i], "--3d") == 0) {
@@ -194,12 +194,26 @@ int main(int argument_count, char** arguments) {
         double elapsed = fmin(current_time - previous_time, 0.1); // avoid jumps after a stall
         previous_time = current_time;
         if (interface->is_recording) elapsed = 1.0 / 60.0; // the images can take longer to be saved
+        interface->drawn_amplitudes = gpu->has_started ? renderer->frames[renderer->frame_index].amplitudes : nullptr;
         interfaceUpdate(interface, &scratch, window);
         pool->pins_threads = interface->pins_threads;
         if (interface->has_input) last_change_time = current_time;
 
+        // The prototype in the graphics card only shows the waves
+        const bool needs_processor = interface->dragged_shape >= 0 || interface->quantity != QUANTITY_WAVE || interface->probe_count > 0 || interface->has_profile || interface->flow_arrows_enabled;
+        const bool is_slow = gpuSimulationIsSlow(gpu);
+        if (gpu->has_started && !interface->should_restart && (needs_processor || is_slow)) {
+            gpuSimulationMoveToProcessor(gpu, simulation);
+            status->notice = is_slow ? "The graphics card was slower than the processor, that continues until the next restart. If its memory is full, closing other programs can help."
+                : "The processor continues until the next restart, the graphics card can only show the waves.";
+            outdated_frame_count = MAX_FRAMES_IN_FLIGHT;
+            interface->should_restart_average = true;
+            previous_time = last_change_time = glfwGetTime();
+            elapsed = 0.0;
+        }
+
         // What is dragged. The first time the simulation has to be prepared for it
-        if (interface->dragged_shape >= 0 && status->is_valid && !interface->should_restart && !gpu->has_started) {
+        if (interface->dragged_shape >= 0 && status->is_valid && !interface->should_restart) {
             const Scene* scene = &interface->history[interface->history_position];
             if (!simulationIsMovable(simulation, interface->dragged_shape)) {
                 status->is_valid = simulationMakeMovable(simulation, &arena, simulation_arena_start, &scratch, simulation_scratch_start, pool, interface->thread_count, scene, (uint64_t)1 << interface->dragged_shape, status->error, sizeof(status->error));
@@ -213,14 +227,6 @@ int main(int argument_count, char** arguments) {
             if (status->is_valid) simulationDragShape(simulation, interface->dragged_shape, interface->dragged_shift);
         } else if (interface->dragged_shape < 0 && status->is_valid) {
             simulationReleaseShapes(simulation);
-        }
-
-        if (gpuSimulationIsSlow(gpu)) {
-            gpuSimulationMoveToProcessor(gpu, simulation);
-            status->notice = "The graphics card was slower than the processor, that continues until the next restart. If its memory is full, closing other programs can help.";
-            outdated_frame_count = MAX_FRAMES_IN_FLIGHT;
-            previous_time = last_change_time = glfwGetTime();
-            elapsed = 0.0;
         }
 
         // A scene with errors leaves the previous simulation as it was
@@ -237,18 +243,14 @@ int main(int argument_count, char** arguments) {
                 arena.used = simulation_arena_start;
                 scratch.used = simulation_scratch_start; // the previous one may still have a part of it, if something moved
                 status->cells_per_side = (int)interface->settings.grid_size * interface->cells_per_vertex;
-                static Scene simplified_scene;
-                if (gpu_bits >= 0) {
-                    simplified_scene = *scene;
-                    gpuSimplifyScene(&simplified_scene);
-                    scene = &simplified_scene;
-                }
                 gpuSimulationStop(gpu); // it reads the simulation
                 status->is_valid = simulationInitialize(simulation, &arena, &scratch, pool, interface->thread_count, scene, status->cells_per_side, max_thread_count, status->error, sizeof(status->error));
                 status->time_step = simulation->time_step;
                 status->speed_ratio = 1.0;
-                if (gpu_bits > 0 && status->is_valid) gpuSimulationStart(gpu, simulation, pool, interface->thread_count, (int)interface->settings.grid_size);
                 status->notice = nullptr;
+                if (gpu_bits > 0 && status->is_valid && !needs_processor && !gpuSimulationStart(gpu, simulation, pool, interface->thread_count, (int)interface->settings.grid_size)) {
+                    status->notice = "The processor does this one: the graphics card can't have charges, shapes that move, less than 64 cells per side, nor more than one per vertex.";
+                }
                 boundary_vertex_count = last_movement_count = 0;
                 boundary_is_outdated = true;
             }
@@ -288,7 +290,6 @@ int main(int argument_count, char** arguments) {
         }
         interface->should_step = false;
         status->time = !status->is_valid ? 0.0 : gpu->has_started ? gpu->time : simulation->time;
-        if (gpu->has_started) interface->quantity = QUANTITY_WAVE;
 
         if (interface->quantity != last_quantity) {
             const bool had_averages = last_quantity == QUANTITY_AVERAGE_AMPLITUDE || last_quantity == QUANTITY_INTENSITY;
