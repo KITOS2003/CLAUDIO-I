@@ -184,6 +184,21 @@ is for later, and the version for the processor stays. See Speed.
    roughly 40%. The shaders can already do passes of 1 step. To measure before: a step alone takes more than half of a
    pass of 2, so the third one may not fit in the frame. The main loop also rounds `wanted_steps` to whole passes, and
    `gpuSimulationIsSlow` uses the same count to decide if it goes to the processor
+5. **Beams in the graphics card. For later, the user has seen that `crystal` is very slow there and that `grating` is no faster than the
+   processor.** ms per step at 2048 with 16 bits, alone, with the beam and with a pulse instead of it:
+
+   | | with | without | processor, with |
+   |---|---|---|---|
+   | crystal | 2.45 | 1.65 | 2.73 |
+   | focus | 1.58 | 1.20 | 2.32 |
+   | grating | 1.57 | 1.34 | 2.24 |
+   | laser | 1.38 | 1.29 | 2.27 |
+
+   - The cost grows with the area of the source: in `crystal` it covers 684 of the plain tiles, with 14 MB of values. The beam explains most of it there
+   - In `grating` the rounding of TODO 4 probably matters more: in the program about 4.9 steps fit in a frame and it does 4. Do that one first
+   - Already tried without gain: a shader only for tiles with beams (4% in `crystal`), and also reading the values once per pass
+   - Not tried: values with 16 bits and a scale for each block (half of the memory), a smaller source when the fields have 16 bits
+     (`max_exponent` in `src/simulation.cpp` goes down to 1.5e-8 of the center), or computing the values in the shader instead of reading them
 
 ## Now: polishing the editor and the usability at 1024
 
