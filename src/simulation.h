@@ -191,6 +191,10 @@ struct Simulation {
     size_t charge_value_count; // numbers that each thread needs in charge_values
     Real* charge_values;       // see advanceTask
     struct ChargeMoment* charge_moments; // CHARGE_MOMENTS of each charge, for each thread
+    // Prototype, null if it is not used: the integral of P in time, multiplied by the size of a cell, across the left and
+    // the lower face of each cell. In each row, the cells from start to end have some. The end is 0 without them
+    Real* trail[2];
+    int *trail_row_starts, *trail_row_ends;
     BoundarySource* sources;
     int source_count;
     BoundaryPoint* boundary_points; // sorted by cell
@@ -246,6 +250,10 @@ const int MAX_CELLS_PER_SIDE = 8192;
 // For the four stages of the step that starts at a time: the values of the boundary conditions, and what multiplies the two
 // values that each beam has in a cell. Only of the pulses that are beams
 void simulationStageValues(const Simulation* simulation, double time, double time_step, double boundary_values[4][MAX_BOUNDARY_CONDITIONS], Real beam_factors[4][MAX_PULSES][2]);
+
+size_t simulationTrailSize(const Simulation* simulation);
+void simulationUseTrail(Simulation* simulation, MemoryArena* arena); // after simulationInitialize
+void simulationFoldTrail(Simulation* simulation, double max_displacement); // from time to time, see simulation.cpp
 
 // Upper bound of what simulationInitialize needs from each arena.
 size_t simulationArenaSize(int cells_per_side, int max_thread_count);
