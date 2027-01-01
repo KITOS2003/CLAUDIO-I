@@ -2645,6 +2645,28 @@ int main() {
             check(last_force < 0.05 * first_force && simulation->charges[0].presence == 0.0 && simulation->faded_charge_count == 0, "a charge that has left goes on pushing");
         }
 
+        // When a charge goes away nothing stays where it was. What is inside of each square between four centers of cells, from the field in its sides
+        {
+            arena.used = charges_start;
+            emptyScene(scene, {BOUNDARY_ABSORBING});
+            Motion motion = {{0.4, 0.0}};
+            motion.free_mass = 1e6;
+            const double radius = 0.05, charge = 0.5;
+            sceneAddCharge(scene, {-0.4, 0.1}, radius, charge, motion);
+            if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, 128, core_count, error, sizeof(error))) fatalError("%s", error);
+            while (simulation->time < 2.0) simulationAdvance(simulation, pool, core_count, simulation->time_step, 1000, 0.0);
+            double left_there = 0.0;
+            for (int cell = 0; cell < 128 * 128; cell++) {
+                const double x = -1.0 + (cell % 128) * simulation->cell_size, y = -1.0 + (cell / 128) * simulation->cell_size;
+                if (hypot(x + 0.4, y - 0.1) > 5.0 * radius) continue;
+                const int i = simulationCell(simulation, cell % 128, cell / 128);
+                const double flux = (double)simulation->slopes[1][i] - (double)simulation->slopes[1][i - 1] - (double)simulation->slopes[0][i] + (double)simulation->slopes[0][i - simulation->stride];
+                left_there += fabs(flux) * sqrt(simulation->regular_coefficient) * simulation->cell_size / charge;
+            }
+            printf("a charge that goes away leaves %.1e of it\n", left_there);
+            check(left_there < 1e-3, "a charge leaves something where it starts");
+        }
+
         // The time between two pushes depends on the density where they are, and not on how many there are far away. It follows them when they get closer
         {
             int intervals[3], last_interval = 0;

@@ -30,7 +30,7 @@ static const double BEAM_START_PERIODS = 3.0; // it grows during this time. A su
 static const int BEAM_VALUES_PER_CELL = 4; // of the grid, for all the beams. One that covered all of it would need 2
 static const int CELLS_PER_BEAM_RUN = 4;
 
-static const double CHARGE_REACH = 4.5;     // in radii. There it is 2e-9 of the center
+static const double CHARGE_REACH = 3.5;     // in radii. There it is 5e-6 of the center. Measured: it changes the paths as much as the rounding of floats
 static const int CHARGE_VALUES_PER_SIDE = 160, CHARGE_EXTRA_VALUES = 32; // for each cell of a side, and for each charge, at each instant
 static const double CHARGE_FADE_DISTANCE = 0.25; // from the absorbing edges, see chargePresence
 static const int MAX_WEIGHT_PLACES = 1024; // see ChargeWeights
@@ -1312,7 +1312,7 @@ struct StaticFieldTask {
     double *wall_diagonals, *wall_solutions, *wall_residuals, *wall_directions, *wall_products;
     char* cleared_memory;
     size_t cleared_size;
-    double* column_values; // 7 arrays for each thread, see addPeriodicField
+    double* column_values; // 10 arrays for each thread, see addPeriodicField
     double tolerance;
     int iteration_count;
 };
@@ -1342,7 +1342,7 @@ struct PeriodicColumns {
 // sin a cos a / (4 (sinh^2 b + sin^2 a)), and across it the same with sinh b cosh b. With both edges, some rows. What depends on the column is already calculated
 static void addPeriodicField(const StillCharge* charge, const bool is_periodic[2], int component, const PeriodicColumns* columns, double y, int count, double scale, double* __restrict sums, Real* __restrict values) {
     const bool is_along_x = is_periodic[0], is_along = component == (is_along_x ? 0 : 1);
-    const int image_count = is_periodic[0] && is_periodic[1] ? 5 : 0;
+    const int image_count = !is_periodic[0] || !is_periodic[1] ? 0 : USES_DOUBLE ? 5 : 3; // what the rest add is under 1e-15 or 1e-9
     const double distance_y = periodicDistance(y - charge->position.y, is_periodic[1]), square_radius = charge->radius * charge->radius;
     const double *__restrict distances = columns->distances, *__restrict sines = columns->sines, *__restrict cosines = columns->cosines;
     const double across_all = image_count > 0 && !is_along ? -0.25 * distance_y : 0.0;
@@ -1405,17 +1405,21 @@ static void staticFieldTask(ThreadPool* pool, int thread_index, int thread_count
     threadPoolBarrier(pool);
     const bool is_periodic = simulation->is_periodic[0] || simulation->is_periodic[1];
     int first_row, last_row;
+    // The current of a charge moves what is inside of each square between four centers of cells. For the field to have the same, and not leave
+    // the difference where the charge starts, it is the average in each side of the squares: with the two points of Gauss
+    const double side_points[2] = {-0.5 * simulation->cell_size / sqrt(3.0), 0.5 * simulation->cell_size / sqrt(3.0)};
     while (threadPoolNextItems(&task->next_row, n + 2, 16, &first_row, &last_row)) {
         for (int i = 0; i < task->charge_count && is_periodic; i++) {
             const StillCharge* charge = &task->charges[i];
             const double scale = 1.0 / sqrt(simulation->regular_coefficient), half = 0.5 * simulation->cell_size; // the size of a cell by 1 / c
-            double* const values = task->column_values + 7 * stride * thread_index;
-            const PeriodicColumns faces = {values, values + stride, values + 2 * stride}, centers = {values + 3 * stride, values + 4 * stride, values + 5 * stride};
+            double* const values = task->column_values + 10 * stride * thread_index;
+            PeriodicColumns columns_there[3]; // the two points of the lower sides of the squares, and the centers of the cells
+            for (int k = 0; k < 3; k++) columns_there[k] = {values + 3 * k * stride, values + (3 * k + 1) * stride, values + (3 * k + 2) * stride};
             for (int column = 0; column <= n + 1; column++) {
                 const double x = -1.0 + (column - 0.5) * simulation->cell_size;
-                for (int k = 0; k < 2; k++) {
-                    const PeriodicColumns* columns = k == 0 ? &faces : &centers;
-                    const double distance = periodicDistance((k == 0 ? x - half : x) - charge->position.x, simulation->is_periodic[0]), angle = 0.5 * M_PI * distance;
+                for (int k = 0; k < 3; k++) {
+                    const PeriodicColumns* columns = &columns_there[k];
+                    const double distance = periodicDistance((k < 2 ? x - half + side_points[k] : x) - charge->position.x, simulation->is_periodic[0]), angle = 0.5 * M_PI * distance;
                     columns->distances[column] = distance;
                     columns->sines[column] = simulation->is_periodic[0] ? sin(angle) : sinh(angle);
                     columns->cosines[column] = simulation->is_periodic[0] ? cos(angle) : cosh(angle);
@@ -1423,8 +1427,10 @@ static void staticFieldTask(ThreadPool* pool, int thread_index, int thread_count
             }
             for (int row = first_row; row < last_row; row++) {
                 const double y = -1.0 + (row - 0.5) * simulation->cell_size;
-                addPeriodicField(charge, simulation->is_periodic, 1, &faces, y, n + 2, -scale, values + 6 * stride, task->slopes[0] + row * stride);
-                addPeriodicField(charge, simulation->is_periodic, 0, &centers, y - half, n + 2, scale, values + 6 * stride, task->slopes[1] + row * stride);
+                for (int k = 0; k < 2; k++) {
+                    addPeriodicField(charge, simulation->is_periodic, 1, &columns_there[k], y, n + 2, -0.5 * scale, values + 9 * stride, task->slopes[0] + row * stride);
+                    addPeriodicField(charge, simulation->is_periodic, 0, &columns_there[2], y - half + side_points[k], n + 2, 0.5 * scale, values + 9 * stride, task->slopes[1] + row * stride);
+                }
             }
         }
         for (int row = first_row; row < last_row && !is_periodic; row++) {
@@ -1437,20 +1443,23 @@ static void staticFieldTask(ThreadPool* pool, int thread_index, int thread_count
                 // Far from it all the charge is as in its center
                 const int first = (int)fmin(fmax((charge->position.x - reach + 1.0) / simulation->cell_size, 0.0), n + 2.0);
                 const int last = fabs(dy) > reach ? first - 1 : (int)fmin(fmax((charge->position.x + reach + 1.0) / simulation->cell_size + 1.0, -1.0), n + 1.0);
-                const double factor = scale * charge->charge / (2.0 * M_PI), start_x = -1.0 - 0.5 * simulation->cell_size - charge->position.x, low = dy - half;
+                const double factor = 0.5 * scale * charge->charge / (2.0 * M_PI), start_x = -1.0 - 0.5 * simulation->cell_size - charge->position.x, low = dy - half;
                 for (int part = 0; part < 2; part++) {
                     const int start = part == 0 ? 0 : last + 1 > first ? last + 1 : first, end = part == 0 ? first : n + 2;
                     #pragma GCC ivdep
                     for (int column = start; column < end; column++) {
-                        const double x = start_x + column * simulation->cell_size, face_x = x - half;
-                        left[column] -= (Real)(factor * dy / (face_x * face_x + dy * dy));
-                        bottom[column] += (Real)(factor * x / (x * x + low * low));
+                        const double x = start_x + column * simulation->cell_size, square = x * x;
+                        const double first_x = x - half + side_points[0], second_x = x - half + side_points[1], first_y = low + side_points[0], second_y = low + side_points[1];
+                        left[column] -= (Real)(factor * dy * (1.0 / (first_x * first_x + dy * dy) + 1.0 / (second_x * second_x + dy * dy)));
+                        bottom[column] += (Real)(factor * x * (1.0 / (square + first_y * first_y) + 1.0 / (square + second_y * second_y)));
                     }
                 }
                 for (int column = first; column <= last; column++) {
                     const double x = -1.0 + (column - 0.5) * simulation->cell_size;
-                    left[column] -= (Real)(scale * stillChargeField(charge, x - half, y).y);
-                    bottom[column] += (Real)(scale * stillChargeField(charge, x, y - half).x);
+                    for (double point : side_points) {
+                        left[column] -= (Real)(0.5 * scale * stillChargeField(charge, x - half + point, y).y);
+                        bottom[column] += (Real)(0.5 * scale * stillChargeField(charge, x, y - half + point).x);
+                    }
                 }
             }
         }
@@ -1752,7 +1761,7 @@ static bool addStaticField(Simulation* simulation, ThreadPool* pool, int thread_
         if (side <= 8) break;
     }
     task.cleared_size = (value_count * sizeof(Real) + 63) & ~(size_t)63;
-    if (memoryArenaAvailable(scratch) < task.cleared_size + 2 * size * sizeof(int) + kept_count * sizeof(StaticWallCell) + 2 * stride * sizeof(double) + 5 * (kept_count + 1) * sizeof(double) + (has_periodic_edges ? 7 * stride * thread_count * sizeof(double) : 0) + 4096) return false;
+    if (memoryArenaAvailable(scratch) < task.cleared_size + 2 * size * sizeof(int) + kept_count * sizeof(StaticWallCell) + 2 * stride * sizeof(double) + 5 * (kept_count + 1) * sizeof(double) + (has_periodic_edges ? 10 * stride * thread_count * sizeof(double) : 0) + 4096) return false;
     task.cleared_memory = (char*)memoryArenaPushUncleared(scratch, task.cleared_size, 64);
     Real* next_values = (Real*)task.cleared_memory;
     Real** const fine_arrays[8] = {&task.left, &task.bottom, &task.diagonal, &task.solution, &task.direction, &task.product, &task.slopes[0], &task.slopes[1]};
@@ -1762,7 +1771,7 @@ static bool addStaticField(Simulation* simulation, ThreadPool* pool, int thread_
         Real** const arrays[7] = {&level->left, &level->bottom, &level->diagonal, &level->inverse_diagonal, &level->solution, &level->source, &level->residual};
         for (Real** values : arrays) *values = next_values, next_values += (size_t)(level->cells_per_side + 2) * (level->cells_per_side + 2);
     }
-    if (has_periodic_edges) task.column_values = memoryArenaPushArrayUncleared<double>(scratch, 7 * stride * thread_count);
+    if (has_periodic_edges) task.column_values = memoryArenaPushArrayUncleared<double>(scratch, 10 * stride * thread_count);
     task.row_sums = memoryArenaPushArray<double>(scratch, stride);
     task.row_first_wall_cell = memoryArenaPushArray<int>(scratch, stride);
     task.walls = memoryArenaPushArray<int>(scratch, size);

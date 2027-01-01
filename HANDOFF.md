@@ -185,6 +185,12 @@ Asked by the user: "Dynamic" in the motion of a charge, with a mass and an initi
   - ms per step with 8 threads, before the three and after them. At 512: plasma 0.63 and 0.23, plasma_mirror 0.36 and 0.17, two_streams 0.43 and 0.28, recombination 0.69 and 0.29. At 1024:
     1.34 and 0.60, 2.36 and 0.45, 1.17 and 0.68, 1.38 and 0.66
   - What is left at 1024: more than half is the sweep, with the currents of the charges. The forces are 10 to 19%, the weights 4 to 6%
+- `CHARGE_REACH` of 3.5 radii, chosen by the user after comparing 4.5, 4, 3.5 and 3 with 6: 23% less time at 1024, and it changes the paths as much as the rounding of floats. With 3 it is 30 times more,
+  and a charge starts to leave something behind. It is the same for any number of charges, so that adding one doesn't change the others
+- The static field is the average in the sides of the squares between centers of cells (`side_points`), the same charge that the currents move. Before, each charge left 0.5% of it at 256 where it
+  started, with a total of 0. What is left is of the time step, (v dt)^2: 0.01% for 0.36 c and 0.2% for 0.82 c, 4 times less with half the step. The start takes some 1.5 times longer
+- **The charges with a path leave a trail** that grows: at 0.82 c in diagonal, 41% of the charge in 10 units of time at 256, and 11% at 512. With the weights of the dynamic ones (`is_free` in
+  `prepareChargeWeights`) it is 0.2%. Measured and not done, it changes all those scenes: to decide with the user
 - The start with periodic edges was slow, 24 s at 1024 with 256 charges: `stillChargeField` calculated 11 images in each cell. `addPeriodicField` has the functions of columns and rows
   apart, 1 s, the same field up to rounding. And 256 charges of radius 0.03 now also fit in small grids (`CHARGE_EXTRA_VALUES`)
 
