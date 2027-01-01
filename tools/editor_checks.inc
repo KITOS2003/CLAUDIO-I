@@ -644,7 +644,7 @@ static void testInput18(Interface* i) {
 
 // T19: electric charges
 static void testInput19(Interface* i) {
-    ImGuiIO* io = &ImGui::GetIO(); Scene* s = i->scene; static int frame; static float highest; static Vector2 before; int f = ++frame;
+    ImGuiIO* io = &ImGui::GetIO(); Scene* s = i->scene; static int frame; static float highest; static double step; static Vector2 before; int f = ++frame;
     const bool ok = i->status.is_valid && !i->status.error[0]; Pulse* c = &s->pulses[0];
     if (f == 5) { i->is_editing = true; i->is_paused = true; s->shape_count = s->curve_count = s->pulse_count = 0; i->snap_enabled = false; i->tool = TOOL_CHARGE; } if (f == 8) MOVE(-0.4, 0.1);
     if (f == 10) DOWN; if (f == 11) MOVE(-0.2, 0.1); if (f == 13) MOVE(0.1, 0.1); if (f == 15) UP;
@@ -669,8 +669,12 @@ static void testInput19(Interface* i) {
     if (f == 2060) { highest = 0.0f; for (int k = 0; k < 40; k++) highest = fmaxf(highest, fabsf(shownValue(i, QUANTITY_WAVE, -0.8 + 0.02 * k, -0.2))); expect(ok && i->status.time > 0.0 && highest == 0.0f, "at rest it makes none"); }
     // pushed by the fields: a heavy one attracts it
     if (f == 2062) { Motion motion = {{0.2, 0.0}, 3.0, 50.0, {}}; motion.free_mass = 0.1; sceneSetMotion(s, {0, 1}, motion, c->center); expect(c->motion.free_mass == 0.1 && c->motion.angular_frequency == 0.0 && c->motion.angular_velocity == 0.0, "a dynamic charge only has its first velocity"); c->motion.velocity = {}; before = c->center; sceneAddCharge(s, {before.x + 0.4, before.y}, 0.03, -c->height, {}); i->should_restart = true; }
-    if (f > 2066 && f < 3990 && i->status.time > 0.5) { Vector2 position = {}, velocity = {}; expect(ok && simulationFreeCharge(i->simulation, 0, 0, &position, &velocity) && position.x > before.x + 0.005 && velocity.x > 0.0 && fabs(position.y - before.y) < 0.01, "the other charge attracts it"); expect(!simulationFreeCharge(i->simulation, 1, 0, &position, &velocity), "the other one doesn't move"); printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
+    if (f > 2066 && f < 3990 && i->status.time > 0.5) { Vector2 position = {}, velocity = {}; expect(ok && simulationFreeCharge(i->simulation, 0, 0, &position, &velocity) && position.x > before.x + 0.005 && velocity.x > 0.0 && fabs(position.y - before.y) < 0.01, "the other charge attracts it"); expect(!simulationFreeCharge(i->simulation, 1, 0, &position, &velocity), "the other one doesn't move"); frame = 4000; }
     if (f == 3990) { expect(false, "the time goes on"); _exit(0); }
+    // the two sliders of the speed: the one of the steps to its left end, and the one of the time to the right one
+    if (f == 4003) { step = i->status.time_step; io->AddMousePosEvent(100, 201); } if (f == 4005) DOWN; if (f == 4007) io->AddMousePosEvent(5, 201); if (f == 4010) UP;
+    if (f == 4012) { printf("       speed %.5f, time step %.5f\n", i->simulation_speed, step); expect(i->simulation_speed >= 0.01 && i->simulation_speed < 0.01 + step, "the slider of the steps changes the speed"); io->AddMousePosEvent(100, 168); } if (f == 4014) DOWN; if (f == 4016) io->AddMousePosEvent(230, 168); if (f == 4019) UP;
+    if (f == 4021) { expect(fabs(i->simulation_speed - 3.0) < 1e-6, "and the one of the time too"); expect(step > 0.0 && i->status.time_step == step, "the time step stays the same"); printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
 }
 
 // T20: the scene browser

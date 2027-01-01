@@ -1178,8 +1178,19 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
     if (!interface->is_editing) {
         const SimulationStatus* status = &interface->status;
         ImGui::SeparatorText("Time");
-        double min_speed = 0.01, max_speed = 3.0;
-        ImGui::SliderScalar("Speed", ImGuiDataType_Double, &interface->simulation_speed, &min_speed, &max_speed, "%.2f", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
+        // Two ways to write the same. What is kept is the time, so that the waves go on at the same pace with another resolution
+        const double min_speed = 0.01, max_speed = 3.0;
+        ImGui::SliderScalar("Time units / s", ImGuiDataType_Double, &interface->simulation_speed, &min_speed, &max_speed, "%.3g", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
+        ImGui::SetItemTooltip("Simulated time in each second. It only changes how fast it is shown:\nthe time step and the accuracy stay the same");
+        if (status->time_step > 0.0) {
+            const double min_steps = min_speed / status->time_step, max_steps = max_speed / status->time_step;
+            double steps = interface->simulation_speed / status->time_step;
+            if (ImGui::SliderScalar("Time steps / s", ImGuiDataType_Double, &steps, &min_steps, &max_steps, "%.0f", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp)) {
+                // It rounds them to whole ones, that can be 0 with few cells
+                interface->simulation_speed = fmin(fmax(steps * status->time_step, min_speed), max_speed);
+            }
+            ImGui::SetItemTooltip("The same speed, in steps of %.3g units of time", status->time_step);
+        }
         if (status->is_valid) {
             ImGui::Text("Time  %.3f", status->time);
             if (!interface->is_paused && status->speed_ratio < 0.9) {

@@ -185,6 +185,11 @@ Asked by the user: "Dynamic" in the motion of a charge, with a mass and an initi
   - ms per step with 8 threads, before the three and after them. At 512: plasma 0.63 and 0.23, plasma_mirror 0.36 and 0.17, two_streams 0.43 and 0.28, recombination 0.69 and 0.29. At 1024:
     1.34 and 0.60, 2.36 and 0.45, 1.17 and 0.68, 1.38 and 0.66
   - What is left at 1024: more than half is the sweep, with the currents of the charges. The forces are 10 to 19%, the weights 4 to 6%
+- The time step, measured against 1024 in 12 scenes with 1/2, 1/4 and 1/8 of it:
+  - With less, the fields are worse in all of them: at 256 with half the step, 6 to 23% more error in most, 1.4 times in bound_pair, 1.6 in antenna, 2 in two_streams and 2.6 in plasma. The errors of the grid and of the time step have opposite signs and take away part of each
+    other, the most near the stability limit. The positions of the charges hardly change, and the time is proportional to the steps. Only what stays where a charge starts gets better
+  - With more: using the local density as in `choosePushInterval` would only give 2% at 1024, 7% at 512 and 27% at 256 in plasma_mirror, and 0 to 4% from 256 up in the others. It was stable in all of them, but it
+    isn't worth losing the guarantee. Not done
 - `CHARGE_REACH` of 3.5 radii, chosen by the user after comparing 4.5, 4, 3.5 and 3 with 6: 23% less time at 1024, and it changes the paths as much as the rounding of floats. With 3 it is 30 times more,
   and a charge starts to leave something behind. It is the same for any number of charges, so that adding one doesn't change the others
 - The static field is the average in the sides of the squares between centers of cells (`side_points`), the same charge that the currents move. Before, each charge left 0.5% of it at 256 where it
@@ -347,6 +352,8 @@ is for later, and the version for the processor stays. See Speed.
    - Already tried without gain: a shader only for tiles with beams (4% in `crystal`), and also reading the values once per pass
    - Not tried: values with 16 bits and a scale for each block (half of the memory), a smaller source when the fields have 16 bits
      (`max_exponent` in `src/simulation.cpp` goes down to 1.5e-8 of the center), or computing the values in the shader instead of reading them
+6. **More than 256 dynamic charges. The user left it for any other time.** `MAX_CHARGES` is a fixed number from when they were slower. More need memory for their weights and row lists
+   (`CHARGE_VALUES_PER_SIDE`), and `choosePushInterval` compares all the pairs, so it needs to find the close ones in another way
 
 ## Now: polishing the editor and the usability at 1024
 
