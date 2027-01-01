@@ -3376,6 +3376,17 @@ Vector2 simulationChargePosition(const Simulation* simulation, const Charge* cha
     return placementPoint(&placement, charge->position);
 }
 
+Vector2 simulationProperVelocity(const Simulation* simulation, const Charge* charge) {
+    const Vector2 start = simulation->has_relativistic_charges ? charge->proper_velocity : charge->velocity;
+    if (!simulation->has_pushed) return start;
+    // The last push left it half of an interval after the slopes of then. Right before a push it is a whole interval since it
+    const double time_step = 2.0 * simulation->velocity_age / simulation->previous_push_interval;
+    const int steps = simulation->steps_since_push == 0 ? simulation->previous_push_interval : simulation->steps_since_push;
+    const double duration = steps * time_step - simulation->slope_lead - simulation->velocity_age, factor = duration / charge->motion.free_mass;
+    const double turn = charge->magnetic_field / (sqrt(simulation->regular_coefficient) * simulation->cell_size);
+    return {start.x + factor * (charge->force.x + turn * charge->velocity.y), start.y + factor * (charge->force.y - turn * charge->velocity.x)};
+}
+
 bool simulationFreeCharge(const Simulation* simulation, int pulse, int copy, Vector2* position, Vector2* velocity) {
     // They are in the order of the scene
     int first = 0, end = simulation->charge_count;
@@ -4582,6 +4593,63 @@ void simulationElectricField(const Simulation* simulation, ThreadPool* pool, int
     if (thread_count > simulation->max_thread_count) thread_count = simulation->max_thread_count;
     WriteQuantityTask task = {simulation, QUANTITY_ELECTRIC_FIELD, nullptr, 1.0f, nullptr, vertices_per_side, 0.0f, {}, electric_field};
     threadPoolRun(pool, thread_count, writeQuantityTask, &task);
+}
+
+struct FieldEnergyTask {
+    const Simulation* simulation;
+    double row_sums[2][MAX_CELLS_PER_SIDE]; // added in order, they don't depend on the threads
+};
+
+static void fieldEnergyTask(ThreadPool*, int thread_index, int thread_count, void* data) {
+    FieldEnergyTask* task = (FieldEnergyTask*)data;
+    const Simulation* simulation = task->simulation;
+    const int n = simulation->cells_per_side;
+    ShownSlopes slopes;
+    initializeShownSlopes(&slopes, simulation, thread_index);
+    float squares[MAX_CELLS_PER_SIDE + 2];
+    for (int row = n * thread_index / thread_count; row < n * (thread_index + 1) / thread_count; row++) {
+        const int grid_row = row + 1 + simulation->first_row, first_cell = grid_row * simulation->stride + simulation->first_column; // the columns start at 1
+        const Real* v = simulation->fields.velocity + first_cell;
+        const double* mass = simulation->mass + first_cell;
+        double electric = 0.0, magnetic = 0.0;
+        moveShownSlopes(&slopes, simulation, grid_row);
+        const float *left = slopes.left, *bottom = slopes.bottom, *top = slopes.top;
+        // As in writeQuantityTask, but all of it: in cut cells with their mass
+        for (int i = simulation->row_first_run[grid_row]; i < simulation->row_end_run[grid_row]; i++) {
+            const RegularRun* run = &simulation->regular_runs[i];
+            const int first = run->first_cell - first_cell, last = first + run->cell_count - 1;
+            double electric_sum = 0.0, magnetic_sum = 0.0;
+            for (int j = first; j <= last; j++) squares[j] = left[j] * left[j] + left[j + 1] * left[j + 1] + bottom[j] * bottom[j] + top[j] * top[j];
+            for (int j = first; j <= last; j++) electric_sum += (double)squares[j], magnetic_sum += (double)v[j] * (double)v[j];
+            electric += 0.25 * mass[first] * (double)run->coefficient * electric_sum;
+            magnetic += 0.5 * mass[first] * magnetic_sum;
+        }
+        for (int i = simulation->row_first_irregular[grid_row]; i < simulation->row_end_irregular[grid_row]; i++) {
+            const IrregularCell* irregular = &simulation->irregular_cells[i];
+            const int j = irregular->cell - first_cell;
+            const double differences[4] = {left[j], left[j + 1], bottom[j], top[j]};
+            double corners[4], sum = 0.0;
+            cornerSlopes(corners, slopes.left_below, left, slopes.left_above, bottom, top, j);
+            for (int k = 0; k < 4; k++) sum += (double)irregular->neighbor_coefficients[k] * differences[k] * differences[k] + (double)irregular->corner_coefficients[k] * corners[k] * corners[k];
+            electric += 0.25 * mass[j] * sum;
+            magnetic += 0.5 * mass[j] * (double)v[j] * (double)v[j];
+        }
+        task->row_sums[0][row] = electric;
+        task->row_sums[1][row] = magnetic;
+    }
+}
+
+void simulationFieldEnergy(const Simulation* simulation, ThreadPool* pool, int thread_count, double* electric, double* magnetic) {
+    if (thread_count > simulation->max_thread_count) thread_count = simulation->max_thread_count;
+    static FieldEnergyTask task;
+    task.simulation = simulation;
+    threadPoolRun(pool, thread_count, fieldEnergyTask, &task);
+    double sums[2] = {};
+    for (int i = 0; i < 2; i++) {
+        for (int row = 0; row < simulation->cells_per_side; row++) sums[i] += task.row_sums[i][row];
+    }
+    *electric = sums[0] * simulation->cell_size * simulation->cell_size;
+    *magnetic = sums[1] * simulation->cell_size * simulation->cell_size;
 }
 
 struct AverageFlowTask {

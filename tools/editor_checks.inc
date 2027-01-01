@@ -681,7 +681,12 @@ static void testInput19(Interface* i) {
     if (f == 4025) { i->settings.field_lines_enabled = i->settings.equipotentials_enabled = true; i->quantity = QUANTITY_POTENTIAL; }
     if (f == 4028) expect(!i->charges_are_shown, "and they can be hidden");
     if (f == 4028) { expect(!i->line_notice && i->settings.max_amplitude > 0.0f, "the lines and the potential of the charges are shown"); i->settings.field_lines_enabled = i->settings.equipotentials_enabled = false; i->quantity = QUANTITY_WAVE; }
+    // the statistics, only while they are shown
+    if (f == 4022) expect(i->statistics->sample_count == 0, "without showing them there are no statistics");
+    if (f == 4023) i->statistics_are_shown = true;
+    if (f == 4028) { const ChargeStatistics* t = i->statistics; ImGuiWindow* window = ImGui::FindWindowByName("Statistics"); expect(window && window->Active && t->sample_count > 0 && t->species_count == 1 && t->species[0].count == 1 && t->point_count == 1, "the statistics of the charges are shown"); expect(t->has_energies && t->energies[ENERGY_ELECTRIC] > 0.0 && fabs(t->energies[ENERGY_TOTAL] - t->energies[ENERGY_KINETIC] - t->energies[ENERGY_ELECTRIC] - t->energies[ENERGY_MAGNETIC]) < 1e-9, "with their energy"); }
     if (f == 4029) { i->is_editing = true; selectItems(i, {}); } if (f == 4030) io->AddMousePosEvent(25, 235); if (f == 4032) DOWN; if (f == 4034) UP;
+    if (f == 4040) { ImGuiWindow* window = ImGui::FindWindowByName("Statistics"); expect(window && !window->Active, "but not in the editor"); }
     if (f == 4045) { expect(s->charges_are_relativistic == 1 && ok && i->simulation->has_relativistic_charges, "the charges can be relativistic"); c->motion.velocity = {1.5, 0.0}; }
     if (f == 4050) { expect(strstr(i->status.error, "relativistic") != nullptr, "then they can't start faster than light"); printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
 }

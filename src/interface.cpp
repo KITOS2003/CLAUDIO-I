@@ -481,11 +481,15 @@ void interfaceCapturePath(const Interface* interface, const char* suffix, char* 
     }
 }
 
+// Of the charges in the phase space: the sign, and if they started towards positive x
+static const ImU32 PHASE_COLORS[2][2] = {{IM_COL32(70, 150, 255, 255), IM_COL32(90, 220, 170, 255)}, {IM_COL32(240, 70, 75, 255), IM_COL32(255, 180, 60, 255)}};
+
 struct PlotLine {
     const float* x;
     const float* y; // NaN where there is nothing
     int count;
     ImU32 color;
+    bool is_filled; // down to zero, only for lines made of horizontal and vertical parts
 };
 
 // Lines in a new rectangle of the current window, with the values under the mouse.
@@ -505,6 +509,10 @@ static void drawPlot(const char* label, const PlotLine* lines, int line_count, f
     draw_list->AddLine(ImVec2(low.x, zero), ImVec2(high.x, zero), IM_COL32(70, 74, 84, 255));
     draw_list->PushClipRect(low, high, true);
     for (int i = 0; i < line_count; i++) {
+        for (int j = 0; j + 1 < lines[i].count && lines[i].is_filled; j++) {
+            const float first = low.x + (lines[i].x[j] - first_x) * x_scale, last = low.x + (lines[i].x[j + 1] - first_x) * x_scale;
+            if (last > first) draw_list->AddRectFilled(ImVec2(first, zero - lines[i].y[j] * scale), ImVec2(last, zero), (lines[i].color & ~IM_COL32_A_MASK) | (70u << IM_COL32_A_SHIFT));
+        }
         for (int j = 0; j < lines[i].count; j++) {
             if (isnan(lines[i].y[j])) draw_list->PathStroke(lines[i].color, 1.5f);
             else draw_list->PathLineTo(ImVec2(low.x + (lines[i].x[j] - first_x) * x_scale, zero - lines[i].y[j] * scale));
@@ -1079,6 +1087,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                                    "Tab  2D / 3D          C  next palette          V  magnetic field, energy, electric field...\n"
                                    "Esc  cancel, deselect or quit (not in the editor)\n\n"
                                    "P  save an image of the view, in the directory captures\n\n"
+                                   "Statistics of the charges  how fast they go, the phase space, their temperature and the energy. Two beams of the same charges count as one\n\n"
                                    "2D view\n"
                                    "  Wheel  zoom          Drag  move the view\n"
                                    "  Probe, Profile  plot the magnetic field at a point, or what is shown along a line. Drag them to move them\n"
@@ -1343,6 +1352,12 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 interface->has_profile = false;
             }
             ImGui::EndDisabled();
+        }
+        bool has_free_charges = false;
+        for (int i = 0; i < interface->scene->pulse_count; i++) has_free_charges = has_free_charges || (interface->scene->pulses[i].is_charge && interface->scene->pulses[i].motion.free_mass > 0.0);
+        if (has_free_charges) {
+            ImGui::Checkbox("Statistics of the charges", &interface->statistics_are_shown);
+            ImGui::SetItemTooltip("The speeds of the ones that the fields push, where they are in the phase space,\ntheir temperature and where the energy is");
         }
     } else {
         // Properties of the selection
@@ -3641,6 +3656,128 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             }
             snprintf(interface->saved_message, sizeof(interface->saved_message), is_saved ? "Saved %s" : "Could not save %s", path);
         }
+        scratch->used = scratch_start;
+    }
+
+    // Statistics of the charges
+    if (interface->statistics_are_shown && !interface->is_editing && interface->status.is_valid && interface->statistics->sample_count > 0) {
+        const size_t scratch_start = scratch->used;
+        const ChargeStatistics* statistics = interface->statistics;
+        ImGui::SetNextWindowPos(ImVec2(view_position.x + view_size.x - 90.0f, view_position.y + 12.0f), ImGuiCond_FirstUseEver, ImVec2(1.0f, 0.0f));
+        ImGui::SetNextWindowSizeConstraints(ImVec2(0.0f, 0.0f), ImVec2(INFINITY, fmaxf(view_size.y - 24.0f, 100.0f)));
+        if (ImGui::Begin("Statistics", &interface->statistics_are_shown, ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoFocusOnAppearing)) {
+            ImGui::Dummy(ImVec2(310.0f, 0.0f));
+            const bool is_relativistic = statistics->is_relativistic;
+            const ImU32 x_color = PROBE_COLORS[0], y_color = PROBE_COLORS[3], white = IM_COL32(230, 232, 238, 255);
+
+            // Which ones. Two beams of the same are one
+            if (interface->shown_species >= statistics->species_count) interface->shown_species = 0;
+            char labels[MAX_PULSES][96];
+            for (int i = 0; i < statistics->species_count; i++) {
+                const ChargeSpecies* species = &statistics->species[i];
+                snprintf(labels[i], sizeof(labels[i]), "%d with charge %.3g and mass %.3g", species->count, species->charge, species->mass);
+            }
+            const ChargeSpecies* species = &statistics->species[interface->shown_species];
+            if (statistics->species_count > 1) {
+                ImGui::SetNextItemWidth(-1.0f);
+                if (ImGui::BeginCombo("##species", labels[interface->shown_species])) {
+                    for (int i = 0; i < statistics->species_count; i++) {
+                        ImGui::PushID(i);
+                        if (ImGui::Selectable(labels[i], i == interface->shown_species)) interface->shown_species = i;
+                        ImGui::PopID();
+                    }
+                    ImGui::EndCombo();
+                }
+            } else {
+                ImGui::TextUnformatted(labels[0]);
+            }
+
+            if (ImGui::CollapsingHeader("Speeds", ImGuiTreeNodeFlags_DefaultOpen)) {
+                const int curve_count = 128;
+                float* steps_x = memoryArenaPushArrayUncleared<float>(scratch, 2 * MAX_SPEED_BINS);
+                float* steps_y = memoryArenaPushArrayUncleared<float>(scratch, 2 * MAX_SPEED_BINS);
+                float* curve_x = memoryArenaPushArrayUncleared<float>(scratch, curve_count);
+                float* curve_y = memoryArenaPushArrayUncleared<float>(scratch, curve_count);
+                const int bin_count = species->count > 0 ? species->bin_count : 0;
+                for (int i = 0; i < 2 * bin_count; i++) {
+                    steps_x[i] = (float)(species->speed_range * ((i + 1) / 2) / bin_count);
+                    steps_y[i] = species->densities[i / 2];
+                }
+                for (int i = 0; i < curve_count; i++) {
+                    curve_x[i] = (float)(species->speed_range * i / (curve_count - 1));
+                    curve_y[i] = (float)equilibriumSpeedDensity(statistics, species, curve_x[i]);
+                }
+                const PlotLine lines[2] = {{steps_x, steps_y, 2 * bin_count, y_color, true}, {curve_x, curve_y, curve_count, white}};
+                drawPlot(is_relativistic ? "momentum / mass" : "speed", lines, 2, 0.0f, (float)species->speed_range, false);
+                ImGui::SetItemTooltip("How many there are at each %s, without the mean velocity.\nThe white line is the distribution of %s, the one of equilibrium with the same temperature", is_relativistic ? "momentum" : "speed", is_relativistic ? "Maxwell-Juttner" : "Maxwell");
+                ImGui::TextDisabled("Mean velocity %.3g, %.3g", species->mean_velocity.x, species->mean_velocity.y);
+            }
+
+            if (ImGui::CollapsingHeader("Phase space", ImGuiTreeNodeFlags_DefaultOpen)) {
+                const ImVec2 size = ImVec2(ImGui::GetContentRegionAvail().x, 140.0f), low = ImGui::GetCursorScreenPos(), high = ImVec2(low.x + size.x, low.y + size.y);
+                ImGui::InvisibleButton("phase space", size);
+                ImGui::SetItemTooltip("A dot for each charge: where it is along x, and its %s along x.\nNegative ones are green if they started towards the right and blue if not, and positive ones orange and red", is_relativistic ? "momentum divided by its mass" : "velocity");
+                ImDrawList* plot = ImGui::GetWindowDrawList();
+                plot->AddRectFilled(low, high, IM_COL32(14, 15, 19, 255), 3.0f);
+                plot->AddLine(ImVec2(low.x, low.y + 0.5f * size.y), ImVec2(high.x, low.y + 0.5f * size.y), IM_COL32(70, 74, 84, 255));
+                plot->PushClipRect(low, high, true);
+                const float scale = statistics->velocity_range > 0.0 ? 0.5f * size.y / (float)statistics->velocity_range : 0.0f, radius = statistics->point_count > 2000 ? 0.75f : 1.25f;
+                for (int i = 0; i < statistics->point_count; i++) {
+                    const ChargePoint* point = &statistics->points[i];
+                    const float x = low.x + 0.5f * (point->position[0] + 1.0f) * size.x, y = low.y + 0.5f * size.y - point->velocity[0] * scale;
+                    plot->AddRectFilled(ImVec2(x - radius, y - radius), ImVec2(x + radius, y + radius), PHASE_COLORS[statistics->species[point->species].charge >= 0.0][point->started_forwards]);
+                }
+                char text[32];
+                snprintf(text, sizeof(text), "%.3g", statistics->velocity_range);
+                plot->AddText(ImVec2(low.x + 5.0f, low.y + 3.0f), IM_COL32(170, 175, 186, 255), text);
+                plot->PopClipRect();
+            }
+
+            // What is kept, in order
+            const int sample_count = statistics->sample_count < MAX_STATISTICS_SAMPLES ? (int)statistics->sample_count : MAX_STATISTICS_SAMPLES;
+            const int64_t first_sample = statistics->sample_count - sample_count;
+            float* times = memoryArenaPushArrayUncleared<float>(scratch, MAX_STATISTICS_SAMPLES);
+            float* values = memoryArenaPushArrayUncleared<float>(scratch, ENERGY_COUNT * MAX_STATISTICS_SAMPLES);
+            for (int i = 0; i < sample_count; i++) times[i] = statistics->times[(first_sample + i) % MAX_STATISTICS_SAMPLES];
+            const float last_time = times[sample_count - 1], first_time = fmaxf(last_time - interface->shown_statistics_time, 0.0f);
+            int first = 0;
+            while (first < sample_count - 1 && times[first] < first_time) first++;
+
+            if (ImGui::CollapsingHeader("Temperature", ImGuiTreeNodeFlags_DefaultOpen)) {
+                for (int axis = 0; axis < 2; axis++) {
+                    for (int i = 0; i < sample_count; i++) values[axis * MAX_STATISTICS_SAMPLES + i] = statistics->temperature_samples[interface->shown_species][axis][(first_sample + i) % MAX_STATISTICS_SAMPLES];
+                }
+                const PlotLine lines[2] = {{times + first, values + first, sample_count - first, x_color}, {times + first, values + MAX_STATISTICS_SAMPLES + first, sample_count - first, y_color}};
+                drawPlot("time", lines, 2, first_time, first_time + interface->shown_statistics_time, false);
+                ImGui::SetItemTooltip("From how much the velocities differ from the mean one, in units of energy.\nIn equilibrium it is the same along x and along y");
+                ImGui::TextColored(ImColor(x_color), "along x %.3g", species->temperatures[0]);
+                ImGui::SameLine(160.0f);
+                ImGui::TextColored(ImColor(y_color), "along y %.3g", species->temperatures[1]);
+            }
+
+            interface->energies_are_shown = ImGui::CollapsingHeader("Energy", ImGuiTreeNodeFlags_DefaultOpen);
+            if (interface->energies_are_shown) {
+                static const char* const ENERGY_NAMES[ENERGY_COUNT] = {"Kinetic", "Electric", "Magnetic", "Total"};
+                const ImU32 colors[ENERGY_COUNT] = {PROBE_COLORS[0], PROBE_COLORS[3], PROBE_COLORS[2], white};
+                PlotLine lines[ENERGY_COUNT];
+                for (int i = 0; i < ENERGY_COUNT; i++) {
+                    float* changes = values + i * MAX_STATISTICS_SAMPLES;
+                    for (int j = 0; j < sample_count; j++) changes[j] = statistics->energy_samples[i][(first_sample + j) % MAX_STATISTICS_SAMPLES];
+                    lines[i] = {times + first, changes + first, sample_count - first, colors[i]};
+                }
+                drawPlot("time", lines, ENERGY_COUNT, first_time, first_time + interface->shown_statistics_time, true);
+                ImGui::SetItemTooltip("How much each one has changed since it is measured. All the charges count, and everything that there is in the fields.\nThe total only changes with waves or charges that enter or leave, damping and other sources");
+                for (int i = 0; i < ENERGY_COUNT && statistics->has_energies; i++) {
+                    if (i % 2) ImGui::SameLine(160.0f);
+                    ImGui::TextColored(ImColor(colors[i]), "%s %.4g", ENERGY_NAMES[i], statistics->energies[i]);
+                }
+            }
+            ImGui::SetNextItemWidth(200.0f);
+            ImGui::SliderFloat("Time shown", &interface->shown_statistics_time, 0.1f, 100.0f, "%.2f", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
+        } else {
+            interface->energies_are_shown = false;
+        }
+        ImGui::End();
         scratch->used = scratch_start;
     }
 

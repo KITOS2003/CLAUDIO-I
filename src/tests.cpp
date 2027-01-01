@@ -3,6 +3,7 @@
 
 #include "alignment.h"
 #include "base.h"
+#include "charge_statistics.h"
 #include "cut_cells.h"
 #include "memory_arena.h"
 #include "scene.h"
@@ -18,6 +19,7 @@
 // Unity build
 #include "alignment.cpp"
 #include "base.cpp"
+#include "charge_statistics.cpp"
 #include "cut_cells.cpp"
 #include "electric_lines.cpp"
 #include "memory_arena.cpp"
@@ -2689,6 +2691,11 @@ int main() {
                         }
                     }
                     energies[end] = kinetic[end] + sum * simulation->cell_size * simulation->cell_size;
+                    double electric, magnetic, other_electric, other_magnetic;
+                    simulationFieldEnergy(simulation, pool, core_count, &electric, &magnetic);
+                    simulationFieldEnergy(simulation, pool, 3, &other_electric, &other_magnetic);
+                    check(fabs(kinetic[end] + electric + magnetic - energies[end]) < 1e-5 * energies[end], "the energy of the fields is not right");
+                    check(electric == other_electric && magnetic == other_magnetic, "the energy of the fields depends on the number of threads");
                 }
                 changes[i] = fabs(energies[1] - energies[0]);
                 moved[i] = fabs(kinetic[1] - kinetic[0]);
@@ -3255,6 +3262,94 @@ int main() {
         }
         arena.used = arena_start;
         scratch.used = 0;
+    }
+
+    // Statistics of the charges
+    {
+        ChargeStatistics* statistics = memoryArenaPushArray<ChargeStatistics>(&arena, 1);
+        chargeStatisticsInitialize(statistics, &arena);
+        Scene* scene = memoryArenaPushArray<Scene>(&arena, 1);
+        Simulation* simulation = memoryArenaPushArray<Simulation>(&arena, 1);
+        const size_t arena_start = arena.used;
+        char error[256] = {};
+        // Charges in equilibrium at a known temperature, all of them going with some speed: it has to find both, and the distribution has to be the exact one.
+        // The last time they are twice as hot along y
+        for (int test = 0; test < 4; test++) {
+            arena.used = arena_start;
+            scratch.used = 0;
+            const bool is_relativistic = test == 1 || test == 2;
+            const double mass = 0.02, temperature = test == 0 ? 0.002 : test == 3 ? 0.001 : 0.03, drift = test == 1 ? 0.0 : test == 2 ? 0.8 : 0.3, ratio = mass / temperature;
+            emptyScene(scene, {BOUNDARY_PERIODIC});
+            scene->charges_are_relativistic = is_relativistic;
+            Motion motion = {};
+            motion.free_mass = mass;
+            sceneAddCharge(scene, {-0.98, -0.98}, 0.1, 1e-6, motion);
+            scene->pulses[0].repeater = {{0.04, 0.0}, 50, {0.0, 0.04}, 50, 0, 0.0, 0};
+            if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, 32, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+            check(simulation->charge_count == 2500, "the statistics need more charges");
+            for (int i = 0; i < 2500; i++) {
+                // The places of a spiral of Fermat have the same number of them in every direction. First the speed below which there is that part of them
+                const double left = 1.0 - (i + 0.5) / 2500.0;
+                double speed = sqrt(-2.0 * log(left) / ratio);
+                if (is_relativistic) {
+                    double low = 0.0, high = 1e3;
+                    for (int j = 0; j < 60; j++) {
+                        const double middle = 0.5 * (low + high), kinetic = sqrt(1.0 + middle * middle) - 1.0;
+                        ((1.0 + ratio * kinetic / (1.0 + ratio)) * exp(-ratio * kinetic) > left ? low : high) = middle;
+                    }
+                    speed = 0.5 * (low + high);
+                }
+                const double factor = sqrt(1.0 + speed * speed), drift_factor = 1.0 / sqrt(1.0 - drift * drift);
+                // With relativity, at the same time there are more of the ones that go with the drift: 1 + drift * velocity along it
+                const double turn = fmod(i * M_PI * (3.0 - sqrt(5.0)), 2.0 * M_PI), excess = is_relativistic ? drift * speed / factor : 0.0;
+                double angle = turn;
+                for (int j = 0; j < 200; j++) angle = turn - excess * sin(angle);
+                Vector2 velocity = {speed * cos(angle), speed * sin(angle) * (test == 3 ? sqrt(2.0) : 1.0)};
+                velocity.x = is_relativistic ? drift_factor * (velocity.x + drift * factor) : velocity.x + drift;
+                simulation->charges[i].velocity = simulation->charges[i].proper_velocity = velocity;
+            }
+            chargeStatisticsStart(statistics, simulation);
+            chargeStatisticsUpdate(statistics, pool, core_count, simulation, false, true);
+            const ChargeSpecies* species = &statistics->species[0];
+            const double errors[2] = {species->temperatures[0] / temperature - 1.0, species->temperatures[1] / (test == 3 ? 2.0 * temperature : temperature) - 1.0};
+            double difference = 0.0, total = 0.0;
+            const double width = species->speed_range / species->bin_count;
+            for (int i = 0; i < species->bin_count; i++) {
+                double exact = 0.0;
+                for (int j = 0; j < 20; j++) exact += equilibriumSpeedDensity(statistics, species, (i + (j + 0.5) / 20.0) * width) / 20.0;
+                difference += fabs((double)species->densities[i] - exact) * width;
+                total += (double)species->densities[i] * width;
+            }
+            printf("charges in equilibrium%s: drift %.4f, exact %.4f, temperatures with errors of %.1e and %.1e, distribution %.1e\n", test == 3 ? ", twice as hot along y" : is_relativistic ? " with relativity" : "", species->mean_velocity.x, drift, errors[0], errors[1], difference);
+            check(statistics->species_count == 1 && species->count == 2500 && fabs(species->mean_velocity.x - drift) < 5e-3 && fabs(species->mean_velocity.y) < 5e-3, "wrong mean velocity");
+            check(fabs(errors[0]) < 0.02 && fabs(errors[1]) < 0.02, "wrong temperature");
+            check(fabs(total - 1.0) < 1e-4 && (test == 3 || difference < 0.03), "wrong distribution of the speeds");
+        }
+
+        // While they move the total energy stays the same, also between two pushes. There the velocities come from the last force, that is less precise
+        for (int interval = 1; interval <= 2; interval++) {
+            arena.used = arena_start;
+            scratch.used = 0;
+            emptyScene(scene, {BOUNDARY_PERIODIC});
+            Motion motion = {{0.3, 0.0}};
+            motion.free_mass = 0.2;
+            sceneAddCharge(scene, {-0.3, 0.05}, 0.08, 0.5, motion);
+            motion.velocity = {-0.3, 0.1};
+            sceneAddCharge(scene, {0.3, -0.03}, 0.08, -0.5, motion);
+            if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, 128, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+            simulation->push_interval = interval;
+            simulation->has_fixed_push_interval = true;
+            chargeStatisticsStart(statistics, simulation);
+            double highest_change = 0.0, highest_exchange = 0.0;
+            while (simulation->time < 2.0) {
+                chargeStatisticsUpdate(statistics, pool, core_count, simulation, true, true);
+                highest_change = fmax(highest_change, fabs(statistics->energies[ENERGY_TOTAL] - statistics->first_energies[ENERGY_TOTAL]));
+                highest_exchange = fmax(highest_exchange, fabs(statistics->energies[ENERGY_KINETIC] - statistics->first_energies[ENERGY_KINETIC]));
+                simulationAdvance(simulation, pool, core_count, simulation->time_step, 3, INFINITY);
+            }
+            printf("energies of two charges, pushed every %d steps: they exchange %.1e, the total changes %.1e\n", simulation->push_interval, highest_exchange, highest_change);
+            check(statistics->species_count == 2 && highest_change < (interval == 1 ? 0.001 : 0.015) * highest_exchange, "the total energy of the statistics is not constant");
+        }
     }
 
     printf(failure_count ? "\n%d checks failed\n" : "\nall checks passed\n", failure_count);

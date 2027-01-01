@@ -148,6 +148,21 @@ Asked by the user as the first visual improvements. Chosen without asking, open 
 - ms per frame, 8 threads, with both: 1024, 8 with few charges, 11 in `smith_purcell`, 18 to 28 with thousands; 2048, 18 and up to 53. In the program `bound_pair` has 60 fps at 1024 and 26 at 2048.
   To gain time at 2048: half of the vertices for the lines, that is more than the pixels of most screens
 
+## Statistics of the charges (2027-01-01)
+
+Asked by the user: first these three, that what comes later is based on. The other ideas were the pair correlation g(r), maps of density, temperature and mean velocity,
+the entropy or how fast two copies of the system separate, and the Debye length, plasma frequency and coupling.
+
+- `src/charge_statistics.*`, updated by the main program once per frame after the steps, only while the window is shown. Without it only `chargeStatisticsStart` runs, in each start
+- A species is the same charge and mass, also from different pulses, so two beams become one distribution. Only dynamic charges, and only the ones inside of the domain
+- The temperature is from the velocities minus the mean one. With relativity they are seen from the frame of the mean velocity and each charge counts by the ratio of its energies in
+  both frames, because what is simultaneous changes. The tests check it with exact distributions, one of them with a drift of 0.8 c
+- The velocity of a charge is half of an interval away from its position: `simulationProperVelocity` gives the one of the instant of the wave, from the last force
+- `simulationFieldEnergy` adds the whole grid, and needs `simulationUpdateStaticField` before. The total energy of the scenes changes by 0.01 to 0.3% of what is exchanged, until time 1.5
+- The static part of the electric energy includes the field of each charge alone, a big constant. That is why the plot has the changes since the first measure
+- Cost in ms per frame with 8 threads and 5000 charges: 0.5, and with "Energy" open 3.3 at 1024 and 8.3 at 2048, plus the static field. Closing that part avoids it
+- Wide Gaussians collide softly, so there are scenes that will take very long to get to the distribution of Maxwell
+
 ## Scene browser
 
 - "Scenes" in the menu bar, Ctrl+O. The directories in `scenes` are its categories, and the comments at the start of each file its

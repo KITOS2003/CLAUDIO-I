@@ -358,6 +358,10 @@ float simulationWriteVertices(const Simulation* simulation, ThreadPool* pool, in
 // Where a copy of a charge that the fields push is at the instant of the wave. false if there is none
 bool simulationFreeCharge(const Simulation* simulation, int pulse, int copy, Vector2* position, Vector2* velocity);
 
+// Velocity of a charge that the fields push at the instant of the wave, with relativity its momentum divided by its mass. The one of Charge is the one of
+// the middle of an interval between pushes
+Vector2 simulationProperVelocity(const Simulation* simulation, const Charge* charge);
+
 // Finds the boundary points where moving shapes are now. Without them it does nothing.
 void simulationUpdateBoundaryPoints(Simulation* simulation);
 
@@ -374,6 +378,9 @@ float simulationWriteQuantity(const Simulation* simulation, ThreadPool* pool, in
 // Before anything that uses the energy or the electric field: with charges that go through absorbing edges, part of it is only
 // computed when it is needed. Without them it does nothing. It uses what is free in the scratch arena of simulationInitialize
 void simulationUpdateStaticField(Simulation* simulation, ThreadPool* pool, int thread_count, bool is_exact);
+// Energy of the fields in the domain at this moment, in the units of the one of the charges. The electric one has the field of each charge alone, that
+// is there although nothing pushes it
+void simulationFieldEnergy(const Simulation* simulation, ThreadPool* pool, int thread_count, double* electric, double* magnetic);
 // Electric field of every vertex at this moment, with its x and y components together. It is 0 in what the solid covers
 void simulationElectricField(const Simulation* simulation, ThreadPool* pool, int thread_count, float* electric_field, int vertices_per_side);
 // Energy flow of every vertex, with its x and y components together. The current one is added to

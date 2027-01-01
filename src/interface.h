@@ -1,6 +1,7 @@
 #pragma once
 
 #include "block_allocator.h"
+#include "charge_statistics.h"
 #include "memory_arena.h"
 #include "renderer.h"
 #include "scene.h"
@@ -163,6 +164,12 @@ struct Interface {
     float shown_probe_time;
     bool has_profile;
     Vector2 profile_ends[2];
+    // Of the charges that the fields push. The main program only computes them while they are shown
+    bool statistics_are_shown;
+    bool energies_are_shown; // also shown, the ones of the fields take longer
+    const ChargeStatistics* statistics;
+    int shown_species;
+    float shown_statistics_time;
 
     // Images of the view, saved by the main program
     int image_countdown; // frames until saving one, so that the menus are closed. 0 for none

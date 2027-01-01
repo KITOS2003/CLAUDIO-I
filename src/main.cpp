@@ -1,4 +1,5 @@
 #include "base.h"
+#include "charge_statistics.h"
 #include "electric_lines.h"
 #include "gpu_simulation.h"
 #include "image_file.h"
@@ -24,6 +25,7 @@
 #include "base.cpp"
 #include "block_allocator.cpp"
 #include "camera.cpp"
+#include "charge_statistics.cpp"
 #include "cut_cells.cpp"
 #include "electric_lines.cpp"
 #include "gpu_simulation.cpp"
@@ -145,6 +147,7 @@ int main(int argument_count, char** arguments) {
     interface->orbit_enabled = true;
     interface->weak_wave_boost = 1.0f;
     interface->shown_probe_time = 2.0f;
+    interface->shown_statistics_time = 10.0f;
     interface->solid_height = 0.05f;
     interface->light_enabled = true;
     interface->averaging_time = 1.0;
@@ -192,6 +195,10 @@ int main(int argument_count, char** arguments) {
     potentialInitialize(potential, &arena);
     ElectricLines* electric_lines = memoryArenaPushArray<ElectricLines>(&arena, 1);
     electricLinesInitialize(electric_lines, &arena, max_cells_per_side, max_vertices_per_side, max_thread_count);
+    ChargeStatistics* statistics = memoryArenaPushArray<ChargeStatistics>(&arena, 1);
+    chargeStatisticsInitialize(statistics, &arena);
+    interface->statistics = statistics;
+    bool had_statistics = false, had_energies = false;
     bool had_field_lines = false, had_equipotentials = false;
     double last_lines_per_charge = interface->lines_per_charge;
     const size_t simulation_arena_start = arena.used;
@@ -295,6 +302,7 @@ int main(int argument_count, char** arguments) {
                 if (status->is_valid) {
                     potentialStart(potential, &scratch, pool, interface->thread_count, simulation, scene);
                     electricLinesStart(electric_lines, &scratch, simulation);
+                    chargeStatisticsStart(statistics, simulation);
                 }
                 status->time_step = simulation->time_step;
                 status->speed_ratio = 1.0;
@@ -362,15 +370,24 @@ int main(int argument_count, char** arguments) {
             glfwWaitEventsTimeout(0.1);
             continue;
         }
+        const bool has_statistics = interface->statistics_are_shown && !interface->is_editing && status->is_valid && simulation->free_charge_count > 0 && !gpu->has_started;
+        const bool has_energies = has_statistics && interface->energies_are_shown;
+        if (has_statistics != had_statistics || has_energies != had_energies) outdated_frame_count = MAX_FRAMES_IN_FLIGHT;
         // Paused there is time for the exact static field
         const bool needs_correction = interface->is_paused && simulation->uncorrected_charge_count > 0;
         if (status->is_valid && (outdated_frame_count > 0 || needs_correction) && !gpu->has_started) {
             const bool has_vectors = interface->settings.view_mode == VIEW_MODE_2D && !interface->is_editing && (interface->flow_arrows_enabled || interface->field_arrows_enabled || interface->has_profile);
-            if (has_vectors || interface->settings.field_lines_enabled || interface->quantity == QUANTITY_ENERGY || interface->quantity == QUANTITY_AVERAGE_ENERGY || interface->quantity == QUANTITY_ENERGY_FLOW || interface->quantity == QUANTITY_ELECTRIC_FIELD) {
+            if (has_vectors || has_energies || interface->settings.field_lines_enabled || interface->quantity == QUANTITY_ENERGY || interface->quantity == QUANTITY_AVERAGE_ENERGY || interface->quantity == QUANTITY_ENERGY_FLOW || interface->quantity == QUANTITY_ELECTRIC_FIELD) {
                 simulationUpdateStaticField(simulation, pool, interface->thread_count, interface->is_paused);
                 if (needs_correction) outdated_frame_count = MAX_FRAMES_IN_FLIGHT;
             }
         }
+        if (has_statistics && outdated_frame_count > 0) {
+            chargeStatisticsUpdate(statistics, pool, interface->thread_count, simulation, has_energies, had_statistics);
+            last_change_time = glfwGetTime(); // they are drawn in the next frame
+        }
+        had_statistics = has_statistics;
+        had_energies = has_energies;
         // The lines, and the potential that they or the colors need
         if (status->is_valid && outdated_frame_count > 0 && !gpu->has_started) {
             RenderSettings* settings = &interface->settings;
