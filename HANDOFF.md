@@ -35,7 +35,7 @@ the user: first everything with still shapes, then the graphics card, and shapes
 - What this leaves for later: the code of shapes that move still takes the slope as grad(w) + the trail, and the tables of the graphics card
   read w in all the cells. Both need the slopes when they come back
 - What is shown takes the slopes back to the instant of H (`readSlopes`). `simulationSynchronize` does it in the simulation, for tests
-- Passes of 16 steps over the grid (the table is from when they were 8). In a frame, another pass only starts if it fits in the time left. The bands of the threads have the shape of trapezoids, drawn in `simulation.cpp`. The result is the same
+- Passes of up to 16 steps over the grid, fewer when they don't fit in the cache, see the audit below (the table is from when they were 8). In a frame, another pass only starts if it fits in the time left. The bands of the threads have the shape of trapezoids, drawn in `simulation.cpp`. The result is the same
   to the last bit with any number of threads, steps for each pass or steps asked for each time
 - Each cell of a layer has what is added to its lower face and to its upper one, so its rows don't need the ones of others
 - Errors at 400 cells against three times more, before and after: focus 0.27 and 0.18, smith_purcell 0.067 and 0.045, cherenkov 0.064 and 0.057
@@ -52,6 +52,14 @@ the user: first everything with still shapes, then the graphics card, and shapes
 - Optimizing D: it is limited by reading and writing memory, 3 numbers for each cell against 2. With 16 steps in each pass, `lens` at 1024 takes
   1.3 to 1.7 with D and 0.9 to 1.1 with w, and at 2048 10.6 and 7.2; `ellipse` at 2048 takes 9.0 and 5.1. No gain: steps one row behind the
   previous one and not two, more than 16 steps, separating the arrays in memory
+- What the old solver had, checked on 2026-12-31 by turning each thing off, 8 threads, `lens`: threads (3.6 to 5.2 times faster than 1; 16 are 2 or 3 times slower at 2048), AVX2 (20 to 35% less than SSE2),
+  pages of 2 MB (14% less at 1024, 6% at 2048, 28% at 4096), pinning (2 to 4%, in the noise), denormals (no effect). Streaming stores are not there and don't belong: what is written is read again in the next step of the pass
+- `steps_per_pass` is chosen in `simulationInitialize`: two rows of the three arrays for each step, and the tables of the charges counted twice, in 7/8 of the last level cache of a core. 4096: 4.6 to 2.9 ms per
+  step with 9 steps. At 2048 with charges: plasma 7.5 to 1.8 with 5, two_streams 2.7 to 1.6, recombination 2.7 to 1.6, plasma_mirror 2.3 to 1.3. Without charges nothing changes up to 2048. Between two pushes the passes are similar
+  (7 + 7 and not 9 + 5). The results are the same, bit by bit
+- Profile of `lens` with 8 threads, in % of the time at 1024 and 2048: wave 27 and 32, slopes 29 and 33, layers 19 and 13, waits 15 and 14, irregular cells 4 and 3, the rest 3. The two loops alone, in a synthetic copy with the data in
+  the L2 or the L3, would take 0.072 and 0.30 ms of the 0.155 and 0.61: they are at some 80% of their limit. What is left to gain is in the layers (9% of the cells at 1024) and in the waits
+- The start with many charges is slow at 2048: 9 s in `plasma` and `two_streams`, 5 in `recombination`
 - The static field pushes the waves now, so its precision matters. In closed boxes the conjugate gradients were spoiled by rounding (errors of
   1e-3 in `float`): they stop when only the constant is left. Now 1e-5 to 5e-5, and up to 3e-4 with walls with a fixed value at 1536 cells
 - `tools/maxwell_prototype.cpp` has the leapfrog with light drag and shapes that move, needed at the end. It only compiles with the

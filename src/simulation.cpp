@@ -2033,7 +2033,6 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
     const size_t cell_count = (size_t)simulation->stride * (simulation->rows + 2);
     simulation->cell_size = 2.0 / n;
     simulation->uses_avx2 = __builtin_cpu_supports("avx2");
-    simulation->steps_per_pass = 16; // measured: in big grids the time is almost all of reading memory, and with more they don't fit in the cache
     simulation->damping = scene->damping;
     simulation->is_integrated = true;
     simulation->boundary_condition_count = scene->boundary_condition_count;
@@ -2322,6 +2321,19 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
             }
             scratch->used = charges_start;
         }
+    }
+
+    // In big grids the time is almost all of reading memory. In each step a pass works in two rows, of the wave and the two slopes, and in the tables
+    // of the charges that there are in them, that are others in each step. All of it has to stay in the cache. Measured from 1024 to 8192 cells,
+    // with the tables counted twice: otherwise it takes up to 4 times longer
+    {
+        double step_size = 2.0 * 3.0 * simulation->stride * sizeof(Real);
+        for (int i = 0; i < simulation->charge_count; i++) {
+            const double count = simulation->charges[i].weights->count;
+            step_size += 2.0 * count / simulation->rows * 2.0 * count * sizeof(Real); // the mean of all the rows
+        }
+        const double max_steps = pool->cache_size > 0 ? 0.875 * (double)pool->cache_size / step_size : MAX_STEPS_PER_PASS;
+        simulation->steps_per_pass = (int)fmin(fmax(max_steps, 1.0), MAX_STEPS_PER_PASS);
     }
 
     // Beams: first count what they need, then write it
@@ -3592,7 +3604,9 @@ static int advanceCharges(ThreadPool* pool, int thread_index, LeapfrogTask* task
     const double wave_speed = sqrt(simulation->regular_coefficient) * simulation->cell_size;
     const int interval = simulation->push_interval, steps_since_push = simulation->steps_since_push;
     const bool has_free_charges = simulation->free_charge_count > 0;
-    const int steps = !has_free_charges || max_steps < interval - steps_since_push ? max_steps : interval - steps_since_push;
+    // Up to the next push in similar passes: with some of very few steps the grid would be read more times
+    const int steps_to_push = interval - steps_since_push, pass_count = (steps_to_push + max_steps - 1) / max_steps;
+    const int steps = has_free_charges ? (steps_to_push + pass_count - 1) / pass_count : max_steps;
     const bool computes_forces = has_free_charges && steps_since_push + steps == interval; // for the next push
     const double half_interval = 0.5 * interval * task->time_step, duration = simulation->velocity_age + half_interval;
     int first, last;

@@ -23,6 +23,7 @@ struct ThreadPool {
     cpu_set_t available_cpus;
     cpu_set_t cores[MAX_THREADS]; // hardware threads of every physical core
     int core_count;
+    size_t cache_size; // of the last level, for each physical core. 0 if it is not known
 
     pthread_mutex_t mutex;
     pthread_cond_t task_available;

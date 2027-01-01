@@ -116,6 +116,7 @@ void threadPoolInitialize(ThreadPool* pool, MemoryArena* arena, int thread_count
     pool->thread_count = thread_count;
     pool->pins_threads = true;
     pool->core_count = findPhysicalCores(&pool->available_cpus, pool->cores);
+    pool->cache_size = lastLevelCacheSize() / (pool->core_count > 0 ? pool->core_count : 1);
     pthread_mutex_init(&pool->mutex, nullptr);
     pthread_cond_init(&pool->task_available, nullptr);
 

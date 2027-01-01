@@ -2,7 +2,7 @@
 // Arguments: cells per side, steps. TC is the number of threads of the preparation.
 #ifndef NT
 #define NT 64,
-#define AT ,64
+#define AT
 #endif
 #include <glob.h> // any version can be compiled, with the current scenes
 #include "base.cpp"
