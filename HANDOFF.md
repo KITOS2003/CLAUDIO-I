@@ -161,6 +161,15 @@ the entropy or how fast two copies of the system separate, and the Debye length,
 - `simulationFieldEnergy` adds the whole grid, and needs `simulationUpdateStaticField` before. The total energy of the scenes changes by 0.01 to 0.3% of what is exchanged, until time 1.5
 - The static part of the electric energy includes the field of each charge alone, a big constant. That is why the plot has the changes since the first measure
 - Cost in ms per frame with 8 threads and 5000 charges: 0.5, and with "Energy" open 3.3 at 1024 and 8.3 at 2048, plus the static field. Closing that part avoids it
+- Temperature of the waves (`chargeStatisticsUpdateSpectrum`): in classical equilibrium the magnetic energy of each mode is T / 2, also with charges, so it is twice that energy. The electric field also has
+  the attraction of the charges, it is not used. The field is averaged in blocks up to 256 x 256, transformed, and corrected by what the average takes from each wave.
+  Against the transform of the whole grid, in `filaments` at 1024, the difference is less than 1e-6 up to mode 72, and beyond there is nothing to see
+- Only in periodic domains without obstacles or lenses, where the modes are plane waves. Every 8 updates: 0.8 ms each time at 1024 and 1.4 at 2048, with 8 threads
+- Measured in long runs, temperature of the waves divided by the one of the charges: `filaments` at time 110 has 1 up to mode 11 and 0.3 in 24 to 31; `plasma` and `two_streams` need a time of 1000 to have
+  some 0.5 in modes 12 to 15; `recombination` is slower. The limit goes slowly to shorter waves and the charges cool down (the ultraviolet catastrophe),
+  but the Gaussians don't reach waves much shorter than their radius. The total energy changed by less than 0.1%
+- All the plots, also the ones of "Measures", have their axes from `plotBegin`, linear or logarithmic, and `plotPoint` says where each value goes. `drawPlot` is for lines.
+- Later, from the same spectrum: the curve of Rayleigh-Jeans, the entropy of the field (the sum of ln T) and the pressure of the radiation
 - Wide Gaussians collide softly, so there are scenes that will take very long to get to the distribution of Maxwell
 
 ## Scene browser

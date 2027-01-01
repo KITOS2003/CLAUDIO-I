@@ -490,57 +490,148 @@ struct PlotLine {
     int count;
     ImU32 color;
     bool is_filled; // down to zero, only for lines made of horizontal and vertical parts
+    const char* name; // next to the value under the mouse, or null
 };
 
-// Lines in a new rectangle of the current window, with the values under the mouse.
-static void drawPlot(const char* label, const PlotLine* lines, int line_count, float first_x, float last_x, bool has_negatives) {
-    const ImVec2 size = ImVec2(ImGui::GetContentRegionAvail().x, 92.0f);
-    const ImVec2 low = ImGui::GetCursorScreenPos(), high = ImVec2(low.x + size.x, low.y + size.y);
-    ImGui::InvisibleButton(label, size);
-    ImDrawList* draw_list = ImGui::GetWindowDrawList();
-    draw_list->AddRectFilled(low, high, IM_COL32(14, 15, 19, 255), 3.0f);
+struct PlotAxis {
+    const char* label;
+    double first, last; // the first one can be the highest in a logarithmic one
+    bool is_logarithmic;
+};
+
+// Where the data goes
+struct PlotFrame {
+    PlotAxis x, y;
+    ImVec2 low, high;
+    ImDrawList* draw_list;
+    bool has_mouse;
+};
+
+static const ImU32 PLOT_TEXT_COLOR = IM_COL32(170, 175, 186, 255);
+
+static ImVec2 plotPoint(const PlotFrame* plot, double x, double y) {
+    const double values[2] = {x, y};
+    double parts[2];
+    for (int i = 0; i < 2; i++) {
+        const PlotAxis* axis = i == 0 ? &plot->x : &plot->y;
+        parts[i] = axis->is_logarithmic ? log(values[i] / axis->first) / log(axis->last / axis->first) : (values[i] - axis->first) / (axis->last - axis->first);
+    }
+    return ImVec2(plot->low.x + (float)parts[0] * (plot->high.x - plot->low.x), plot->high.y - (float)parts[1] * (plot->high.y - plot->low.y));
+}
+
+// A plot in the current window, as wide as it, with its axes. Until plotEnd only what is inside of them is drawn
+static PlotFrame plotBegin(PlotAxis x, PlotAxis y, float height) {
+    const float left_margin = 62.0f, top_margin = 7.0f, bottom_margin = 20.0f, font_size = 13.0f;
+    PlotFrame plot = {x, y};
+    for (int i = 0; i < 2; i++) {
+        PlotAxis* axis = i == 0 ? &plot.x : &plot.y;
+        if (!isfinite(axis->first) || !isfinite(axis->last) || axis->first == axis->last) axis->first = 0.0, axis->last = 1.0, axis->is_logarithmic = false;
+    }
+    const ImVec2 corner = ImGui::GetCursorScreenPos(), size = ImVec2(ImGui::GetContentRegionAvail().x, top_margin + height + bottom_margin);
+    ImGui::InvisibleButton(y.label, size);
+    plot.low = ImVec2(corner.x + left_margin, corner.y + top_margin);
+    plot.high = ImVec2(corner.x + size.x - 4.0f, plot.low.y + height);
+    plot.has_mouse = ImGui::IsItemHovered() && ImGui::IsMouseHoveringRect(plot.low, plot.high);
+    ImDrawList* draw_list = plot.draw_list = ImGui::GetWindowDrawList();
+    draw_list->AddRectFilled(plot.low, plot.high, IM_COL32(14, 15, 19, 255));
+    ImGui::PushFont(nullptr, font_size);
+
+    // The names: the one of x after its numbers, and the one of y turned. Letters out of the window are not written, so it is turned from the center of the plot
+    const ImVec2 x_size = ImGui::CalcTextSize(x.label), y_size = ImGui::CalcTextSize(y.label);
+    const ImVec2 middle = ImVec2(0.5f * (plot.low.x + plot.high.x), 0.5f * (plot.low.y + plot.high.y)), y_middle = ImVec2(corner.x + 7.0f, middle.y);
+    const float x_label_start = plot.high.x - x_size.x;
+    draw_list->AddText(ImVec2(x_label_start, plot.high.y + 5.0f), IM_COL32(215, 219, 228, 255), x.label);
+    const int first_vertex = draw_list->VtxBuffer.Size;
+    draw_list->AddText(ImVec2(floorf(middle.x - 0.5f * y_size.x), floorf(middle.y - 0.5f * y_size.y)), IM_COL32(215, 219, 228, 255), y.label);
+    for (int i = first_vertex; i < draw_list->VtxBuffer.Size; i++) {
+        ImVec2* position = &draw_list->VtxBuffer[i].pos;
+        *position = ImVec2(floorf(y_middle.x) + position->y - floorf(middle.y), floorf(y_middle.y) - position->x + floorf(middle.x));
+    }
+
+    for (int i = 0; i < 2; i++) {
+        const PlotAxis* axis = i == 0 ? &plot.x : &plot.y;
+        const double low = fmin(axis->first, axis->last), high = fmax(axis->first, axis->last), length = i == 0 ? plot.high.x - plot.low.x : height, closest = i == 0 ? 55.0 : 24.0;
+        // Steps of 1, 2 or 5 by a power of 10. In a logarithmic scale those are the values, if they fit
+        const double smallest_step = (high - low) * closest / length, power = axis->is_logarithmic ? 1.0 : pow(10.0, floor(log10(smallest_step)));
+        const double step = power * (smallest_step <= power ? 1.0 : smallest_step <= 2.0 * power ? 2.0 : smallest_step <= 5.0 * power ? 5.0 : 10.0);
+        const bool has_all = axis->is_logarithmic && length / log10(high / low) * 0.3 > 0.8 * closest;
+        const int decimals = (int)fmax(-floor(log10(step) + 1e-9), 0.0);
+        const int64_t first = axis->is_logarithmic ? 3 * (int64_t)floor(log10(low)) : (int64_t)ceil(low / step - 1e-6);
+        for (int64_t j = first; j < first + 60; j++) {
+            const int place = (int)(((j % 3) + 3) % 3);
+            const double value = axis->is_logarithmic ? pow(10.0, (double)((j - place) / 3)) * (place == 0 ? 1.0 : place == 1 ? 2.0 : 5.0) : (double)j * step;
+            if (value > high + 1e-6 * (axis->is_logarithmic ? high : step)) break;
+            if (axis->is_logarithmic && ((place != 0 && !has_all) || value < low * (1.0 - 1e-6))) continue;
+            char text[32];
+            if (axis->is_logarithmic || value == 0.0) snprintf(text, sizeof(text), "%g", value);
+            else if (decimals > 4 || fabs(value) >= 1e6) snprintf(text, sizeof(text), "%.3g", value);
+            else snprintf(text, sizeof(text), "%.*f", decimals, value);
+            const ImVec2 text_size = ImGui::CalcTextSize(text), point = plotPoint(&plot, i == 0 ? value : plot.x.first, i == 0 ? plot.y.first : value);
+            const ImU32 color = value == 0.0 ? IM_COL32(95, 100, 112, 255) : IM_COL32(42, 45, 53, 255);
+            if (i == 0) {
+                draw_list->AddLine(ImVec2(point.x, plot.low.y), ImVec2(point.x, plot.high.y + 3.0f), color);
+                if (point.x + 0.5f * text_size.x < x_label_start - 8.0f) draw_list->AddText(ImVec2(floorf(point.x - 0.5f * text_size.x), plot.high.y + 5.0f), PLOT_TEXT_COLOR, text);
+            } else {
+                draw_list->AddLine(ImVec2(plot.low.x - 3.0f, point.y), ImVec2(plot.high.x, point.y), color);
+                draw_list->AddText(ImVec2(floorf(plot.low.x - 6.0f - text_size.x), floorf(point.y - 0.5f * text_size.y)), PLOT_TEXT_COLOR, text);
+            }
+        }
+    }
+    draw_list->AddLine(ImVec2(plot.low.x, plot.low.y), ImVec2(plot.low.x, plot.high.y), PLOT_TEXT_COLOR);
+    draw_list->AddLine(ImVec2(plot.low.x, plot.high.y), ImVec2(plot.high.x, plot.high.y), PLOT_TEXT_COLOR);
+    ImGui::PopFont();
+    draw_list->PushClipRect(plot.low, plot.high, true);
+    return plot;
+}
+
+static void plotEnd(const PlotFrame* plot) {
+    plot->draw_list->PopClipRect();
+}
+
+// Lines with the values under the mouse. The axis of y goes from zero, or is the same in both directions, up to the highest value.
+static void drawPlot(const char* x_label, const char* y_label, const PlotLine* lines, int line_count, float first_x, float last_x, bool has_negatives) {
     float range = 0.0f;
     for (int i = 0; i < line_count; i++) {
         for (int j = 0; j < lines[i].count; j++) range = fmaxf(range, fabsf(lines[i].y[j])); // ignores NaN
     }
     if (range == 0.0f || !isfinite(range)) range = 1.0f;
-    const float top = low.y + 8.0f, bottom = high.y - 8.0f, zero = has_negatives ? 0.5f * (top + bottom) : bottom;
-    const float scale = (zero - top) / range, x_scale = size.x / fmaxf(last_x - first_x, 1e-9f);
-    draw_list->AddLine(ImVec2(low.x, zero), ImVec2(high.x, zero), IM_COL32(70, 74, 84, 255));
-    draw_list->PushClipRect(low, high, true);
+    range *= 1.08f;
+    const PlotFrame plot = plotBegin({x_label, first_x, last_x}, {y_label, has_negatives ? -range : 0.0, range}, 100.0f);
+    ImDrawList* draw_list = plot.draw_list;
     for (int i = 0; i < line_count; i++) {
         for (int j = 0; j + 1 < lines[i].count && lines[i].is_filled; j++) {
-            const float first = low.x + (lines[i].x[j] - first_x) * x_scale, last = low.x + (lines[i].x[j + 1] - first_x) * x_scale;
-            if (last > first) draw_list->AddRectFilled(ImVec2(first, zero - lines[i].y[j] * scale), ImVec2(last, zero), (lines[i].color & ~IM_COL32_A_MASK) | (70u << IM_COL32_A_SHIFT));
+            const ImVec2 first = plotPoint(&plot, lines[i].x[j], lines[i].y[j]), last = plotPoint(&plot, lines[i].x[j + 1], 0.0);
+            if (last.x > first.x) draw_list->AddRectFilled(first, last, (lines[i].color & ~IM_COL32_A_MASK) | (70u << IM_COL32_A_SHIFT));
         }
         for (int j = 0; j < lines[i].count; j++) {
             if (isnan(lines[i].y[j])) draw_list->PathStroke(lines[i].color, 1.5f);
-            else draw_list->PathLineTo(ImVec2(low.x + (lines[i].x[j] - first_x) * x_scale, zero - lines[i].y[j] * scale));
+            else draw_list->PathLineTo(plotPoint(&plot, lines[i].x[j], lines[i].y[j]));
         }
         draw_list->PathStroke(lines[i].color, 1.5f);
     }
-    const ImU32 text_color = IM_COL32(170, 175, 186, 255);
-    char text[64];
-    snprintf(text, sizeof(text), "%.3g", range);
-    draw_list->AddText(ImVec2(low.x + 5.0f, low.y + 3.0f), text_color, text);
-    if (ImGui::IsItemHovered()) {
-        const float mouse_x = ImGui::GetIO().MousePos.x, x = first_x + (mouse_x - low.x) / x_scale;
-        draw_list->AddLine(ImVec2(mouse_x, low.y), ImVec2(mouse_x, high.y), IM_COL32(120, 125, 138, 255));
-        float text_y = low.y + 3.0f;
+    if (plot.has_mouse) {
+        const float mouse_x = ImGui::GetIO().MousePos.x, x = (float)(plot.x.first + (mouse_x - plot.low.x) / (plot.high.x - plot.low.x) * (plot.x.last - plot.x.first));
+        draw_list->AddLine(ImVec2(mouse_x, plot.low.y), ImVec2(mouse_x, plot.high.y), IM_COL32(120, 125, 138, 255));
+        float text_y = plot.low.y + 3.0f;
         for (int i = -1; i < line_count; i++) {
+            const char* name = x_label;
             float value = x;
             if (i >= 0) {
                 int closest = 0;
                 for (int j = 1; j < lines[i].count; j++) closest = fabsf(lines[i].x[j] - x) < fabsf(lines[i].x[closest] - x) ? j : closest;
                 if (lines[i].count == 0 || isnan(lines[i].y[closest])) continue;
+                name = lines[i].name ? lines[i].name : "";
                 value = lines[i].y[closest];
             }
-            snprintf(text, sizeof(text), i < 0 ? "%s %.4g" : "%.0s%.4g", label, value);
-            draw_list->AddText(ImVec2(high.x - 6.0f - ImGui::CalcTextSize(text).x, text_y), i < 0 ? text_color : lines[i].color, text);
+            char text[96];
+            snprintf(text, sizeof(text), "%s %.4g", name, value);
+            const ImVec2 position = ImVec2(plot.high.x - 6.0f - ImGui::CalcTextSize(text).x, text_y);
+            draw_list->AddRectFilled(ImVec2(position.x - 4.0f, text_y), ImVec2(plot.high.x, text_y + ImGui::GetTextLineHeight()), IM_COL32(14, 15, 19, 210));
+            draw_list->AddText(position, i < 0 ? PLOT_TEXT_COLOR : lines[i].color, text);
             text_y += ImGui::GetTextLineHeight();
         }
     }
-    draw_list->PopClipRect();
+    plotEnd(&plot);
 }
 
 // The outlines of the lenses in 3D, over the waves and weaker where something hides them.
@@ -1087,7 +1178,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                                    "Tab  2D / 3D          C  next palette          V  magnetic field, energy, electric field...\n"
                                    "Esc  cancel, deselect or quit (not in the editor)\n\n"
                                    "P  save an image of the view, in the directory captures\n\n"
-                                   "Statistics of the charges  how fast they go, the phase space, their temperature and the energy. Two beams of the same charges count as one\n\n"
+                                   "Statistics of the charges  how fast they go, the phase space, their temperature, the one of the waves and the energy. Two beams of the same charges count as one\n\n"
                                    "2D view\n"
                                    "  Wheel  zoom          Drag  move the view\n"
                                    "  Probe, Profile  plot the magnetic field at a point, or what is shown along a line. Drag them to move them\n"
@@ -3600,7 +3691,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         ImGui::SetNextWindowPos(ImVec2(view_position.x + 12.0f, view_position.y + view_size.y - 12.0f), ImGuiCond_FirstUseEver, ImVec2(0.0f, 1.0f));
         // It appears while the first measure is being dragged. With the focus it would interrupt it
         if (ImGui::Begin("Measures", nullptr, ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoFocusOnAppearing)) {
-            ImGui::Dummy(ImVec2(330.0f, 0.0f));
+            ImGui::Dummy(ImVec2(380.0f, 0.0f));
             if (interface->probe_count > 0) {
                 ImGui::TextDisabled("Magnetic field at the probes, time");
                 const float last_time = sample_count > 0 ? times[sample_count - 1] : 0.0f, first_time = fmaxf(last_time - interface->shown_probe_time, 0.0f);
@@ -3608,14 +3699,16 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 while (first < sample_count && times[first] < first_time) first++;
                 PlotLine lines[MAX_PROBES];
                 for (int i = 0; i < interface->probe_count; i++) lines[i] = {times + first, values + i * MAX_PROBE_SAMPLES + first, sample_count - first, PROBE_COLORS[i]};
-                drawPlot("time", lines, interface->probe_count, first_time, first_time + interface->shown_probe_time, true);
+                drawPlot("time", "Magnetic field", lines, interface->probe_count, first_time, first_time + interface->shown_probe_time, true);
                 ImGui::SetNextItemWidth(200.0f);
                 ImGui::SliderFloat("Time shown", &interface->shown_probe_time, 0.1f, 20.0f, "%.2f", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
             }
             if (interface->has_profile) {
                 ImGui::TextDisabled("%s along the line, from its white end", QUANTITY_NAMES[interface->quantity]);
                 const PlotLine line = {distances, profile, profile_count, IM_COL32(230, 232, 238, 255)};
-                drawPlot("distance", &line, 1, 0.0f, (float)length, interface->quantity == QUANTITY_WAVE || interface->quantity == QUANTITY_POTENTIAL);
+                ImGui::PushID("profile"); // it can have the same name as the other one
+                drawPlot("distance", QUANTITY_NAMES[interface->quantity], &line, 1, 0.0f, (float)length, interface->quantity == QUANTITY_WAVE || interface->quantity == QUANTITY_POTENTIAL);
+                ImGui::PopID();
                 if (interface->has_flows) ImGui::Text("Power across the line, on average: %.4g", fabs(powerAcrossProfile(interface)));
                 else ImGui::TextDisabled("Power across the line, only in 2D");
                 ImGui::SetItemTooltip("Energy that crosses it per unit of time, towards the side of the arrow");
@@ -3660,13 +3753,13 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
     }
 
     // Statistics of the charges
-    if (interface->statistics_are_shown && !interface->is_editing && interface->status.is_valid && interface->statistics->sample_count > 0) {
+    if (interface->statistics_are_shown && !interface->is_editing && interface->status.is_valid && interface->statistics->sample_count > 0 && interface->statistics->species_count > 0) {
         const size_t scratch_start = scratch->used;
         const ChargeStatistics* statistics = interface->statistics;
         ImGui::SetNextWindowPos(ImVec2(view_position.x + view_size.x - 90.0f, view_position.y + 12.0f), ImGuiCond_FirstUseEver, ImVec2(1.0f, 0.0f));
         ImGui::SetNextWindowSizeConstraints(ImVec2(0.0f, 0.0f), ImVec2(INFINITY, fmaxf(view_size.y - 24.0f, 100.0f)));
         if (ImGui::Begin("Statistics", &interface->statistics_are_shown, ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoFocusOnAppearing)) {
-            ImGui::Dummy(ImVec2(310.0f, 0.0f));
+            ImGui::Dummy(ImVec2(380.0f, 0.0f));
             const bool is_relativistic = statistics->is_relativistic;
             const ImU32 x_color = PROBE_COLORS[0], y_color = PROBE_COLORS[3], white = IM_COL32(230, 232, 238, 255);
 
@@ -3707,30 +3800,39 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                     curve_x[i] = (float)(species->speed_range * i / (curve_count - 1));
                     curve_y[i] = (float)equilibriumSpeedDensity(statistics, species, curve_x[i]);
                 }
-                const PlotLine lines[2] = {{steps_x, steps_y, 2 * bin_count, y_color, true}, {curve_x, curve_y, curve_count, white}};
-                drawPlot(is_relativistic ? "momentum / mass" : "speed", lines, 2, 0.0f, (float)species->speed_range, false);
+                const PlotLine lines[2] = {{steps_x, steps_y, 2 * bin_count, y_color, true, "charges"}, {curve_x, curve_y, curve_count, white, false, "equilibrium"}};
+                drawPlot(is_relativistic ? "momentum / mass" : "speed", "probability density", lines, 2, 0.0f, (float)species->speed_range, false);
                 ImGui::SetItemTooltip("How many there are at each %s, without the mean velocity.\nThe white line is the distribution of %s, the one of equilibrium with the same temperature", is_relativistic ? "momentum" : "speed", is_relativistic ? "Maxwell-Juttner" : "Maxwell");
+                ImGui::TextColored(ImColor(y_color), "charges");
+                ImGui::SameLine();
+                ImGui::TextColored(ImColor(white), "equilibrium");
+                ImGui::SameLine(190.0f);
                 ImGui::TextDisabled("Mean velocity %.3g, %.3g", species->mean_velocity.x, species->mean_velocity.y);
             }
 
             if (ImGui::CollapsingHeader("Phase space", ImGuiTreeNodeFlags_DefaultOpen)) {
-                const ImVec2 size = ImVec2(ImGui::GetContentRegionAvail().x, 140.0f), low = ImGui::GetCursorScreenPos(), high = ImVec2(low.x + size.x, low.y + size.y);
-                ImGui::InvisibleButton("phase space", size);
-                ImGui::SetItemTooltip("A dot for each charge: where it is along x, and its %s along x.\nNegative ones are green if they started towards the right and blue if not, and positive ones orange and red", is_relativistic ? "momentum divided by its mass" : "velocity");
-                ImDrawList* plot = ImGui::GetWindowDrawList();
-                plot->AddRectFilled(low, high, IM_COL32(14, 15, 19, 255), 3.0f);
-                plot->AddLine(ImVec2(low.x, low.y + 0.5f * size.y), ImVec2(high.x, low.y + 0.5f * size.y), IM_COL32(70, 74, 84, 255));
-                plot->PushClipRect(low, high, true);
-                const float scale = statistics->velocity_range > 0.0 ? 0.5f * size.y / (float)statistics->velocity_range : 0.0f, radius = statistics->point_count > 2000 ? 0.75f : 1.25f;
+                const double range = statistics->velocity_range > 0.0 ? statistics->velocity_range : 1.0;
+                const PlotFrame plot = plotBegin({"x", -1.0, 1.0}, {is_relativistic ? "momentum / mass" : "velocity along x", -range, range}, 140.0f);
+                ImGui::SetItemTooltip("A dot for each charge: where it is along x, and its %s along x", is_relativistic ? "momentum divided by its mass" : "velocity");
+                const float radius = statistics->point_count > 2000 ? 0.75f : 1.25f;
+                bool has_color[2][2] = {};
                 for (int i = 0; i < statistics->point_count; i++) {
                     const ChargePoint* point = &statistics->points[i];
-                    const float x = low.x + 0.5f * (point->position[0] + 1.0f) * size.x, y = low.y + 0.5f * size.y - point->velocity[0] * scale;
-                    plot->AddRectFilled(ImVec2(x - radius, y - radius), ImVec2(x + radius, y + radius), PHASE_COLORS[statistics->species[point->species].charge >= 0.0][point->started_forwards]);
+                    const int sign = statistics->species[point->species].charge >= 0.0;
+                    const ImVec2 position = plotPoint(&plot, point->position[0], point->velocity[0]);
+                    plot.draw_list->AddRectFilled(ImVec2(position.x - radius, position.y - radius), ImVec2(position.x + radius, position.y + radius), PHASE_COLORS[sign][point->started_forwards]);
+                    has_color[sign][point->started_forwards] = true;
                 }
-                char text[32];
-                snprintf(text, sizeof(text), "%.3g", statistics->velocity_range);
-                plot->AddText(ImVec2(low.x + 5.0f, low.y + 3.0f), IM_COL32(170, 175, 186, 255), text);
-                plot->PopClipRect();
+                plotEnd(&plot);
+                // What the colors are, only if they say something
+                for (int sign = 0, count = 0; sign < 2; sign++) {
+                    const char* names[2] = {sign ? "positive, others" : "negative, others", sign ? "positive, started to the right" : "negative, started to the right"};
+                    for (int i = 1; i >= 0; i--) {
+                        if (!has_color[sign][i]) continue;
+                        if (count++ % 2) ImGui::SameLine(250.0f);
+                        ImGui::TextColored(ImColor(PHASE_COLORS[sign][i]), "%s", i == 0 && !has_color[sign][1] ? (sign ? "positive" : "negative") : names[i]);
+                    }
+                }
             }
 
             // What is kept, in order
@@ -3747,12 +3849,41 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 for (int axis = 0; axis < 2; axis++) {
                     for (int i = 0; i < sample_count; i++) values[axis * MAX_STATISTICS_SAMPLES + i] = statistics->temperature_samples[interface->shown_species][axis][(first_sample + i) % MAX_STATISTICS_SAMPLES];
                 }
-                const PlotLine lines[2] = {{times + first, values + first, sample_count - first, x_color}, {times + first, values + MAX_STATISTICS_SAMPLES + first, sample_count - first, y_color}};
-                drawPlot("time", lines, 2, first_time, first_time + interface->shown_statistics_time, false);
+                const PlotLine lines[2] = {{times + first, values + first, sample_count - first, x_color, false, "along x"}, {times + first, values + MAX_STATISTICS_SAMPLES + first, sample_count - first, y_color, false, "along y"}};
+                drawPlot("time", "temperature", lines, 2, first_time, first_time + interface->shown_statistics_time, false);
                 ImGui::SetItemTooltip("From how much the velocities differ from the mean one, in units of energy.\nIn equilibrium it is the same along x and along y");
                 ImGui::TextColored(ImColor(x_color), "along x %.3g", species->temperatures[0]);
-                ImGui::SameLine(160.0f);
+                ImGui::SameLine(190.0f);
                 ImGui::TextColored(ImColor(y_color), "along y %.3g", species->temperatures[1]);
+            }
+
+            interface->spectrum_is_shown = ImGui::CollapsingHeader("Temperature of the waves", ImGuiTreeNodeFlags_DefaultOpen);
+            if (interface->spectrum_is_shown && !statistics->has_plane_waves) {
+                ImGui::TextDisabled("Only in periodic scenes without obstacles or lenses");
+            } else if (interface->spectrum_is_shown) {
+                // Both scales are logarithmic, with the temperatures divided by the one of the charges
+                const double lowest = 1e-4, charge_temperature = statistics->mode_charge_temperature;
+                const int mode_count = charge_temperature > 0.0 ? statistics->mode_count : 0;
+                const PlotFrame plot = plotBegin({"wavelength", 2.0, 2.0 / (mode_count > 2 ? mode_count - 1 : 100), true}, {"waves / charges", lowest, 10.0, true}, 130.0f);
+                const ImVec2 charges = plotPoint(&plot, 2.0, 1.0);
+                plot.draw_list->AddLine(charges, ImVec2(plot.high.x, charges.y), white);
+                plot.draw_list->AddText(ImVec2(charges.x + 5.0f, charges.y + 1.0f), PLOT_TEXT_COLOR, "charges");
+                for (int i = 1; i < mode_count; i++) plot.draw_list->PathLineTo(plotPoint(&plot, 2.0 / i, fmax(statistics->mode_temperatures[i] / charge_temperature, 0.1 * lowest))); // also if it is 0
+                plot.draw_list->PathStroke(y_color, 1.5f);
+                if (plot.has_mouse && mode_count > 2) {
+                    const float mouse_x = ImGui::GetIO().MousePos.x;
+                    int mode = (int)lround(exp((mouse_x - plot.low.x) / (plot.high.x - plot.low.x) * log(mode_count - 1.0)));
+                    mode = mode < 1 ? 1 : mode < mode_count ? mode : mode_count - 1;
+                    plot.draw_list->AddLine(ImVec2(mouse_x, plot.low.y), ImVec2(mouse_x, plot.high.y), IM_COL32(120, 125, 138, 255));
+                    char text[96];
+                    snprintf(text, sizeof(text), "wavelength %.3g: %.3g, x %.2g", 2.0 / mode, statistics->mode_temperatures[mode], statistics->mode_temperatures[mode] / charge_temperature);
+                    plot.draw_list->AddText(ImVec2(plot.high.x - 6.0f - ImGui::CalcTextSize(text).x, plot.low.y + 3.0f), y_color, text);
+                }
+                plotEnd(&plot);
+                ImGui::SetItemTooltip("Twice the magnetic energy of the waves of each length, from the longest on the left to the shortest, divided by the temperature of the charges.\n"
+                                      "In equilibrium they have the temperature of the charges, the white line. The ones shorter than the charges take extremely long to heat up");
+                ImGui::SetNextItemWidth(160.0f);
+                ImGui::SliderFloat("Averaged over", &interface->spectrum_averaging_time, 0.1f, 100.0f, "%.2f", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
             }
 
             interface->energies_are_shown = ImGui::CollapsingHeader("Energy", ImGuiTreeNodeFlags_DefaultOpen);
@@ -3763,19 +3894,19 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 for (int i = 0; i < ENERGY_COUNT; i++) {
                     float* changes = values + i * MAX_STATISTICS_SAMPLES;
                     for (int j = 0; j < sample_count; j++) changes[j] = statistics->energy_samples[i][(first_sample + j) % MAX_STATISTICS_SAMPLES];
-                    lines[i] = {times + first, changes + first, sample_count - first, colors[i]};
+                    lines[i] = {times + first, changes + first, sample_count - first, colors[i], false, ENERGY_NAMES[i]};
                 }
-                drawPlot("time", lines, ENERGY_COUNT, first_time, first_time + interface->shown_statistics_time, true);
+                drawPlot("time", "energy change", lines, ENERGY_COUNT, first_time, first_time + interface->shown_statistics_time, true);
                 ImGui::SetItemTooltip("How much each one has changed since it is measured. All the charges count, and everything that there is in the fields.\nThe total only changes with waves or charges that enter or leave, damping and other sources");
                 for (int i = 0; i < ENERGY_COUNT && statistics->has_energies; i++) {
-                    if (i % 2) ImGui::SameLine(160.0f);
+                    if (i % 2) ImGui::SameLine(190.0f);
                     ImGui::TextColored(ImColor(colors[i]), "%s %.4g", ENERGY_NAMES[i], statistics->energies[i]);
                 }
             }
             ImGui::SetNextItemWidth(200.0f);
             ImGui::SliderFloat("Time shown", &interface->shown_statistics_time, 0.1f, 100.0f, "%.2f", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
         } else {
-            interface->energies_are_shown = false;
+            interface->energies_are_shown = interface->spectrum_is_shown = false;
         }
         ImGui::End();
         scratch->used = scratch_start;

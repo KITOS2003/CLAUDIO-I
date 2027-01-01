@@ -116,7 +116,8 @@ logarithmic for the strong ones, to see both at the same time.
 In scenes with charges that the fields push, "Statistics of the charges" shows how many go at each speed, next to the
 distribution of Maxwell (or of Maxwell-Jüttner, with relativity) of the same temperature; the phase space, with a dot
 for each charge at its place and velocity along x; the temperature along x and y; and how the energy goes from the charges to the
-electric and magnetic fields and back. `two_streams` and `filaments` are good ones to start with.
+electric and magnetic fields and back. In periodic scenes without obstacles, "Temperature of the waves" compares the one of each
+wavelength of the magnetic field with the one of the charges: in `filaments` the long waves get to it in some minutes. `two_streams` and `filaments` are good ones to start with.
 
 "Record images for a video", in the File menu, saves each frame until it is stopped, always with the
 same simulated time between them. Everything is saved in `captures`. To make a video with ffmpeg:

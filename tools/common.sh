@@ -32,7 +32,7 @@ start_weston() {
     local weston=${WESTON:-$(command -v weston || true)}
     [ -n "$weston" ] || weston=$(nix --extra-experimental-features 'nix-command flakes' build nixpkgs#weston --no-link --print-out-paths | head -1)/bin/weston
     export WAYLAND_DISPLAY=ondas-tools-$$ DISPLAY=
-    "$weston" --backend=headless --renderer=gl --width=1400 --height=900 --socket=$WAYLAND_DISPLAY --no-config --idle-time=0 > "$out/weston.log" 2>&1 &
+    "$weston" --backend=headless --renderer=gl --width=${SCREEN_WIDTH:-1400} --height=${SCREEN_HEIGHT:-900} --socket=$WAYLAND_DISPLAY --no-config --idle-time=0 > "$out/weston.log" 2>&1 &
     trap "kill $!" EXIT
     sleep 1.5
 }

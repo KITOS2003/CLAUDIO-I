@@ -8,6 +8,7 @@
 # FRAMES=200 PACE=0.016667 saves a later frame, for the frames per second of a paused program in a screen of 60 Hz.
 # FIELD_LINES=1 and EQUIPOTENTIALS=1 show the electric field lines and the equipotential ones.
 # STATISTICS=1 shows the statistics of the charges, FRAMES and PACE as above give them a history.
+# WINDOW_HEIGHT=1300 with SCREEN_HEIGHT=1400 makes a taller window.
 # ARROWS=1 shows the arrows of the energy flow, and 2 the ones of the electric field. DRAG=i,x,y drags shape i that far from its place.
 # Usage: [SELECT=1] [REFERENCES=0,2] [MENU=640,400] tools/screenshot.sh NAME [options of the program]
 set -euo pipefail

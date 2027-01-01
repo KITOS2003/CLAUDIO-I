@@ -11,6 +11,7 @@ void chargeStatisticsInitialize(ChargeStatistics* statistics, MemoryArena* arena
         for (float*& values : samples) values = memoryArenaPushArray<float>(arena, MAX_STATISTICS_SAMPLES);
     }
     for (float*& values : statistics->energy_samples) values = memoryArenaPushArray<float>(arena, MAX_STATISTICS_SAMPLES);
+    for (double*& part : statistics->spectrum) part = memoryArenaPushArray<double>(arena, MAX_SPECTRUM_SIDE * MAX_SPECTRUM_SIDE);
 }
 
 void chargeStatisticsStart(ChargeStatistics* statistics, const Simulation* simulation) {
@@ -21,6 +22,22 @@ void chargeStatisticsStart(ChargeStatistics* statistics, const Simulation* simul
     statistics->velocity_range = 0.0;
     statistics->has_energies = false;
     for (int& species : statistics->pulse_species) species = -1;
+
+    // The biggest power of two that the grid can be reduced to
+    const int cells_per_side = simulation->cells_per_side;
+    statistics->spectrum_side = 1;
+    while (statistics->spectrum_side < MAX_SPECTRUM_SIDE && cells_per_side % (2 * statistics->spectrum_side) == 0) statistics->spectrum_side *= 2;
+    statistics->block_side = cells_per_side / statistics->spectrum_side;
+    statistics->mode_count = 0;
+    int64_t empty_cell_count = 0;
+    for (int row = 1; row <= simulation->rows; row++) {
+        for (int i = simulation->row_first_run[row]; i < simulation->row_end_run[row]; i++) {
+            const RegularRun* run = &simulation->regular_runs[i];
+            if (simulation->mass[run->first_cell] == 1.0 && (double)run->coefficient == (double)(Real)simulation->regular_coefficient) empty_cell_count += run->cell_count;
+        }
+    }
+    statistics->has_plane_waves = simulation->is_periodic[0] && simulation->is_periodic[1] && empty_cell_count == (int64_t)cells_per_side * cells_per_side && statistics->spectrum_side >= 16;
+
     for (int i = 0; i < simulation->charge_count; i++) {
         const Charge* charge = &simulation->charges[i];
         if (charge->motion.free_mass == 0.0 || statistics->pulse_species[charge->pulse] >= 0) continue;
@@ -132,6 +149,122 @@ void chargeStatisticsUpdate(ChargeStatistics* statistics, ThreadPool* pool, int 
         }
         for (int i = 0; i < ENERGY_COUNT; i++) statistics->energy_samples[i][place] = pass == 1 && has_field_energy ? (float)(statistics->energies[i] - statistics->first_energies[i]) : NAN;
     }
+}
+
+// In place. The count is a power of two up to MAX_SPECTRUM_SIDE, and cosines and sines have the ones of each part of a turn
+static void fourierTransform(double* real, double* imaginary, int count, const double* cosines, const double* sines) {
+    for (int i = 1, j = 0; i < count; i++) {
+        int bit = count / 2;
+        for (; j & bit; bit /= 2) j ^= bit;
+        j ^= bit;
+        if (i >= j) continue;
+        const double first = real[i], second = imaginary[i];
+        real[i] = real[j], imaginary[i] = imaginary[j];
+        real[j] = first, imaginary[j] = second;
+    }
+    for (int half = 1; half < count; half *= 2) {
+        for (int start = 0; start < count; start += 2 * half) {
+            for (int i = start; i < start + half; i++) {
+                const int angle = (i - start) * (count / (2 * half)), j = i + half;
+                const double x = real[j] * cosines[angle] + imaginary[j] * sines[angle], y = imaginary[j] * cosines[angle] - real[j] * sines[angle];
+                real[j] = real[i] - x, imaginary[j] = imaginary[i] - y;
+                real[i] += x, imaginary[i] += y;
+            }
+        }
+    }
+}
+
+struct SpectrumTask {
+    ChargeStatistics* statistics;
+    const Simulation* simulation;
+    double cosines[MAX_SPECTRUM_SIDE / 2], sines[MAX_SPECTRUM_SIDE / 2];
+};
+
+static void spectrumTask(ThreadPool* pool, int thread_index, int thread_count, void* data) {
+    const SpectrumTask* task = (const SpectrumTask*)data;
+    const ChargeStatistics* statistics = task->statistics;
+    const Simulation* simulation = task->simulation;
+    const int side = statistics->spectrum_side, block_side = statistics->block_side;
+    double *real = statistics->spectrum[0], *imaginary = statistics->spectrum[1];
+    // The average of each block, and the rows
+    for (int row = side * thread_index / thread_count; row < side * (thread_index + 1) / thread_count; row++) {
+        double *row_real = real + row * side, *row_imaginary = imaginary + row * side;
+        memset(row_real, 0, side * sizeof(double));
+        memset(row_imaginary, 0, side * sizeof(double));
+        for (int i = 0; i < block_side; i++) {
+            const Real* values = simulation->fields.velocity + (size_t)(row * block_side + i + 1 + simulation->first_row) * simulation->stride + simulation->first_column + 1;
+            for (int column = 0; column < side; column++) {
+                Real sum = 0;
+                for (int j = 0; j < block_side; j++) sum += values[column * block_side + j];
+                row_real[column] += (double)sum;
+            }
+        }
+        fourierTransform(row_real, row_imaginary, side, task->cosines, task->sines);
+    }
+    threadPoolBarrier(pool);
+    // The columns. The other half has the same, conjugated. The first part has the squares in the end
+    const int column_count = side / 2 + 1;
+    for (int column = column_count * thread_index / thread_count; column < column_count * (thread_index + 1) / thread_count; column++) {
+        double column_real[MAX_SPECTRUM_SIDE], column_imaginary[MAX_SPECTRUM_SIDE];
+        for (int row = 0; row < side; row++) column_real[row] = real[row * side + column], column_imaginary[row] = imaginary[row * side + column];
+        fourierTransform(column_real, column_imaginary, side, task->cosines, task->sines);
+        for (int row = 0; row < side; row++) real[row * side + column] = column_real[row] * column_real[row] + column_imaginary[row] * column_imaginary[row];
+    }
+}
+
+void chargeStatisticsUpdateSpectrum(ChargeStatistics* statistics, ThreadPool* pool, int thread_count, const Simulation* simulation, double averaging_time, bool continues) {
+    if (!statistics->has_plane_waves || statistics->point_count == 0) return;
+    if (!continues) statistics->mode_count = 0;
+    if (statistics->mode_count > 0 && ++statistics->updates_since_spectrum < SPECTRUM_UPDATE_INTERVAL) return;
+    statistics->updates_since_spectrum = 0;
+    const int side = statistics->spectrum_side, block_side = statistics->block_side;
+    static SpectrumTask task;
+    task.statistics = statistics;
+    task.simulation = simulation;
+    for (int i = 0; i < side / 2; i++) {
+        task.cosines[i] = cos(2.0 * M_PI * i / side);
+        task.sines[i] = sin(2.0 * M_PI * i / side);
+    }
+    threadPoolRun(pool, thread_count, spectrumTask, &task);
+
+    // What the averages of the blocks take from each wave, in one direction
+    double inverse_responses[MAX_SPECTRUM_SIDE / 2 + 1];
+    for (int i = 0; i <= side / 2; i++) {
+        const double response = i == 0 ? 1.0 : sin(M_PI * i / side) / (block_side * sin(M_PI * i / (side * block_side)));
+        inverse_responses[i] = 1.0 / (response * response);
+    }
+    double sums[MAX_SPECTRUM_SIDE / 2] = {};
+    int counts[MAX_SPECTRUM_SIDE / 2] = {};
+    for (int row = 0; row < side; row++) {
+        const int y = row <= side / 2 ? row : side - row;
+        for (int x = 0; x <= side / 2; x++) {
+            const int mode = (int)(sqrt((double)(x * x + y * y)) + 0.5), copies = x == 0 || x == side / 2 ? 1 : 2;
+            if (mode >= side / 2) break;
+            sums[mode] += copies * statistics->spectrum[0][row * side + x] * inverse_responses[x] * inverse_responses[y];
+            counts[mode] += copies;
+        }
+    }
+    // The temperature is twice the magnetic energy, field^2 / 2 in each unit of the area. The transform is the field by the number of cells
+    const double cell_count = (double)simulation->cells_per_side * simulation->cells_per_side, factor = 4.0 / (cell_count * cell_count);
+    double charge_temperature = 0.0;
+    for (int i = 0; i < statistics->species_count; i++) {
+        const ChargeSpecies* species = &statistics->species[i];
+        charge_temperature += 0.5 * (species->temperatures[0] + species->temperatures[1]) * species->count / statistics->point_count;
+    }
+
+    // All the time counts the same until the averages have as much as they remember
+    if (statistics->mode_count == 0) {
+        statistics->spectrum_start = simulation->time;
+        statistics->mode_charge_temperature = 0.0;
+        memset(statistics->mode_temperatures, 0, sizeof(statistics->mode_temperatures));
+    }
+    const double duration = simulation->time - statistics->spectrum_start;
+    double weight = 1.0;
+    if (statistics->mode_count > 0) weight = duration > 0.0 ? fmin((simulation->time - statistics->spectrum_time) / fmin(duration, averaging_time), 1.0) : 0.0;
+    statistics->mode_count = side / 2;
+    statistics->spectrum_time = simulation->time;
+    for (int i = 0; i < side / 2; i++) statistics->mode_temperatures[i] += weight * (factor * sums[i] / counts[i] - statistics->mode_temperatures[i]);
+    statistics->mode_charge_temperature += weight * (charge_temperature - statistics->mode_charge_temperature);
 }
 
 double equilibriumSpeedDensity(const ChargeStatistics* statistics, const ChargeSpecies* species, double speed) {

@@ -3326,6 +3326,49 @@ int main() {
             check(fabs(total - 1.0) < 1e-4 && (test == 3 || difference < 0.03), "wrong distribution of the speeds");
         }
 
+        // The temperature of some waves of known amplitude, also with grids that are reduced and with one that is not a power of two
+        for (int cells_per_side = 128; cells_per_side <= 512; cells_per_side += 128) {
+            arena.used = arena_start;
+            scratch.used = 0;
+            emptyScene(scene, {BOUNDARY_PERIODIC});
+            Motion motion = {{0.3, 0.0}};
+            motion.free_mass = 0.2;
+            sceneAddCharge(scene, {-0.3, 0.05}, 0.08, 1e-6, motion);
+            motion.velocity = {-0.3, 0.0};
+            sceneAddCharge(scene, {0.3, 0.05}, 0.08, 1e-6, motion);
+            if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, cells_per_side, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+            const int waves[3][2] = {{1, 0}, {3, -4}, {20, 35}}, rings[3] = {1, 5, 40};
+            const double amplitudes[3] = {0.3, 0.2, 0.1};
+            for (int row = 0; row < cells_per_side; row++) {
+                for (int column = 0; column < cells_per_side; column++) {
+                    double value = 0.7; // it is not a wave
+                    for (int i = 0; i < 3; i++) value += amplitudes[i] * cos(2.0 * M_PI * (waves[i][0] * (column + 0.5) + waves[i][1] * (row + 0.5)) / cells_per_side + i);
+                    simulation->fields.velocity[(size_t)(row + 1 + simulation->first_row) * simulation->stride + simulation->first_column + column + 1] = (Real)value;
+                }
+            }
+            chargeStatisticsStart(statistics, simulation);
+            chargeStatisticsUpdate(statistics, pool, core_count, simulation, false, false);
+            chargeStatisticsUpdateSpectrum(statistics, pool, 3, simulation, 1.0, false);
+            double temperatures[MAX_SPECTRUM_SIDE / 2];
+            memcpy(temperatures, statistics->mode_temperatures, sizeof(temperatures));
+            chargeStatisticsUpdateSpectrum(statistics, pool, core_count, simulation, 1.0, false);
+            check(memcmp(temperatures, statistics->mode_temperatures, sizeof(temperatures)) == 0, "the spectrum depends on the number of threads");
+            // The magnetic energy of each one is its amplitude squared, half of the temperature of all the modes of its ring
+            double error_sum = 0.0;
+            for (int ring = 1; ring < statistics->mode_count; ring++) {
+                int count = 0;
+                for (int y = -ring - 1; y <= ring + 1; y++) {
+                    for (int x = -ring - 1; x <= ring + 1; x++) count += (int)(hypot(x, y) + 0.5) == ring;
+                }
+                double exact = 0.0;
+                for (int i = 0; i < 3; i++) exact += rings[i] == ring ? 2.0 * amplitudes[i] * amplitudes[i] : 0.0;
+                error_sum += fabs(temperatures[ring] * count - exact);
+            }
+            printf("spectrum of %d cells, reduced to %d: errors of %.1e\n", cells_per_side, statistics->spectrum_side, error_sum);
+            check(statistics->has_plane_waves && statistics->mode_count == statistics->spectrum_side / 2 && error_sum < 1e-5, "the temperature of the waves is not right");
+            check(fabs(statistics->mode_charge_temperature - 0.5 * 0.2 * 0.3 * 0.3 * 2.0) < 1e-6, "wrong temperature of the charges for the waves");
+        }
+
         // While they move the total energy stays the same, also between two pushes. There the velocities come from the last force, that is less precise
         for (int interval = 1; interval <= 2; interval++) {
             arena.used = arena_start;

@@ -14,6 +14,8 @@
 
 const int MAX_SPEED_BINS = 48;
 const int MAX_STATISTICS_SAMPLES = 8192;
+const int MAX_SPECTRUM_SIDE = 256;        // points of the field that is transformed
+const int SPECTRUM_UPDATE_INTERVAL = 8;   // updates between two samples of the spectrum, that are almost the same if they are close
 
 struct ChargeSpecies {
     double charge, mass;
@@ -59,6 +61,17 @@ struct ChargeStatistics {
     float* times;
     float* temperature_samples[MAX_PULSES][2];
     float* energy_samples[ENERGY_COUNT]; // how much they have changed since the first ones
+
+    // Temperature of the waves of the magnetic field. In equilibrium the magnetic energy of each mode is half of the temperature, also with charges. Only in periodic
+    // domains that are empty apart from the charges, there the modes are plane waves. Index i has the ones with some i waves in the domain
+    bool has_plane_waves;
+    int spectrum_side, block_side; // the second one in cells
+    double mode_temperatures[MAX_SPECTRUM_SIDE / 2]; // averages
+    double mode_charge_temperature; // average in the same time, of all the charges that the fields push
+    int mode_count;                 // of the previous array, 0 until there is a sample
+    double spectrum_start, spectrum_time;
+    int updates_since_spectrum;
+    double* spectrum[2]; // real and imaginary parts
 };
 
 void chargeStatisticsInitialize(ChargeStatistics* statistics, MemoryArena* arena);
@@ -67,5 +80,7 @@ void chargeStatisticsStart(ChargeStatistics* statistics, const Simulation* simul
 // Everything at the instant of the wave. The energy of the fields is only computed if it is asked for, it reads the whole grid. continues is false if there
 // was some time without updates
 void chargeStatisticsUpdate(ChargeStatistics* statistics, ThreadPool* pool, int thread_count, const Simulation* simulation, bool has_field_energy, bool continues);
+// After the other one. averaging_time is the simulated time that the averages remember
+void chargeStatisticsUpdateSpectrum(ChargeStatistics* statistics, ThreadPool* pool, int thread_count, const Simulation* simulation, double averaging_time, bool continues);
 // The density that a species would have at some speed in equilibrium, with the same energy: the distribution of Maxwell, or the one of Jüttner with relativity
 double equilibriumSpeedDensity(const ChargeStatistics* statistics, const ChargeSpecies* species, double speed);

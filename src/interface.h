@@ -167,6 +167,8 @@ struct Interface {
     // Of the charges that the fields push. The main program only computes them while they are shown
     bool statistics_are_shown;
     bool energies_are_shown; // also shown, the ones of the fields take longer
+    bool spectrum_is_shown;  // the same
+    float spectrum_averaging_time;
     const ChargeStatistics* statistics;
     int shown_species;
     float shown_statistics_time;

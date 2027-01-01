@@ -79,6 +79,7 @@ r = "#include <stdlib.h>\n#include <unistd.h>\n" + r
 
 # The capture and what is shown. Older versions only had waves
 visualization = quantities = ""
+m = once(m, "glfwCreateWindow(1280, 800,", 'glfwCreateWindow(1280, getenv("WINDOW_HEIGHT") ? atoi(getenv("WINDOW_HEIGHT")) : 800,')
 advance = "while (simulation->time < until) simulationAdvance(simulation, pool, interface->thread_count, simulation->time_step, 50, INFINITY);"
 if "simulationWriteQuantity" in m:
     visualization = r'''            if (getenv("PALETTE")) interface->settings.palette = atoi(getenv("PALETTE"));
@@ -104,7 +105,7 @@ if "simulationWriteQuantity" in m:
 
 flow = r'''{ static double flow_start = simulation->time; if (simulation->time == flow_start || !interface->has_flows) flow_start = simulation->time; float weight = simulation->time > flow_start ? fminf(1.0f, (simulation->time - flow_last_time) / fmin(simulation->time - flow_start, interface->averaging_time)) : 1.0f;
             if (getenv("ARROWS") || getenv("PROFILE") || getenv("MEASURES") || getenv("QUANTITY")) { simulationAverageFlow(simulation, pool, interface->thread_count, flows, weight, nullptr, interface->settings.grid_size, 0.0f); interface->has_flows = true; flow_start_time = flow_start; flow_last_time = simulation->time; } }'''
-advance = advance.replace("STATISTICS", 'if (getenv("STATISTICS")) { simulationUpdateStaticField(simulation, pool, interface->thread_count, false); chargeStatisticsUpdate(statistics, pool, interface->thread_count, simulation, true, true); }' if "statistics_are_shown" in m else "")
+advance = advance.replace("STATISTICS", 'if (getenv("STATISTICS")) { simulationUpdateStaticField(simulation, pool, interface->thread_count, false); chargeStatisticsUpdate(statistics, pool, interface->thread_count, simulation, true, true); chargeStatisticsUpdateSpectrum(statistics, pool, interface->thread_count, simulation, interface->spectrum_averaging_time, true); }' if "statistics_are_shown" in m else "")
 advance = advance.replace("FLOW", flow if "simulationAverageFlow" in m else "")
 
 # Main loop: time of each part of the frame. See frame_times.sh for the variables
