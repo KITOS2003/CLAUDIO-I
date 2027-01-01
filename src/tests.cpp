@@ -468,6 +468,29 @@ int main() {
             printf("shapes across the edges %d: highest %.2e -> %.2e after %.0f\n", test, highest[0], highest[1], simulation->time);
             check(highest[1] < 0.02, "the waves stay in the absorbing layers");
         }
+
+        // Without charges there can't be a static field when the waves have gone away
+        {
+            arena.used = reflection_start;
+            emptyScene(scenes, {BOUNDARY_ABSORBING});
+            sceneAddPulse(scenes, {-0.5, 0.2}, 0.1, 1.0);
+            if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scenes, 64, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+            double highest[2][2] = {};
+            for (int moment = 0; moment < 2; moment++) {
+                const double end_time = moment == 0 ? 20.0 : 100.0;
+                simulationAdvance(simulation, pool, core_count, simulation->time_step, (int)ceil((end_time - simulation->time) / simulation->time_step), INFINITY);
+                static float electric_field[2 * 64 * 64];
+                simulationElectricField(simulation, pool, core_count, electric_field, 64);
+                for (int i = 0; i < 64 * 64; i++) {
+                    const double values[2] = {hypot(electric_field[2 * i], electric_field[2 * i + 1]), fabs(simulationWave(simulation)[simulationCell(simulation, i % 64, i / 64)])};
+                    for (int j = 0; j < 2; j++) {
+                        if (!(values[j] <= highest[moment][j])) highest[moment][j] = values[j]; // also NaN
+                    }
+                }
+            }
+            printf("left by a pulse: electric field %.1e at 20 and %.1e at 100, magnetic field %.1e and %.1e\n", highest[0][0], highest[1][0], highest[0][1], highest[1][1]);
+            check(highest[0][0] < 1e-5 && highest[1][0] < 2e-6 && highest[1][1] < 5e-5, "the absorbing edges leave a static field");
+        }
     }
 
     // Scene files: the ones of the project, and errors that must be explained

@@ -16,7 +16,7 @@ card. The rest of what was asked for is finished, except the TODOs. The git repo
     build/tests_release
     build/gpu_tests_release       # the graphics card against the processor
 
-Lenses that conduct are in the branch `ohmic-conductors`, not merged yet. `main` has everything else, `maxwell-prototype` was merged on 2027-01-01. The images of the README are made with `tools/screenshot.sh`. The user decides when to push to GitHub (`origin`).
+Lenses that conduct are in the branch `ohmic-conductors`, and the absorbing edges without a static field left in `absorbing-layers`, that starts from it. None of them is merged yet. `main` has everything else, `maxwell-prototype` was merged on 2027-01-01. The images of the README are made with `tools/screenshot.sh`. The user decides when to push to GitHub (`origin`).
 
 ## The main loop, a leapfrog (2026-12-31)
 
@@ -114,9 +114,8 @@ the user: first everything with still shapes, then the graphics card, and shapes
   what changes, so the magnetic field doesn't notice. Where nothing moves it is only done when something shows it
   (`simulationUpdateStaticField`), else in each fold. While a charge fades it takes 0.1 s per frame at 1024 with the energy or the electric field
 - The layers can't have static fields, so they don't see it (`edge_slopes`). Next to open edges the field that conductors and glass
-  add is wrong: 2% for a conductor that is a quarter of the way to them. And in the cells at the edges the layers change little by
-  little the field of what faded: 0.01 inside of 0.8 and up to 0.1 at the edge, 4 units of time after a charge of 1 left, and it grows. To solve it the layers
-  would need a frequency shift (absorption / (a + i w)), that changes all the scenes
+  add is wrong: 2% for a conductor that is a quarter of the way to them. In the cells at the edges the layers changed little by
+  little the field of what faded, up to 0.8 after a long time. With the frequency shift (see "Absorbing edges") it stays at 0.012 at the edge and 0.001 in the rest, after a charge of 1 left
 - Computing it takes longer the start of scenes with charges: at 1024 from 0.07 to 0.3 seconds in total, the most in `smith_purcell` (0.03 before)
 - Sources are integrated too. In a closed box w grows like the average of H by the time, the same everywhere: it changes nothing
 
@@ -172,7 +171,8 @@ It is `Shape.conductivity` of a lens (`conductivity` in the files). Branch `ohmi
 - Not done: conductors that move (moving shapes are off), and in the graphics card (off). A charge inside of a conductor leaves a seam in the lines
 - Next to a wall with a fixed field, what is between the wall and the cell also decays (`wall_rate`). An obstacle of that type that crosses the surface of a conductor sends a weak wave at the start if there are
   charges (1e-2 with a charge of 1): the static field doesn't have both things exactly. Not done either: that decay in the corners where a fixed edge meets an absorbing one
-- Known limit, from before: absorbing edges don't see the static field of what is inside. A conductor that starts without charge ends 3.5% away from the static field of a start with it, and 0.3% with other edges
+- Known limit, from before: absorbing edges don't see the static field of what is inside. A conductor that starts without charge ended 3.5% away from the static field of a start with it, and 0.3% with other edges. With the
+  frequency shift of the layers it doesn't go away with time: 1.5% of the field of a domain 4 times as wide, before 3.9% at t = 160
 - Scenes: `skin_depth`, `charging`, `resistive_drag` and `shield`
 
 ## Statistics of the charges (2027-01-01)
@@ -750,9 +750,12 @@ Visualization update, 2026-12-30
   Use `simulationCell` to find a cell of the domain. `CutCells` only has the domain, with its own stride
 - The layers repeat the last cells of the domain, so lenses and walls that cross an edge go on in them. The
   absorption of each edge follows its fastest medium
-- After the waves leave, a static electric field stays and enters slowly from the edges. Seen by the user in `shield` on 2027-01-01, it is the same with an empty scene, with any resolution and in `double`: after a pulse of 2 it
-  is 1e-4 at the edges from t = 15 to 40 and goes down after it, where the exact one would be 1e-7. H is right. The automatic range of the colors goes down to 1e-4, so it fills all the colors. To solve it the layers need the
-  frequency shift, see "The analogy with electromagnetism"
+- The stretch has a frequency shift, absorption / (shift + i w), since 2027-01-01 (`LAYER_SHIFT`). Without it a static electric field stayed after the waves left and entered slowly from the edges, seen by the user in
+  `shield`. At 256, maximum of the electric field at t = 20 and 40, before -> now: 1.2e-4 and 1.1e-4 -> 9e-6 and 1.9e-6 in `shield`, 9.8e-5 and 8.3e-5 -> 2e-6 and 8e-7 without lenses. The reflections are the same
+- What is left is a constant magnetic field, 2e-5 after a pulse of 2, that takes some 100 units of time to go away. It was 3e-6 at t = 40. For that the layers end in a wall that absorbs (`layer_end_factor`), with a closed one it
+  stayed forever. Shifts of 0.3 to 1 are similar, with 2 both fields are 10 times bigger
+- The integrals of the wave for the shift (`LAYER_VALUES`) need the same means in time as the ones of the fluxes, that makes them implicit. With the simple way cut cells at the edges made the waves grow, after hundreds of units of time
+- It costs nothing that can be measured from 512 up, and some 20% at 256 (0.024 -> 0.029 ms per step). The shaders of the graphics card (off) don't have the shift
 - Absorbing boundaries of shapes are still the simple condition, and reflect as before
 - Rejected: gradual damping, it needs layers longer than the wave (80 cells still reflect 25% at 75 degrees), and
   stretching the coordinates too, that doesn't help

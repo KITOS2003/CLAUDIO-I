@@ -40,7 +40,7 @@ static const int MAX_UNCORRECTED_CHARGES = 256; // see updateStaticField
 static const double MAX_FADED_PART = 1.0 / 16.0; // of a charge, before the field that it leaves at an absorbing edge is taken away
 
 // Waves that arrive at an absorbing edge go on in a layer of hidden cells, a perfectly matched
-// layer. There the direction x across the edge is stretched by s = 1 + absorption / (i w):
+// layer. There the direction x across the edge is stretched by s = 1 + absorption / (shift + i w):
 //
 //     (i w)^2 sx sy u = d/dx (sy / sx du/dx) + d/dy (sx / sy du/dy)
 //
@@ -48,12 +48,24 @@ static const double MAX_FADED_PART = 1.0 / 16.0; // of a charge, before the fiel
 // reflects something: less than 0.2% up to 60 degrees and 0.7% at 75. In time, each flux f has
 // something added that starts at zero:
 //
-//     g_t = (absorption along the face - absorption across it) f - absorption across it * g
+//     g_t = (absorption along the face - absorption across it) f - (shift + absorption across it) g
+//
+// Without the shift the stretch of what doesn't change in time would be infinite, and the waves left a static electric
+// field at the edges that grew during a long time. With it the static fields go out, but more of them arrives to the
+// end of the layer. There a wall absorbs what arrives straight, or a constant magnetic field would stay forever.
+//
+// The left side of the equation, with j_t = wave - shift * j and k_t = j - shift * k:
+//
+//     i w sx sy wave = wave_t + (ax + ay) (wave - shift * j) + ax ay (j - shift * k)
+//
+// The means in time of j and k are the same as the ones of g. Then sx or sy is exactly equal at both sides where
+// nothing crosses the faces across the edge. With other means the waves grow there.
 //
 // This is only right if nothing changes across the edge, so the last cells of the domain are
 // repeated in all the layer. The absorption is absorption(t) = MAX_LAYER_ABSORPTION * t^1.5
 // from the edge, t = 0, to the end of the layer. With more, time steps would be smaller.
 static const double MAX_LAYER_ABSORPTION = 2.0; // c / cell_size
+static const double LAYER_SHIFT = 0.5; // c / half of the side of the domain. With less the static fields last more, with more the magnetic field that is left is bigger
 
 enum CellState {
     CELL_SOLID,
@@ -102,7 +114,7 @@ size_t simulationArenaSize(int cells_per_side) {
     const size_t charge_values = (size_t)CHARGE_VALUES_PER_SIDE * side + MAX_CHARGES * CHARGE_EXTRA_VALUES;
     const size_t charge_buffers = charge_values * (MOMENT_SLOTS * sizeof(Real) + 3 * sizeof(double) / 4 + 2 * sizeof(int)) + (size_t)MAX_CHARGES * (MOMENT_SLOTS * 96 + MAX_THREADS * 32 + 1024 + sizeof(StillCharge))
         + (MAX_PULSES * 20000 + 48 * side) * 8 * sizeof(Real);
-    const size_t row_buffers = LAYER_FIELDS * (2 * LAYER_CELLS + PACKED_LAYER_COLUMNS) * side * sizeof(Real) + 4 * side * (6 * sizeof(Real) + 16 * sizeof(LayerSource))
+    const size_t row_buffers = LAYER_VALUES * (2 * LAYER_CELLS + PACKED_LAYER_COLUMNS) * side * sizeof(Real) + 4 * side * (6 * sizeof(Real) + 16 * sizeof(LayerSource))
         + (size_t)MAX_THREADS * THREAD_ROWS * (side + 16) * sizeof(Real) + charge_buffers;
     return row_buffers + cells * (2 * sizeof(Real) + sizeof(double) + 2 + sizeof(IrregularCell) + sizeof(RegularRun) + sizeof(CellRun) + sizeof(BoundarySource) + sizeof(BoundaryPoint) + sizeof(Vector2) + 12 * sizeof(Real) + 2
         + BEAM_VALUES_PER_CELL * sizeof(Real)) + cells / CELLS_PER_BEAM_RUN * sizeof(BeamRun) + 3 * 1024 * 1024; // the last part is also for ChargeCores
@@ -2913,6 +2925,8 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
     simulation->center_is_solid = memoryArenaPushArrayUncleared<uint8_t>(arena, cell_count);
     simulation->mass = memoryArenaPushArrayUncleared<double>(arena, cell_count);
     if (simulation->has_layers) {
+        simulation->layer_shift = LAYER_SHIFT * scene->wave_speed;
+        simulation->layer_end_factor = simulation->cell_size / scene->wave_speed;
         const size_t flux_count = layerRowOffset(simulation, simulation->rows + 1);
         for (Real*& fluxes : simulation->fields.layer_fluxes) fluxes = memoryArenaPushArray<Real>(arena, flux_count);
     }
@@ -3354,7 +3368,7 @@ bool simulationMakeMovable(Simulation* simulation, MemoryArena* arena, size_t ar
         includeStaticField(simulation);
     }
     const double static_time = simulation->static_time;
-    const size_t kept_size = (2 * cell_count + LAYER_FIELDS * flux_count + 2 * slope_count + 4 * edge_count) * sizeof(Real) + cell_count, scratch_capacity = scratch->capacity;
+    const size_t kept_size = (2 * cell_count + LAYER_VALUES * flux_count + 2 * slope_count + 4 * edge_count) * sizeof(Real) + cell_count, scratch_capacity = scratch->capacity;
     scratch->used = scratch_start;
     if (memoryArenaAvailable(scratch) < kept_size + 64) {
         snprintf(error, error_size, "there is not enough memory to drag a shape");
@@ -3362,11 +3376,11 @@ bool simulationMakeMovable(Simulation* simulation, MemoryArena* arena, size_t ar
     }
     scratch->capacity = (scratch->capacity - kept_size) & ~(size_t)63;
     Real* const kept_values = (Real*)(scratch->base + scratch->capacity);
-    uint8_t* const had_fluid = (uint8_t*)(kept_values + 2 * cell_count + LAYER_FIELDS * flux_count + 2 * slope_count + 4 * edge_count);
-    Real* const kept_slopes = kept_values + 2 * cell_count + LAYER_FIELDS * flux_count;
+    uint8_t* const had_fluid = (uint8_t*)(kept_values + 2 * cell_count + LAYER_VALUES * flux_count + 2 * slope_count + 4 * edge_count);
+    Real* const kept_slopes = kept_values + 2 * cell_count + LAYER_VALUES * flux_count;
     memcpy(kept_values, simulation->fields.displacement, cell_count * sizeof(Real));
     memcpy(kept_values + cell_count, simulation->fields.velocity, cell_count * sizeof(Real));
-    for (int i = 0; i < LAYER_FIELDS && flux_count > 0; i++) memcpy(kept_values + 2 * cell_count + i * flux_count, simulation->fields.layer_fluxes[i], flux_count * sizeof(Real));
+    for (int i = 0; i < LAYER_VALUES && flux_count > 0; i++) memcpy(kept_values + 2 * cell_count + i * flux_count, simulation->fields.layer_fluxes[i], flux_count * sizeof(Real));
     for (int i = 0; i < 2; i++) memcpy(kept_slopes + i * slope_count, simulation->slopes[i], slope_count * sizeof(Real));
     for (int i = 0; i < 4; i++) memcpy(kept_slopes + 2 * slope_count + i * edge_count, simulation->edge_slopes[i], edge_count * sizeof(Real));
     memcpy(had_fluid, simulation->has_fluid, cell_count);
@@ -3398,7 +3412,7 @@ bool simulationMakeMovable(Simulation* simulation, MemoryArena* arena, size_t ar
         Real* const values[2] = {simulation->fields.displacement, simulation->fields.velocity};
         for (int j = 0; j < 2; j++) values[j][cell] = !simulation->has_fluid[cell] ? (Real)0 : count > 0 ? (Real)(sums[j] / count) : kept_values[j * cell_count + cell];
     }
-    for (int i = 0; i < LAYER_FIELDS && flux_count > 0; i++) memcpy(simulation->fields.layer_fluxes[i], kept_values + 2 * cell_count + i * flux_count, flux_count * sizeof(Real));
+    for (int i = 0; i < LAYER_VALUES && flux_count > 0; i++) memcpy(simulation->fields.layer_fluxes[i], kept_values + 2 * cell_count + i * flux_count, flux_count * sizeof(Real));
     return true;
 }
 
@@ -4413,11 +4427,11 @@ static inline __attribute__((always_inline)) void leapfrogLayerCells(const Leapf
     const size_t above = simulation->is_periodic[1] && row == rows ? stride + first_column : row_start + stride;
     const bool is_in_domain = row > simulation->first_row && row <= simulation->first_row + n, is_left = first_column <= simulation->first_column;
     const AbsorbingLayer* layer = &simulation->layers[!is_in_domain ? (row <= simulation->first_row ? EDGE_BOTTOM : EDGE_TOP) : is_left ? EDGE_LEFT : EDGE_RIGHT];
-    const Real time_step = (Real)task->time_step, half_step = (Real)(0.5 * task->time_step);
+    const Real time_step = (Real)task->time_step, half_step = (Real)(0.5 * task->time_step), shift = (Real)simulation->layer_shift;
     const Real *__restrict u = simulation->fields.displacement + row_start;
     Real* __restrict v = simulation->fields.velocity + row_start;
-    Real* added[LAYER_FIELDS];
-    for (int field = 0; field < LAYER_FIELDS; field++) added[field] = simulation->fields.layer_fluxes[field] + layerRowOffset(simulation, row) + first_column + (is_in_domain && !is_left ? rightLayerShift(simulation) : 0);
+    Real* added[LAYER_VALUES];
+    for (int field = 0; field < LAYER_VALUES; field++) added[field] = simulation->fields.layer_fluxes[field] + layerRowOffset(simulation, row) + first_column + (is_in_domain && !is_left ? rightLayerShift(simulation) : 0);
 
     // Slopes across the left faces, one more than cells, the lower ones and the upper ones
     const size_t row_stride = threadRowStride(simulation);
@@ -4440,12 +4454,12 @@ static inline __attribute__((always_inline)) void leapfrogLayerCells(const Leapf
         const Real across = layer->across[is_in_domain ? row : 0];
         Real* __restrict left_added = added[0];
         for (int i = 0; i <= count; i++) {
-            const Real flux = (is_in_domain ? across : fluxes[i]) * left_slopes[i], previous = left_added[i], half_absorption = half_step * face_absorptions[i];
+            const Real flux = (is_in_domain ? across : fluxes[i]) * left_slopes[i], previous = left_added[i], half_absorption = half_step * (shift + face_absorptions[i]);
             const Real next = ((1 - half_absorption) * previous + time_step * (row_absorption - face_absorptions[i]) * flux) / (1 + half_absorption);
             left_added[i] = next;
             left_slopes[i] = flux + (Real)0.5 * (previous + next);
         }
-        // Nothing comes from the end of the layer
+        // The wall at the end of the layer is in the damping of the last cells
         if (is_in_domain) left_slopes[is_left ? 0 : count] = left_added[is_left ? 0 : count] = 0;
     }
 
@@ -4463,27 +4477,38 @@ static inline __attribute__((always_inline)) void leapfrogLayerCells(const Leapf
 
     const Real *__restrict absorptions = simulation->column_absorptions + first_column;
     const Real lower_absorption = simulation->row_face_absorptions[row], upper_absorption = row == rows ? (Real)0 : simulation->row_face_absorptions[row + 1];
-    const Real lower_kept = (1 - half_step * lower_absorption) / (1 + half_step * lower_absorption), lower_step = time_step / (1 + half_step * lower_absorption);
-    const Real upper_kept = (1 - half_step * upper_absorption) / (1 + half_step * upper_absorption), upper_step = time_step / (1 + half_step * upper_absorption);
+    const Real lower_kept = (1 - half_step * (shift + lower_absorption)) / (1 + half_step * (shift + lower_absorption)), lower_step = time_step / (1 + half_step * (shift + lower_absorption));
+    const Real upper_kept = (1 - half_step * (shift + upper_absorption)) / (1 + half_step * (shift + upper_absorption)), upper_step = time_step / (1 + half_step * (shift + upper_absorption));
     const Real side_bottom = layer->along[is_in_domain ? row : 0], side_top = layer->along[is_in_domain ? row + 1 : 0], side_walls = layer->walls[is_in_domain ? row : 0];
     const Real side_factor = layer->factors[is_in_domain ? row : 0], side_damping = layer->dampings[is_in_domain ? row : 0];
-    const Real has_bottom = row > 1, has_top = row < rows;
+    const Real has_bottom = row > 1, has_top = row < rows, is_end_row = row == 1 || row == rows;
+    // The wall at the end of the layer, in the last cells
+    const Real end_factor = (Real)simulation->layer_end_factor;
+    const Real left_end = simulation->first_column > 0 && !is_in_domain ? layer->along[2] : (Real)0, right_end = simulation->columns > simulation->first_column + n && !is_in_domain ? layer->along[simulation->columns] : (Real)0;
     const Real *__restrict across = layer->across + (is_in_domain ? 0 : first_column), *__restrict walls = layer->walls + (is_in_domain ? 0 : first_column);
     const Real *__restrict factors = layer->factors + (is_in_domain ? 0 : first_column), *__restrict dampings = layer->dampings + (is_in_domain ? 0 : first_column);
-    Real *__restrict bottom_added = added[1], *__restrict wall_added = added[2], *__restrict top_added = added[3];
+    Real *__restrict bottom_added = added[1], *__restrict wall_added = added[2], *__restrict top_added = added[3], *__restrict integrals = added[4], *__restrict second_integrals = added[5];
+    const Real shift_kept = (1 - half_step * shift) / (1 + half_step * shift), shift_step = time_step / (1 + half_step * shift), half_shift_step = (Real)0.5 * shift_step;
 #pragma GCC ivdep
     for (int i = 0; i < count; i++) {
         const Real bottom = (is_in_domain ? side_bottom : has_bottom * across[i]) * bottom_slopes[i], top = (is_in_domain ? side_top : has_top * across[i]) * top_slopes[i];
         const Real wall = (is_in_domain ? side_walls : walls[i]) * u[i] - wall_sources[i], absorption = absorptions[i];
         const Real next_bottom = lower_kept * bottom_added[i] + lower_step * (absorption - lower_absorption) * bottom;
         const Real next_top = upper_kept * top_added[i] + upper_step * (absorption - upper_absorption) * top;
-        const Real next_wall = wall_added[i] + time_step * (absorption + row_absorption) * wall;
+        const Real next_wall = shift_kept * wall_added[i] + shift_step * (absorption + row_absorption) * wall;
+        // The integrals at the end have a part of the new wave, that goes to the other side of the equation
+        const Real integral = shift_kept * integrals[i] + half_shift_step * v[i], second = shift_kept * second_integrals[i] + half_shift_step * (integrals[i] + integral);
+        const Real both = absorption * row_absorption, returned = (absorption + row_absorption) * shift - both, second_returned = both * shift;
+        const Real implicit = half_step * half_shift_step * (returned + half_shift_step * second_returned);
         const Real force = (left_slopes[i + 1] - left_slopes[i]) + (top - bottom) - wall + (Real)0.5 * ((top_added[i] + next_top) - (bottom_added[i] + next_bottom) - (wall_added[i] + next_wall));
-        const Real damping = half_step * (absorption + row_absorption + (is_in_domain ? side_damping : dampings[i]));
-        v[i] = ((1 - damping) * v[i] + time_step * ((is_in_domain ? side_factor : factors[i]) * force - absorption * row_absorption * u[i])) / (1 + damping);
+        const Real end = is_in_domain ? (Real)0 : is_end_row * across[i] + (i == 0 ? left_end : 0) + (i == count - 1 ? right_end : 0);
+        const Real damping = half_step * (absorption + row_absorption + (is_in_domain ? side_damping : dampings[i]) + end_factor * (is_in_domain ? side_factor : factors[i]) * end);
+        v[i] = ((1 - damping) * v[i] + time_step * (is_in_domain ? side_factor : factors[i]) * force + half_step * (returned * (integrals[i] + integral) + second_returned * (second_integrals[i] + second))) / (1 + damping - implicit);
         bottom_added[i] = next_bottom;
         top_added[i] = next_top;
         wall_added[i] = next_wall;
+        integrals[i] = integral + half_shift_step * v[i];
+        second_integrals[i] = second + half_shift_step * half_shift_step * v[i];
     }
 }
 
@@ -4496,14 +4521,15 @@ static inline __attribute__((always_inline)) void leapfrogSideCells(const Leapfr
     const size_t above = simulation->is_periodic[1] && row == simulation->rows ? stride + first_column : row_start + stride;
     const size_t added_start = layerRowOffset(simulation, row) + first_column + (is_left ? 0 : rightLayerShift(simulation));
     const AbsorbingLayer* layer = &simulation->layers[is_left ? EDGE_LEFT : EDGE_RIGHT];
-    const Real time_step = (Real)task->time_step, half_step = (Real)(0.5 * task->time_step);
+    const Real time_step = (Real)task->time_step, half_step = (Real)(0.5 * task->time_step), shift = (Real)simulation->layer_shift;
     const Real *__restrict u = simulation->fields.displacement + row_start, *__restrict slopes = simulation->slopes[0] + row_start;
     const Real *__restrict bottom_slopes = simulation->slopes[1] + row_start, *__restrict top_slopes = simulation->slopes[1] + above;
     Real* __restrict v = simulation->fields.velocity + row_start;
     Real* const* fluxes = simulation->fields.layer_fluxes;
-    Real *__restrict left_added = fluxes[0] + added_start, *__restrict bottom_added = fluxes[1] + added_start, *__restrict wall_added = fluxes[2] + added_start, *__restrict top_added = fluxes[3] + added_start;
+    Real *__restrict left_added = fluxes[0] + added_start, *__restrict bottom_added = fluxes[1] + added_start, *__restrict wall_added = fluxes[2] + added_start, *__restrict top_added = fluxes[3] + added_start, *__restrict integrals = fluxes[4] + added_start;
+    const Real shift_kept = (1 - half_step * shift) / (1 + half_step * shift), shift_step = time_step / (1 + half_step * shift), half_shift_step = (Real)0.5 * shift_step;
 
-    // Nothing comes from the end of the layer. The other end is the edge of the domain, that doesn't absorb, and the layers don't see the static field that there is there
+    // The wall at the end of the layer is in the damping of the last cell. The other end is the edge of the domain, that doesn't absorb, and the layers don't see the static field that there is there
     Real left[LAYER_CELLS + 1];
     {
         const Real* __restrict face_absorptions = simulation->column_face_absorptions + first_column;
@@ -4511,7 +4537,7 @@ static inline __attribute__((always_inline)) void leapfrogSideCells(const Leapfr
         const int first = is_left ? 0 : 1, end = is_left ? 0 : LAYER_CELLS, edge = is_left ? LAYER_CELLS : 0;
 #pragma GCC ivdep
         for (int i = first; i < first + LAYER_CELLS; i++) {
-            const Real flux = across * slopes[i], previous = left_added[i], half_absorption = half_step * face_absorptions[i];
+            const Real flux = across * slopes[i], previous = left_added[i], half_absorption = half_step * (shift + face_absorptions[i]);
             const Real next = ((1 - half_absorption) * previous - time_step * face_absorptions[i] * flux) / (1 + half_absorption);
             left_added[i] = next;
             left[i] = flux + (Real)0.5 * (previous + next);
@@ -4525,14 +4551,18 @@ static inline __attribute__((always_inline)) void leapfrogSideCells(const Leapfr
         if (source->position == row) wall_source += (Real)(source->coefficient * task->boundary_values[step][source->boundary_condition]);
     }
     const Real* __restrict absorptions = simulation->column_absorptions + first_column;
+    Real end_dampings[LAYER_CELLS] = {};
+    end_dampings[is_left ? 0 : LAYER_CELLS - 1] = (Real)simulation->layer_end_factor * layer->factors[row] * layer->across[row];
     const Real side_bottom = layer->along[row], side_top = layer->along[row + 1], side_walls = layer->walls[row], factor = layer->factors[row], side_damping = layer->dampings[row];
 #pragma GCC ivdep
     for (int i = 0; i < LAYER_CELLS; i++) {
-        const Real bottom = side_bottom * bottom_slopes[i], top = side_top * top_slopes[i], wall = side_walls * u[i] - wall_source, absorption = absorptions[i], step_absorption = time_step * absorption;
-        const Real next_bottom = bottom_added[i] + step_absorption * bottom, next_top = top_added[i] + step_absorption * top, next_wall = wall_added[i] + step_absorption * wall;
+        const Real bottom = side_bottom * bottom_slopes[i], top = side_top * top_slopes[i], wall = side_walls * u[i] - wall_source, absorption = absorptions[i], shifted_absorption = shift_step * absorption;
+        const Real next_bottom = shift_kept * bottom_added[i] + shifted_absorption * bottom, next_top = shift_kept * top_added[i] + shifted_absorption * top, next_wall = shift_kept * wall_added[i] + shifted_absorption * wall;
+        const Real integral = shift_kept * integrals[i] + half_shift_step * v[i], returned = half_step * shift * absorption;
         const Real force = (left[i + 1] - left[i]) + (top - bottom) - wall + (Real)0.5 * ((top_added[i] + next_top) - (bottom_added[i] + next_bottom) - (wall_added[i] + next_wall));
-        const Real damping = half_step * (absorption + side_damping);
-        v[i] = ((1 - damping) * v[i] + time_step * (factor * force)) / (1 + damping);
+        const Real damping = half_step * (absorption + side_damping + end_dampings[i]);
+        v[i] = ((1 - damping) * v[i] + time_step * (factor * force) + returned * (integrals[i] + integral)) / (1 + damping - returned * half_shift_step);
+        integrals[i] = integral + half_shift_step * v[i];
         bottom_added[i] = next_bottom;
         top_added[i] = next_top;
         wall_added[i] = next_wall;

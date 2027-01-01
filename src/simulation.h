@@ -117,6 +117,7 @@ struct StillCharge {
 // Of the layers behind the absorbing edges, see simulation.cpp. What they add to the flux
 // from the left, to the one from below, to the one that goes to walls and to the one to above.
 const int LAYER_FIELDS = 4;
+const int LAYER_VALUES = LAYER_FIELDS + 2; // and j and k, integrals of the wave
 const int LAYER_CELLS = 12;          // thickness of the layers behind the absorbing edges
 const int PACKED_LAYER_COLUMNS = 32; // of the left and right layers together, with the faces at both sides
 
@@ -126,7 +127,7 @@ const int PACKED_LAYER_COLUMNS = 32; // of the left and right layers together, w
 struct SimulationFields {
     Real* displacement;
     Real* velocity;
-    Real* layer_fluxes[LAYER_FIELDS]; // see layerRowOffset. Null without layers
+    Real* layer_fluxes[LAYER_VALUES]; // see layerRowOffset. Null without layers
 };
 
 // Oscillating walls that go on inside of a layer
@@ -237,6 +238,8 @@ struct Simulation {
     // the centers of the cells, and in their left or lower faces
     Real *column_absorptions, *column_face_absorptions;
     Real *row_absorptions, *row_face_absorptions;
+    double layer_shift;
+    double layer_end_factor; // of the wall at the end of the layers that absorbs
     double* mass;             // relative to a full cell outside of the lenses
 
     RegularRun* regular_runs;
