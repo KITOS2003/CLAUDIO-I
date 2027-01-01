@@ -52,6 +52,7 @@ struct IrregularCell {
     Real diagonal;                   // sum of all fluxes that leave the cell
     Real damping;
     Real wall_coefficient;           // the part of diagonal that goes to walls with a fixed value
+    bool has_squares; // it also gets the forces of some ConductingSquare
     Real wall_push; // acceleration for each unit of time since wall_time, only next to a moving Dirichlet boundary
 };
 
@@ -146,6 +147,47 @@ struct AbsorbingLayer {
     int source_count;
     double max_stiffness;
 };
+
+// Lenses that conduct have a current J = conductivity * E, and the slopes inside of them decay at a rate of conductivity / slope_ratio. Nothing else is needed for the
+// charge that appears in their surface: it is the sum of the slopes around the squares between four centers, that only changes with the currents.
+//
+// A face whose two centers have all the same between them, or that is too complex for a ConductingSquare. The rate is the one of the means
+struct ConductingRun {
+    int first_face, face_count;
+    Real rate;
+};
+// To advance them some time. The slopes are multiplied by the first one before adding what comes from the waves and the charges, as if they were not in a
+// conductor, and by the second one after it. Together it is the exact exponential, with any conductivity
+struct ConductingRunStep {
+    Real before, after;
+};
+
+// A square between the centers of four cells that the surface of a conductor crosses. The charge there makes the electric displacement across it jump, and the slopes
+// between the centers don't say how much there is at each side. So it has its own state: the slope along the surface at each side, that is the displacement across
+// it, and the electric field along it, that is the same in both.
+//
+//     W state_t = -R state + B^T H        and the force on the waves of the corners is  -B state
+//
+// with W = W0 + W1 and R = rate0 W0 + rate1 W1, one of each side. Both parts of W are positive, so the energy can only decrease, no matter how small the
+// parts are or how much they conduct
+struct ConductingSquare {
+    int row, column;         // of its upper right corner, in the grid
+    Vector2 normal;          // towards the first side
+    uint8_t corner_sides[4]; // lower left, lower right, upper left and upper right, like all the corners
+    double parts[4];         // of the sides of the square, that are in the first side: bottom, top, left and right
+    double stiffness[2], rates[2];
+    double forces[4][3];     // B
+    double weights[2], mixed[2], along[2]; // W0 = [weight, mixed; mixed, along] in its own two states
+};
+struct SquareForces {
+    int corners[4]; // cells
+    Real values[4][3]; // B with c^2, the cell size and the mass of each one
+};
+struct SquareStep {
+    Real keeps[3][3], drives[3][4];
+};
+// For the steps, to go back from the slopes to the time of the wave, and any other one
+enum ConductorDuration { CONDUCTOR_STEP, CONDUCTOR_SHOWN, CONDUCTOR_OTHER, CONDUCTOR_DURATION_COUNT };
 
 // How the charges that the fields push advance
 enum ChargeMethod {
@@ -272,6 +314,20 @@ struct Simulation {
     Real* drag_corners[3]; // k V V in the lower left corner: xx, xy and yy, divided by the square of two cells
     Real *drag_ratios, *drag_inverse_masses; // the mass without it divided by the one with it, that is the inverse of the second one. 0 without fluid
     int *drag_row_starts, *drag_row_ends;    // columns. The end is 0 without them
+
+    bool has_conductors; // the rest is null without them
+    ConductingRun* conducting_runs[2]; // of the left and of the lower faces, like the slopes
+    ConductingRunStep* conducting_run_steps[CONDUCTOR_DURATION_COUNT][2];
+    int* row_first_conducting_run[2];
+    ConductingSquare* squares;
+    SquareForces* square_forces;
+    SquareStep* square_steps[CONDUCTOR_DURATION_COUNT];
+    Real (*square_states)[3];
+    Real (*static_square_states)[3]; // of static_slopes
+    int* row_first_square;
+    int square_count;
+    double conductor_durations[CONDUCTOR_DURATION_COUNT]; // what the steps are for. 0 if they are not calculated
+    bool conductors_are_screened; // in the next static field
 
     struct PrepareTask* preparation; // null if nothing moves
     int movement_count; // of the ones that have changed something

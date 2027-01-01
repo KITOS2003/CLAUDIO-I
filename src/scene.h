@@ -111,6 +111,9 @@ struct Shape {
     // plane. The square of the refractive index is light with its magnetic field out of the plane.
     // With sound it is the density, relative to the one outside.
     double slope_ratio;
+    // Of a lens: inside of it there is a current of this by the electric field. 0 is an insulator. The unit is such that what is in the electric
+    // displacement decays at a rate of conductivity / slope_ratio
+    double conductivity;
     Motion motion;
 };
 
@@ -171,6 +174,7 @@ const double MAX_CHARGE_SPEED = 10.0; // relative to the waves outside of the le
 const double MIN_COLLISION_CORE = 0.125;
 const double MAX_RELATIVISTIC_SPEED = 0.9999; // the first one of dynamic charges, with charges_are_relativistic
 const double MIN_FREE_MASS = 1e-6, MAX_FREE_MASS = 1e12;
+const double MAX_CONDUCTIVITY = 1e6;
 const int MAX_SLITS = 60;
 const int MAX_COPIES = 2500;        // of a repeater, with the places that its pattern leaves empty
 const int MAX_TOTAL_COPIES = 10000; // of all of them
@@ -187,6 +191,9 @@ struct Scene {
     int boundary_condition_count;
     int edge_conditions[4]; // indexed by DomainEdge
     int charges_are_relativistic; // 0 or 1. The dynamic ones have the momentum of relativity, with the speed of light outside of the lenses
+    // 0 or 1. The charges that there are at the start have already moved the ones of the lenses that conduct, and there is no field inside of them. With 1
+    // that only starts then
+    int64_t conductors_start_unscreened; // 64 bits without padding
     Shape shapes[MAX_SHAPES];
     int shape_count;
     Curve curves[MAX_CURVES];
@@ -302,6 +309,9 @@ int shapeNextCurve(const Shape* shape, int curve_index);
 // From the center of a biconvex lens to where it focuses the rays close to its axis.
 // Negative if it spreads them, infinite if it does nothing.
 double sceneFocalDistance(const Scene* scene, int shape_index);
+// How far a wave gets into a lens that conducts until it has 1 / e of its height, and how long its charges take to go to its surface. Infinite in insulators
+double sceneSkinDepth(const Scene* scene, int shape_index, double angular_frequency);
+double sceneRelaxationTime(const Scene* scene, int shape_index);
 double sceneLensDensity(const Scene* scene, int shape_index); // relative to the one outside: the square of its refractive index
 bool sceneIsEllipse(const Scene* scene, int shape_index); // a single curve, that is a whole ellipse
 void sceneTurnIntoCircle(Scene* scene, int shape_index); // only for whole ellipses, keeps the area

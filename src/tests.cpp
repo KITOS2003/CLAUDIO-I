@@ -534,6 +534,8 @@ int main() {
             {"wave_speed 1\nboundary a neumann\nedges a a a a\nshape obstacle\nspeed 2\n", "after a lens"},
             {"wave_speed 1\nboundary a neumann\nedges a a a a\nshape obstacle\nslope 2\n", "after a lens"},
             {"wave_speed 1\nboundary a neumann\nedges a a a a\nshape lens\nslope 0\nellipse a 0 0 1 1 0\n", "permittivity (slope)"},
+            {"wave_speed 1\nboundary a neumann\nedges a a a a\nshape obstacle\nconductivity 2\n", "after a lens"},
+            {"wave_speed 1\nboundary a neumann\nedges a a a a\nshape lens\nconductivity -1\nellipse a 0 0 1 1 0\n", "the conductivity of shape 1"},
             {"wave_speed fast\n", "'fast' is not a number"},
             {"wave_speed nan\n", "'nan' is not a number"},
             {"wave_speed -1\nboundary a neumann\nedges a a a a", "speed of light (wave_speed) must be"},
@@ -575,6 +577,288 @@ int main() {
         printf("%d wrong files rejected\n", (int)ARRAY_COUNT(bad_files));
         remove(temporary_path);
         check(!sceneFileLoad(scene, "/nonexistent.scene", &scratch, error, sizeof(error)), "loaded a file that does not exist");
+    }
+
+    // Lenses that conduct
+    {
+        printf("\nconductors\n");
+        arena.used = arena_start;
+        float* strengths = memoryArenaPushArray<float>(&arena, 4 * (size_t)max_cells * max_cells);
+        const size_t conductors_start = arena.used;
+        // All the domain: H and E decay as in an oscillator with friction
+        for (double conductivity : (const double[]){1.0, 40.0, 1e5}) {
+            double errors[2];
+            for (int i = 0; i < 2; i++) {
+                arena.used = conductors_start;
+                scratch.used = 0;
+                emptyScene(scene, {BOUNDARY_PERIODIC});
+                const int wall = sceneAddBoundaryCondition(scene, {BOUNDARY_NEUMANN, 0.0, 0.0, 0.0, 0.0, "wall"});
+                sceneAddRectangle(scene, SHAPE_LENS, wall, {{0.0, 0.0}, 3.0, 3.0, 0.0});
+                scene->shapes[0].wave_speed = 0.5;
+                scene->shapes[0].slope_ratio = 2.0;
+                scene->shapes[0].conductivity = conductivity;
+                const int n = 64 << i;
+                if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+                for (int cell = 0; cell < n * n; cell++) simulation->fields.velocity[simulationCell(simulation, cell % n, cell / n)] = (Real)cos(2.0 * M_PI * (cell % n + 0.5) / n);
+                const double end_time = conductivity > 1e3 ? 20.0 : 2.0, rate = conductivity / 2.0, frequency = 0.5 * M_PI, square = frequency * frequency - 0.25 * rate * rate;
+                const int step_count = (int)ceil(end_time / simulation->time_step);
+                simulationAdvance(simulation, pool, core_count, end_time / step_count, step_count, INFINITY);
+                // H_tt + rate H_t + frequency^2 H = 0 with H_t = 0 at the start
+                double exact;
+                if (square > 0.0) exact = exp(-0.5 * rate * end_time) * (cos(sqrt(square) * end_time) + 0.5 * rate / sqrt(square) * sin(sqrt(square) * end_time));
+                else {
+                    const double root = sqrt(-square), slow = -frequency * frequency / (0.5 * rate + root), fast = -0.5 * rate - root;
+                    exact = (slow * exp(fast * end_time) - fast * exp(slow * end_time)) / (slow - fast);
+                }
+                errors[i] = fabs((double)simulationWave(simulation)[simulationCell(simulation, 0, 3)] / cos(M_PI / n) - exact);
+            }
+            printf("waves inside of a conductivity of %g: errors %.1e %.1e\n", conductivity, errors[0], errors[1]);
+            check(errors[1] < 1e-3 && (errors[1] < 0.3 * errors[0] || errors[1] < 2e-5), "waves don't decay well in a conductor");
+        }
+
+        // A round one with a field like cos(angle): it has currents across the surface, so there is charge in it. The exact one has a single coordinate
+        struct RoundTest {
+            double conductivity, permittivity, permeability;
+        };
+        const RoundTest round_tests[] = {{5.0, 1.0, 1.0}, {50.0, 1.0, 1.0}, {300.0, 1.0, 1.0}, {30.0, 3.0, 2.0}, {1e5, 2.0, 1.0}};
+        for (const RoundTest& test : round_tests) {
+            const double radius = 0.25, end_time = 0.5, width = 0.1, start_radius = 0.5;
+            const Vector2 center = {0.0137, -0.0211};
+            const int inside_count = 800, count = 4160;
+            const double size = radius / inside_count;
+            double* wave = memoryArenaPushArray<double>(&arena, 3 * (count + 1));
+            double *across = wave + count + 1, *along = across + count + 1; // the slopes
+            {
+                for (int i = 0; i < count; i++) wave[i] = (i + 0.5) * size * exp(-pow(((i + 0.5) * size - start_radius) / width, 2.0));
+                const int step_count = (int)ceil(end_time / (0.4 * size));
+                const double step = end_time / step_count, rate = test.conductivity / test.permittivity;
+                for (int i = 0; i < step_count; i++) {
+                    const double duration = i == 0 ? 0.5 * step : step;
+                    const auto advance = [=](double slope, double change, double local_rate) { return local_rate > 0.0 ? exp(-local_rate * duration) * slope - expm1(-local_rate * duration) / local_rate * change : slope + duration * change; };
+                    for (int j = 1; j < count; j++) across[j] = advance(across[j], (wave[j] - wave[j - 1]) / size, j < inside_count ? rate : j == inside_count ? test.conductivity / (test.permittivity + 1.0) : 0.0);
+                    for (int j = 0; j < count; j++) along[j] = advance(along[j], -wave[j] / ((j + 0.5) * size), j < inside_count ? rate : 0.0);
+                    const auto flux = [=](int j) { return j * across[j] / (j < inside_count ? test.permittivity : j == inside_count ? 0.5 * (test.permittivity + 1.0) : 1.0); };
+                    for (int j = 0; j < count - 1; j++) {
+                        const bool is_inside = j < inside_count;
+                        wave[j] += step / (is_inside ? test.permeability : 1.0) * (flux(j + 1) - flux(j) + along[j] / (is_inside ? test.permittivity : 1.0)) / ((j + 0.5) * size);
+                    }
+                }
+            }
+            const size_t exact_end = arena.used;
+            double errors[3];
+            for (int i = 0; i < 3; i++) {
+                arena.used = exact_end;
+                scratch.used = 0;
+                const int n = max_cells / 4 << i;
+                emptyScene(scene, {BOUNDARY_PERIODIC});
+                const int wall = sceneAddBoundaryCondition(scene, {BOUNDARY_NEUMANN, 0.0, 0.0, 0.0, 0.0, "wall"});
+                sceneAddCircle(scene, SHAPE_LENS, wall, center, radius);
+                scene->shapes[0].slope_ratio = test.permittivity;
+                scene->shapes[0].wave_speed = 1.0 / sqrt(test.permittivity * test.permeability);
+                scene->shapes[0].conductivity = test.conductivity;
+                if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+                double square_sum = 0.0, exact_sum = 0.0;
+                for (int pass = 0; pass < 2; pass++) {
+                    for (int cell = 0; cell < n * n; cell++) {
+                        const double x = -1.0 + (cell % n + 0.5) * simulation->cell_size - center.x, y = -1.0 + (cell / n + 0.5) * simulation->cell_size - center.y, distance = hypot(x, y);
+                        Real* value = &simulation->fields.velocity[simulationCell(simulation, cell % n, cell / n)];
+                        if (pass == 0) *value = (Real)(x * exp(-pow((distance - start_radius) / width, 2.0)));
+                        // Where H only enters much less than a cell, the ones of the surface have some mean
+                        if (pass == 0 || distance > 0.6 || (test.conductivity > 1e3 && fabs(distance - radius) < 1.5 * simulation->cell_size)) continue;
+                        const double place = fmax(distance / size - 0.5, 0.0);
+                        const int j = (int)place;
+                        const double exact = (wave[j] + (place - j) * (wave[j + 1] - wave[j])) * x / distance;
+                        square_sum += pow((double)*value - exact, 2.0);
+                        exact_sum += exact * exact;
+                    }
+                    const int step_count = (int)ceil(end_time / simulation->time_step);
+                    if (pass == 0) simulationAdvance(simulation, pool, core_count, end_time / step_count, step_count, INFINITY);
+                }
+                errors[i] = sqrt(square_sum / exact_sum);
+            }
+            arena.used = conductors_start;
+            const double order = log2(errors[1] / errors[2]);
+            printf("round conductor of %g, permittivity %g and permeability %g: errors %.1e %.1e %.1e, order %.2f\n", test.conductivity, test.permittivity, test.permeability, errors[0], errors[1], errors[2], order);
+            check(order > (test.conductivity > 1e3 ? 0.8 : 1.7), "the surface of a conductor is not of second order");
+        }
+
+        // A charge outside: with the opposite one in the inverse point, as next to a perfect conductor, and nothing moves. If the charges of the conductor
+        // start to move at the start they have to arrive to the same. The absorbing edges don't let it be exact, and with a fixed value the waves go away slowly
+        {
+            double errors[3], difference = 0.0, largest = 0.0, highest = 0.0, strongest_inside = 0.0;
+            for (int i = 0; i < 4; i++) {
+                const int n = i < 3 ? 96 << (DEBUG_BUILD && i == 2 ? 1 : i) : 96;
+                const double scale = i < 3 ? 1.0 / (1 << i) : 1.0, radius = 0.25 * scale, distance = 0.45 * scale, charge_radius = 0.05 * scale;
+                arena.used = conductors_start;
+                scratch.used = 0;
+                emptyScene(scene, {i < 3 ? BOUNDARY_ABSORBING : BOUNDARY_DIRICHLET});
+                const int wall = sceneAddBoundaryCondition(scene, {BOUNDARY_NEUMANN, 0.0, 0.0, 0.0, 0.0, "wall"});
+                sceneAddCircle(scene, SHAPE_LENS, wall, {0.0, 0.0}, radius);
+                scene->shapes[0].slope_ratio = 2.0;
+                scene->shapes[0].conductivity = 20.0;
+                scene->conductors_start_unscreened = i == 3;
+                sceneAddCharge(scene, {distance, 0.0}, charge_radius, 1.0, {});
+                if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+                const double end_time = i == 3 ? 40.0 : 0.5;
+                while (simulation->time < end_time) simulationAdvance(simulation, pool, core_count, simulation->time_step, 1, INFINITY);
+                float* field = strengths + (i == 3 ? 2 * n * n : 0);
+                simulationElectricField(simulation, pool, core_count, field, n);
+                double square_sum = 0.0, exact_sum = 0.0;
+                for (int cell = 0; cell < n * n; cell++) {
+                    const double x = -1.0 + (cell % n + 0.5) * simulation->cell_size, y = -1.0 + (cell / n + 0.5) * simulation->cell_size;
+                    if (i < 3) highest = fmax(highest, fabs(simulationWave(simulation)[simulationCell(simulation, cell % n, cell / n)]));
+                    if (i == 3) {
+                        difference += pow(field[2 * cell] - strengths[2 * cell], 2.0) + pow(field[2 * cell + 1] - strengths[2 * cell + 1], 2.0);
+                        largest += pow(field[2 * cell], 2.0) + pow(field[2 * cell + 1], 2.0);
+                    }
+                    if (hypot(x, y) < radius - 2.0 * simulation->cell_size) strongest_inside = fmax(strongest_inside, hypotf(field[2 * cell], field[2 * cell + 1]));
+                    if (hypot(x, y) < 1.12 * radius || hypot(x, y) > 0.6 * scale) continue;
+                    const double places[3] = {distance, radius * radius / distance, 0.0}, charges[3] = {1.0, -1.0, 1.0};
+                    Vector2 exact = {};
+                    for (int j = 0; j < 3; j++) {
+                        const double dx = x - places[j], square = dx * dx + y * y, factor = charges[j] * (j == 0 ? 1.0 - exp(-square / (charge_radius * charge_radius)) : 1.0) / (2.0 * M_PI * square);
+                        exact = {exact.x + factor * dx, exact.y + factor * y};
+                    }
+                    square_sum += pow(field[2 * cell] - exact.x, 2.0) + pow(field[2 * cell + 1] - exact.y, 2.0);
+                    exact_sum += exact.x * exact.x + exact.y * exact.y;
+                }
+                if (i < 3) errors[i] = sqrt(square_sum / exact_sum);
+                if (i == 2) { // for the next one
+                    arena.used = conductors_start;
+                    scratch.used = 0;
+                    emptyScene(scene, {BOUNDARY_DIRICHLET});
+                    const int wall = sceneAddBoundaryCondition(scene, {BOUNDARY_NEUMANN, 0.0, 0.0, 0.0, 0.0, "wall"});
+                    sceneAddCircle(scene, SHAPE_LENS, wall, {0.0, 0.0}, 0.25);
+                    scene->shapes[0].slope_ratio = 2.0;
+                    scene->shapes[0].conductivity = 20.0;
+                    sceneAddCharge(scene, {0.45, 0.0}, 0.05, 1.0, {});
+                    if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, 96, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+                    simulationElectricField(simulation, pool, core_count, strengths, 96);
+                }
+            }
+            difference = sqrt(difference / largest);
+            printf("a charge next to a round conductor: errors of the field %.1e %.1e %.1e, waves of %.1e and a field of %.1e inside. Without the charges in place at the start it arrives to %.1e of it\n", errors[0], errors[1], errors[2], highest, strongest_inside, difference);
+            check(errors[2] < (DEBUG_BUILD ? 0.05 : 0.012) && (DEBUG_BUILD || errors[2] < 0.5 * errors[0]), "the static field next to a conductor is not right");
+            check(highest < 1e-4 && strongest_inside < 1e-2, "the static field of a conductor moves");
+            check(difference < 0.01, "a conductor does not arrive to its static field");
+        }
+
+        // Dynamic charges next to one that almost doesn't conduct: what they get is what the fields lose. If it conducts, the total only decreases
+        for (double conductivity : (const double[]){1e-9, 10.0}) {
+            double changes[2], moved = 0.0;
+            bool increases = false;
+            for (int i = 0; i < 2; i++) {
+                arena.used = conductors_start;
+                scratch.used = 0;
+                emptyScene(scene, {BOUNDARY_PERIODIC});
+                const int wall = sceneAddBoundaryCondition(scene, {BOUNDARY_NEUMANN, 0.0, 0.0, 0.0, 0.0, "wall"});
+                Motion motions[2] = {};
+                motions[0].velocity = {0.25, 0.1};
+                motions[1].velocity = {-0.15, 0.05};
+                motions[0].free_mass = motions[1].free_mass = 2.0;
+                sceneAddCharge(scene, {-0.2, 0.05}, 0.08, 0.5, motions[0]);
+                sceneAddCharge(scene, {0.25, -0.03}, 0.08, -0.5, motions[1]);
+                sceneAddCircle(scene, SHAPE_LENS, wall, {0.1, 0.35}, 0.3);
+                scene->shapes[0].slope_ratio = 2.25;
+                scene->shapes[0].conductivity = conductivity;
+                scene->conductors_start_unscreened = true;
+                if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, 64 << i, core_count, error, sizeof(error))) fatalError("%s", error);
+                double first = 0.0, first_kinetic = 0.0, last = INFINITY;
+                for (int part = 0; part <= 20; part++) {
+                    while (simulation->time < 0.1 * part) simulationAdvance(simulation, pool, core_count, simulation->time_step, 1000, 0.0);
+                    double electric, magnetic, kinetic = 0.0;
+                    simulationFieldEnergy(simulation, pool, core_count, &electric, &magnetic);
+                    for (int c = 0; c < simulation->charge_count; c++) {
+                        const Vector2 velocity = simulationProperVelocity(simulation, &simulation->charges[c]);
+                        kinetic += 0.5 * simulation->charges[c].motion.free_mass * (velocity.x * velocity.x + velocity.y * velocity.y);
+                    }
+                    const double total = electric + magnetic + kinetic;
+                    if (part == 0) first = total, first_kinetic = kinetic;
+                    increases = increases || total > last * (1.0 + 1e-3);
+                    last = total;
+                    moved = fmax(moved, fabs(kinetic - first_kinetic));
+                    changes[i] = last - first;
+                }
+            }
+            printf("dynamic charges and a conductivity of %g: their energy changes %.4f, the total %.1e and %.1e\n", conductivity, moved, changes[0], changes[1]);
+            if (conductivity < 1.0) check(fabs(changes[1]) < 1e-2 * moved, "dynamic charges next to the surface of a conductor don't keep the energy");
+            else check(!increases && changes[1] < 0.0, "the energy increases in a conductor");
+        }
+
+        // With any shapes, conductivities and resolutions nothing grows
+        {
+            uint32_t random = 12345;
+            const auto nextRandom = [&random]() { random = random * 1664525 + 1013904223; return (random >> 8) / 16777216.0; };
+            double highest = 0.0;
+            for (int test = 0; test < 24; test++) {
+                arena.used = conductors_start;
+                scratch.used = 0;
+                const int edges = test % 4;
+                emptyScene(scene, {edges == 0 ? BOUNDARY_PERIODIC : edges == 1 ? BOUNDARY_NEUMANN : edges == 2 ? BOUNDARY_ABSORBING : BOUNDARY_DIRICHLET});
+                const int wall = sceneAddBoundaryCondition(scene, {test % 3 ? BOUNDARY_NEUMANN : BOUNDARY_DIRICHLET, 0.0, 0.0, 0.0, 0.0, "wall"});
+                sceneAddCircle(scene, SHAPE_OBSTACLE, wall, {nextRandom() - 0.5, nextRandom() - 0.5}, 0.15);
+                for (int i = 0; i < 5; i++) {
+                    const Vector2 place = {2.0 * nextRandom() - 1.0, 2.0 * nextRandom() - 1.0};
+                    if (i % 2) sceneAddRectangle(scene, SHAPE_LENS, wall, {place, 0.1 + nextRandom(), 0.02 + 0.5 * nextRandom(), 90.0 * nextRandom()});
+                    else sceneAddCircle(scene, SHAPE_LENS, wall, place, 0.05 + 0.4 * nextRandom());
+                    Shape* shape = &scene->shapes[scene->shape_count - 1];
+                    shape->slope_ratio = pow(10.0, 1.5 * nextRandom() - 0.5);
+                    shape->wave_speed = 1.0 / sqrt(shape->slope_ratio * (0.5 + 2.0 * nextRandom()));
+                    shape->conductivity = i == 4 ? 0.0 : pow(10.0, 7.0 * nextRandom() - 1.0);
+                }
+                const int n = 24 + test;
+                if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+                for (int cell = 0; cell < n * n; cell++) {
+                    const int there = simulationCell(simulation, cell % n, cell / n);
+                    if (simulation->has_fluid[there]) simulation->fields.velocity[there] = (Real)(2.0 * nextRandom() - 1.0);
+                }
+                simulationAdvance(simulation, pool, core_count, simulation->time_step, stability_step_count, INFINITY);
+                double largest = 0.0;
+                for (int cell = 0; cell < n * n; cell++) largest = fmax(largest, fabs((double)simulationWave(simulation)[simulationCell(simulation, cell % n, cell / n)]));
+                if (!(largest < 3.0)) printf("random conductors %d, %d squares: maximum %.2e\n", test, simulation->square_count, largest);
+                highest = largest > highest || largest != largest ? largest : highest;
+            }
+            printf("random conductors: maximum %.2f after %d steps\n", highest, stability_step_count);
+            check(highest < 3.0, "random conductors are not stable");
+        }
+
+        // The same with any number of threads
+        for (int test = 0; test < 2; test++) {
+            const int n = 100;
+            const int thread_counts[] = {1, 2, 3, 7, 16};
+            arena.used = conductors_start;
+            Real* expected = memoryArenaPushArray<Real>(&arena, 3 * (size_t)n * n);
+            const size_t start = arena.used;
+            bool is_equal = true;
+            for (int thread_count : thread_counts) {
+                arena.used = start;
+                scratch.used = 0;
+                emptyScene(scene, {test == 0 ? BOUNDARY_PERIODIC : BOUNDARY_ABSORBING});
+                const int wall = sceneAddBoundaryCondition(scene, {BOUNDARY_NEUMANN, 0.0, 0.0, 0.0, 0.0, "wall"});
+                sceneAddCircle(scene, SHAPE_LENS, wall, {0.9, 0.95}, 0.5); // through the edges
+                sceneAddRectangle(scene, SHAPE_LENS, wall, {{-0.3, -0.2}, 0.5, 0.3, 20.0});
+                for (int i = 0; i < 2; i++) scene->shapes[i].slope_ratio = 1.0 + i, scene->shapes[i].wave_speed = 1.0, scene->shapes[i].conductivity = 3.0 + 50.0 * i;
+                Motion motion = {};
+                motion.velocity = {-0.4, -0.1};
+                motion.free_mass = 1.0;
+                sceneAddCharge(scene, {0.3, 0.1}, 0.07, 1.0, motion);
+                sceneAddPulse(scene, {0.0, 0.5}, 0.1, 1.0);
+                if (!simulationInitialize(simulation, &arena, &scratch, pool, thread_count, scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+                if (thread_count == 1) simulation->uses_avx2 = false;
+                simulation->steps_per_pass = thread_count == 1 ? 1 : thread_count == 2 ? 16 : thread_count == 3 ? 3 : 8;
+                for (int step_count = 0; step_count < 240;) step_count += simulationAdvance(simulation, pool, thread_count, simulation->time_step, 7 < 240 - step_count ? 7 : 240 - step_count, INFINITY);
+                for (int cell = 0; cell < n * n; cell++) {
+                    const int there = simulationCell(simulation, cell % n, cell / n);
+                    const Real values[3] = {simulation->fields.velocity[there], simulation->slopes[0][there], simulation->slopes[1][there]};
+                    for (int i = 0; i < 3; i++) {
+                        if (thread_count == 1) expected[3 * cell + i] = values[i];
+                        else is_equal = is_equal && expected[3 * cell + i] == values[i];
+                    }
+                }
+            }
+            printf("conductors with %s edges: %s with other threads\n", test == 0 ? "periodic" : "absorbing", is_equal ? "identical" : "DIFFERENT");
+            check(is_equal, "conductors depend on the number of threads");
+        }
     }
 
     // The result must be exactly the same with any number of threads, even with

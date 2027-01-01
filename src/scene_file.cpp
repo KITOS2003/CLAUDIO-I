@@ -100,10 +100,10 @@ bool sceneFileLoad(Scene* scene, const char* path, MemoryArena* scratch, char* e
             first_number = 2;
             max_numbers = format->parameter_count + (format->has_range ? 2 : 0);
             min_numbers = format->range_is_optional ? format->parameter_count : max_numbers;
-        } else if (strcmp(keyword, "wave_speed") == 0 || strcmp(keyword, "damping") == 0 || strcmp(keyword, "collision_core") == 0 || strcmp(keyword, "rotated") == 0 || strcmp(keyword, "speed") == 0 || strcmp(keyword, "slope") == 0) {
+        } else if (strcmp(keyword, "wave_speed") == 0 || strcmp(keyword, "damping") == 0 || strcmp(keyword, "collision_core") == 0 || strcmp(keyword, "rotated") == 0 || strcmp(keyword, "speed") == 0 || strcmp(keyword, "slope") == 0 || strcmp(keyword, "conductivity") == 0) {
             first_number = 1;
             min_numbers = max_numbers = 1;
-        } else if (strcmp(keyword, "relativistic") == 0) {
+        } else if (strcmp(keyword, "relativistic") == 0 || strcmp(keyword, "unscreened") == 0) {
             first_number = 1;
         } else if (strcmp(keyword, "repeat") == 0) {
             first_number = 1;
@@ -198,6 +198,9 @@ bool sceneFileLoad(Scene* scene, const char* path, MemoryArena* scratch, char* e
         } else if (strcmp(keyword, "slope") == 0) {
             if (loaded->shape_count == 0 || loaded->shapes[loaded->shape_count - 1].type != SHAPE_LENS) snprintf(message, sizeof(message), "'slope' must come after a lens");
             else loaded->shapes[loaded->shape_count - 1].slope_ratio = numbers[0];
+        } else if (strcmp(keyword, "conductivity") == 0) {
+            if (loaded->shape_count == 0 || loaded->shapes[loaded->shape_count - 1].type != SHAPE_LENS) snprintf(message, sizeof(message), "'conductivity' must come after a lens");
+            else loaded->shapes[loaded->shape_count - 1].conductivity = numbers[0];
         } else if (strcmp(keyword, "rotated") == 0) {
             if (loaded->shape_count == 0) snprintf(message, sizeof(message), "'rotated' must come after a shape");
             else loaded->shapes[loaded->shape_count - 1].rotation = numbers[0];
@@ -221,6 +224,8 @@ bool sceneFileLoad(Scene* scene, const char* path, MemoryArena* scratch, char* e
             loaded->collision_core = numbers[0];
         } else if (strcmp(keyword, "relativistic") == 0) {
             loaded->charges_are_relativistic = 1;
+        } else if (strcmp(keyword, "unscreened") == 0) {
+            loaded->conductors_start_unscreened = 1;
         } else if (strcmp(keyword, "pulse") == 0 || strcmp(keyword, "beam") == 0 || strcmp(keyword, "charge") == 0) {
             const bool is_beam = strcmp(keyword, "beam") == 0;
             if (loaded->pulse_count == MAX_PULSES) snprintf(message, sizeof(message), "there are more than %d pulses, beams and charges", MAX_PULSES);
@@ -409,6 +414,7 @@ bool sceneFileSave(const Scene* scene, const char* path, char* error, size_t err
     fputs("\ndamping", file);
     writeNumber(file, scene->damping);
     if (scene->charges_are_relativistic) fputs("\nrelativistic", file);
+    if (scene->conductors_start_unscreened) fputs("\nunscreened", file);
     if (scene->collision_core != 0.0 && scene->collision_core != 1.0) {
         fputs("\ncollision_core", file);
         writeNumber(file, scene->collision_core);
@@ -447,6 +453,11 @@ bool sceneFileSave(const Scene* scene, const char* path, char* error, size_t err
             if (shape->slope_ratio != 1.0) {
                 fputs("    slope", file);
                 writeNumber(file, shape->slope_ratio);
+                fputc('\n', file);
+            }
+            if (shape->conductivity != 0.0) {
+                fputs("    conductivity", file);
+                writeNumber(file, shape->conductivity);
                 fputc('\n', file);
             }
         }

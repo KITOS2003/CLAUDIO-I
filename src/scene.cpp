@@ -324,6 +324,10 @@ bool sceneValidate(const Scene* scene, char* error, size_t error_size) {
             snprintf(error, error_size, "the permittivity (slope) of lens %d must be between 0.01 and 100", i + 1);
             return false;
         }
+        if (!(shape->conductivity >= 0.0 && shape->conductivity <= (shape->type == SHAPE_LENS ? MAX_CONDUCTIVITY : 0.0))) {
+            snprintf(error, error_size, "the conductivity of shape %d must be between 0 and %g, and only lenses have one", i + 1, MAX_CONDUCTIVITY);
+            return false;
+        }
         Vector2 first_offset, last_offset; // corners of the box of all of them
         repeaterBounds(&shape->repeater, 0.0, &first_offset, &last_offset);
         if (shape->form == FORM_RECTANGLE) {
@@ -416,6 +420,7 @@ void sceneSetShapeType(Scene* scene, int shape_index, ShapeType type) {
     shape->type = type;
     shape->wave_speed = type == SHAPE_LENS ? scene->wave_speed / 1.5 : 0.0;
     shape->slope_ratio = type == SHAPE_LENS ? 1.0 : 0.0;
+    shape->conductivity = 0.0;
 }
 
 void sceneAddCurve(Scene* scene, int boundary_condition, Curve curve) {
@@ -487,6 +492,19 @@ double sceneFocalDistance(const Scene* scene, int shape_index) {
     if (fabs(power) < 1e-6) return INFINITY;
     // It is measured from the principal plane, that is not in the center
     return 1.0 / power + 0.5 * thickness - (index - 1.0) * thickness / (power * index * radius);
+}
+
+double sceneSkinDepth(const Scene* scene, int shape_index, double angular_frequency) {
+    const Shape* shape = &scene->shapes[shape_index];
+    const double ratio = shape->conductivity / (shape->slope_ratio * angular_frequency);
+    // The square root of a number close to 1, minus 1
+    const double square = 0.5 * ratio * ratio / (1.0 + sqrt(1.0 + ratio * ratio));
+    return square > 0.0 ? shape->wave_speed / (angular_frequency * sqrt(square)) : INFINITY;
+}
+
+double sceneRelaxationTime(const Scene* scene, int shape_index) {
+    const Shape* shape = &scene->shapes[shape_index];
+    return shape->conductivity > 0.0 ? shape->slope_ratio / shape->conductivity : INFINITY;
 }
 
 double sceneLensDensity(const Scene* scene, int shape_index) {
@@ -974,6 +992,7 @@ void sceneCopyItems(Scene* copy, const Scene* scene, SceneItems items) {
         copy->shapes[copy->shape_count - 1].rotation = shape->rotation;
         copy->shapes[copy->shape_count - 1].wave_speed = shape->wave_speed;
         copy->shapes[copy->shape_count - 1].slope_ratio = shape->slope_ratio;
+        copy->shapes[copy->shape_count - 1].conductivity = shape->conductivity;
         copy->shapes[copy->shape_count - 1].motion = shape->motion;
         for (int j = 0; j < shape->curve_count; j++) {
             const Curve* curve = &scene->curves[shape->first_curve + j];
@@ -1029,6 +1048,7 @@ bool scenePasteItems(Scene* scene, const Scene* copy, Vector2 offset, SceneItems
         scene->shapes[scene->shape_count - 1].rotation = shape->rotation;
         scene->shapes[scene->shape_count - 1].wave_speed = shape->wave_speed;
         scene->shapes[scene->shape_count - 1].slope_ratio = shape->slope_ratio;
+        scene->shapes[scene->shape_count - 1].conductivity = shape->conductivity;
         scene->shapes[scene->shape_count - 1].motion = shape->motion;
         for (int j = 0; j < shape->curve_count; j++) {
             const Curve* curve = &copy->curves[shape->first_curve + j];

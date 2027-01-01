@@ -8,6 +8,7 @@
 //   wave_speed <value>
 //   damping <value>
 //   relativistic                                         the dynamic charges can't reach the speed of light
+//   unscreened                                           the charges of the conductors only start to move at the start, see conductors_start_unscreened in scene.h
 //   collision_core <ratio>                               the dynamic charges collide as if their radius was this part of it
 //   boundary <name> dirichlet|neumann|absorbing|periodic [offset amplitude angular_frequency phase]
 //   edges <left> <right> <bottom> <top>                  names of boundaries
@@ -20,6 +21,7 @@
 //   rotated <degrees>                                    of the previous shape, for the editor. The curves already are
 //   speed <value>                                        of the waves inside of the previous lens
 //   slope <ratio>                                        inside divided by outside, in the boundary of the previous lens
+//   conductivity <value>                                 of the previous lens, that is then a conductor. See Shape in scene.h
 //   moves <velocity_x> <velocity_y> [angular_frequency]  the previous shape or charge. With a frequency it goes back and forth, and this is its velocity at the start
 //   floats <density>                                     the previous shape is pushed by the waves. Its velocity is the first one, and it can't turn
 //   dynamic <mass>                                       the previous charge is pushed by the electric and magnetic fields. Its velocity is the first one, and it can't turn

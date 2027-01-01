@@ -39,6 +39,18 @@ struct SegmentStiffness {
     double upper_share; // -1 where the stiffness changes little by little, next to a lens that moves
 };
 
+// What there is along the same segment, for lenses that conduct
+struct SegmentMedia {
+    float lower_part;      // of the fluid, that is of the first medium. 1 if there is only one, and negative if they change more than once
+    float conductivity;    // mean in the fluid
+    uint8_t lower, upper;  // the first and the last one, in CutCells.media
+};
+
+// The one outside of the lenses is the first one. Lenses that are equal are the same
+struct Medium {
+    double density, stiffness, conductivity;
+};
+
 // Geometry of the fluid inside of every cell. Arrays have one extra cell in
 // each side of the grid: cell (column, row) is at (row + 1) * stride + column + 1
 struct CutCells {
@@ -53,6 +65,8 @@ struct CutCells {
     // Both are null if the slope is continuous in the boundary of all the lenses
     double* stiffness;             // integral in the fluid
     SegmentStiffness* segment_stiffness[2]; // towards the left [0] and bottom [1] neighbors, also through the edges of the domain as if they were periodic
+    SegmentMedia* segment_media[2]; // the same segments. Null if no lens conducts
+    Medium media[MAX_SHAPES + 1];
     // The surface of the lenses that can move is LENS_SURFACE_CELLS wide: a sharp one sends ripples each time that it crosses a
     // cell, and in the velocity they don't get smaller with more cells. They are over the ones that don't move. Null without them
     uint8_t* moving_lens;          // one more than the index of the shape, 0 without any

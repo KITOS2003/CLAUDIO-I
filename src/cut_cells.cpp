@@ -26,6 +26,7 @@ struct LineTransition {
 // relative to the one outside, is stiffness / density.
 struct Material {
     double density, stiffness;
+    int medium; // in CutCells.media
 };
 
 struct MaterialChange { // it is this one from the position on
@@ -96,7 +97,7 @@ static int intersectLine(const EdgeBuckets* buckets, int* windings, int fixed_ax
     *starts_solid = is_solid;
 
     int lens = -1; // contour of the last one that contains the position
-    const Material outside = {1.0, 1.0};
+    const Material outside = {1.0, 1.0, 0};
     if (material_changes) {
         material_changes[0] = {-INFINITY, is_solid ? Material{} : outside};
         *material_change_count = 1;
@@ -361,6 +362,35 @@ static void traceTask(ThreadPool* pool, int thread_index, int, void* data) {
                         segment.mean /= fluid_length;
                     }
                     cells->segment_stiffness[moving_axis][line_start + i * moving_stride] = segment;
+                }
+
+                // The same for lenses that conduct
+                for (int tile = 0; cells->segment_media[0] && nextTouchedCells(line_tiles, tile_stride, n, &tile, &first, &last);) for (int i = first, first_change = 0; i <= (last == n ? n : last - 1); i++) {
+                    const bool is_wrapped = i == 0 || i == n;
+                    const double starts[2] = {is_wrapped ? n - 0.5 : i - 0.5, 0.0}, ends[2] = {is_wrapped ? (double)n : i + 0.5, 0.5};
+                    SegmentMedia segment = {};
+                    double fluid_length = 0.0, lower_length = 0.0, conductivity = 0.0;
+                    int media_count = 0;
+                    for (int part = 0; part < (is_wrapped ? 2 : 1); part++) {
+                        if (is_wrapped) first_change = 0;
+                        while (first_change + 1 < material_change_count && material_changes[first_change + 1].position <= starts[part]) first_change++;
+                        for (int j = first_change; j < material_change_count && material_changes[j].position < ends[part]; j++) {
+                            const double start = fmax(material_changes[j].position, starts[part]);
+                            const double length = (j + 1 < material_change_count ? fmin(material_changes[j + 1].position, ends[part]) : ends[part]) - start;
+                            const Material* material = &material_changes[j].material;
+                            if (material->stiffness == 0.0 || length <= 0.0) continue;
+                            if (media_count == 0) segment.lower = (uint8_t)material->medium;
+                            if (media_count == 0 || segment.upper != material->medium) media_count++;
+                            segment.upper = (uint8_t)material->medium;
+                            if (media_count == 1) lower_length += length;
+                            conductivity += cells->media[material->medium].conductivity * length;
+                            fluid_length += length;
+                        }
+                        if (is_wrapped) first_change = 0;
+                    }
+                    segment.lower_part = media_count > 2 ? -1.0f : media_count < 2 ? 1.0f : (float)(lower_length / fluid_length);
+                    segment.conductivity = fluid_length > 0.0 ? (float)(conductivity / fluid_length) : 0.0f;
+                    cells->segment_media[moving_axis][line_start + i * moving_stride] = segment;
                 }
 
                 // Volumes and boundary fragments. The volumes are copied because the
@@ -676,12 +706,18 @@ bool cutCellsCompute(CutCells* cells, MemoryArena* arena, ThreadPool* pool, int 
     buckets.cells_per_side = n;
     cells->mass = cells->volume;
     {
-        bool has_lenses = false, has_slope_jumps = false;
+        bool has_lenses = false, has_slope_jumps = false, has_conductors = false;
         int contour_count = 0;
         for (int i = 0; i < scene->shape_count; i++) {
             has_lenses = has_lenses || scene->shapes[i].type == SHAPE_LENS;
             has_slope_jumps = has_slope_jumps || (scene->shapes[i].type == SHAPE_LENS && scene->shapes[i].slope_ratio != 1.0);
+            has_conductors = has_conductors || (scene->shapes[i].type == SHAPE_LENS && scene->shapes[i].conductivity > 0.0);
             contour_count += repeaterPlaceCount(&scene->shapes[i].repeater);
+        }
+        // The surface of a conductor is also solved in squares
+        has_slope_jumps = has_slope_jumps || has_conductors;
+        if (has_conductors) {
+            for (SegmentMedia*& segments : cells->segment_media) segments = memoryArenaPushArray<SegmentMedia>(arena, cell_count);
         }
         if (has_lenses) {
             cells->mass = memoryArenaPushArrayUncleared<double>(arena, cell_count);
@@ -691,6 +727,15 @@ bool cutCellsCompute(CutCells* cells, MemoryArena* arena, ThreadPool* pool, int 
             cells->stiffness = memoryArenaPushArrayUncleared<double>(arena, cell_count);
             for (SegmentStiffness*& segments : cells->segment_stiffness) segments = memoryArenaPushArrayUncleared<SegmentStiffness>(arena, cell_count);
         }
+    }
+
+    cells->media[0] = {1.0, 1.0, 0.0};
+    int media[MAX_SHAPES] = {}, medium_count = 1; // of each shape
+    for (int i = 0; i < scene->shape_count; i++) {
+        if (scene->shapes[i].type != SHAPE_LENS) continue;
+        const double stiffness = 1.0 / scene->shapes[i].slope_ratio, density = stiffness * sceneLensDensity(scene, i), conductivity = scene->shapes[i].conductivity;
+        while (media[i] < medium_count && (cells->media[media[i]].density != density || cells->media[media[i]].stiffness != stiffness || cells->media[media[i]].conductivity != conductivity)) media[i]++;
+        if (media[i] == medium_count) cells->media[medium_count++] = {density, stiffness, conductivity};
     }
 
     // Flatten the curves. First the shapes that don't move
@@ -793,7 +838,7 @@ bool cutCellsCompute(CutCells* cells, MemoryArena* arena, ThreadPool* pool, int 
         has_moving_lenses = has_moving_lenses || (is_moving && shape->type == SHAPE_LENS);
         for (int copy = 0; copy < copy_count && shape->type == SHAPE_LENS; copy++) {
             const double stiffness = 1.0 / shape->slope_ratio;
-            buckets.lens_materials[first_contour + copy] = {stiffness * sceneLensDensity(scene, shape_index), stiffness};
+            buckets.lens_materials[first_contour + copy] = {stiffness * sceneLensDensity(scene, shape_index), stiffness, media[shape_index]};
         }
         buckets.contour_count += copy_count;
     }
