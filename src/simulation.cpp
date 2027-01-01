@@ -1313,6 +1313,7 @@ struct StaticFieldTask {
     char* cleared_memory;
     size_t cleared_size;
     double* column_values; // 10 arrays for each thread, see addPeriodicField
+    double* box_parts;     // null if the field of each charge is added. See addBoxCharges
     double tolerance;
     int iteration_count;
 };
@@ -1363,6 +1364,36 @@ static void addPeriodicField(const StillCharge* charge, const bool is_periodic[2
     for (int i = 0; i < count; i++) values[i] += (Real)(scale * charge->charge * sums[i]);
 }
 
+// With many charges in a periodic domain their fields would take much longer than the rest. But the solver finds the field that has no forces from any one
+// with the right charge in each square between four centers of cells, that is what the slopes around it add up to, and with an average of 0. This is the
+// simplest: in each row the left slopes are all equal, and the lower ones add up the charge from the left. box_parts has, for each charge, what part of it
+// is in each column of squares, and then in each row
+static void addBoxCharges(StaticFieldTask* task, double* row_charges, int first_row, int last_row) {
+    const Simulation* simulation = task->simulation;
+    const int n = simulation->cells_per_side;
+    const double scale = 1.0 / (sqrt(simulation->regular_coefficient) * simulation->cell_size);
+    for (int row = first_row; row < last_row; row++) {
+        memset(row_charges, 0, n * sizeof(double));
+        for (int i = 0; i < task->charge_count; i++) {
+            const double *__restrict parts = task->box_parts + (size_t)2 * n * i, charge = task->charges[i].charge * parts[n + row - 1];
+            if (charge == 0.0) continue;
+            for (int column = 0; column < n; column++) row_charges[column] += charge * parts[column];
+        }
+        double mean = 0.0, sum = 0.0, sum_mean = 0.0;
+        for (int column = 0; column < n; column++) mean += row_charges[column] / n;
+        for (int column = 0; column < n; column++) {
+            sum += row_charges[column] - mean;
+            row_charges[column] = sum;
+            sum_mean += sum / n;
+        }
+        Real *left = task->slopes[0] + (size_t)row * (n + 2), *bottom = task->slopes[1] + (size_t)row * (n + 2);
+        for (int column = 0; column < n; column++) {
+            left[column + 1] = (Real)(scale * task->row_sums[row]);
+            bottom[column + 1] = (Real)(scale * (row_charges[column] - sum_mean));
+        }
+    }
+}
+
 // Adds what each row has, always in the same order. Then the result does not depend on the threads
 static double sumOfRows(ThreadPool* pool, const StaticFieldTask* task) {
     threadPoolBarrier(pool);
@@ -1408,7 +1439,44 @@ static void staticFieldTask(ThreadPool* pool, int thread_index, int thread_count
     // The current of a charge moves what is inside of each square between four centers of cells. For the field to have the same, and not leave
     // the difference where the charge starts, it is the average in each side of the squares: with the two points of Gauss
     const double side_points[2] = {-0.5 * simulation->cell_size / sqrt(3.0), 0.5 * simulation->cell_size / sqrt(3.0)};
-    while (threadPoolNextItems(&task->next_row, n + 2, 16, &first_row, &last_row)) {
+    if (task->box_parts) {
+        while (threadPoolNextItems(&task->next_row, task->charge_count, 1, &first_row, &last_row)) {
+            const StillCharge* charge = &task->charges[first_row];
+            double* parts = task->box_parts + (size_t)2 * n * first_row;
+            memset(parts, 0, 2 * n * sizeof(double));
+            for (int axis = 0; axis < 2; axis++, parts += n) {
+                // Square 0 ends in the center of the first cell
+                const double center = ((axis == 0 ? charge->position.x : charge->position.y) + 1.0) / simulation->cell_size + 0.5, radius = charge->radius / simulation->cell_size;
+                const int first = (int)floor(center - 6.5 * radius), last = (int)ceil(center + 6.5 * radius);
+                double before = -0.5;
+                for (int i = first; i <= last; i++) {
+                    const double after = i < last ? 0.5 * erf((i + 1 - center) / radius) : 0.5;
+                    parts[i - n * (int)floor((double)i / n)] += after - before;
+                    before = after;
+                }
+            }
+        }
+        threadPoolBarrier(pool);
+        if (thread_index == 0) {
+            double total = 0.0, sum = 0.0, mean = 0.0;
+            for (int i = 0; i < task->charge_count; i++) total += task->charges[i].charge;
+            for (int row = 1; row <= n; row++) {
+                for (int i = 0; i < task->charge_count; i++) sum -= task->charges[i].charge * task->box_parts[(size_t)2 * n * i + n + row - 1] / n;
+                sum += total / ((double)n * n); // the opposite charge that is spread everywhere
+                task->row_sums[row] = sum;
+                mean += sum / n;
+            }
+            for (int row = 1; row <= n; row++) task->row_sums[row] -= mean;
+        }
+        threadPoolBarrier(pool);
+        first_row = 1 + (int)((int64_t)n * thread_index / thread_count);
+        last_row = (int)((int64_t)n * (thread_index + 1) / thread_count);
+        addBoxCharges(task, task->column_values + 10 * stride * thread_index, first_row, last_row + 1);
+        wrapRows(simulation, task->slopes[0], n, first_row, last_row);
+        wrapRows(simulation, task->slopes[1], n, first_row, last_row);
+        threadPoolBarrier(pool);
+    }
+    while (!task->box_parts && threadPoolNextItems(&task->next_row, n + 2, 16, &first_row, &last_row)) {
         for (int i = 0; i < task->charge_count && is_periodic; i++) {
             const StillCharge* charge = &task->charges[i];
             const double scale = 1.0 / sqrt(simulation->regular_coefficient), half = 0.5 * simulation->cell_size; // the size of a cell by 1 / c
@@ -1468,8 +1536,12 @@ static void staticFieldTask(ThreadPool* pool, int thread_index, int thread_count
     first_row = 1 + (int)((int64_t)n * thread_index / thread_count);
     last_row = (int)((int64_t)n * (thread_index + 1) / thread_count);
     const int first_wall_row = first_row == 1 ? 0 : first_row, last_wall_row = last_row == n ? n + 1 : last_row; // also the ones out of the domain
-    for (int pass = task->wall_count > 0 ? 0 : 1; pass < 2; pass++) {
-        const bool is_in_walls = pass == 0;
+    // First in empty space, if the field is not the one of the charges yet
+    for (int pass = task->box_parts ? -1 : 0; pass < 2; pass++) {
+        const bool is_empty_space = pass == -1, is_in_walls = pass == 0, is_in_cells = pass == 1;
+        if (is_in_walls && task->wall_count == 0) continue;
+        // What is left the last one solves
+        const double tolerance = is_empty_space ? 1e3 * task->tolerance : task->tolerance;
         // Matrices. The rows that a thread writes are its own, and the last one also the faces after them
         {
             FieldLevel* level = &task->levels[0];
@@ -1477,6 +1549,11 @@ static void staticFieldTask(ThreadPool* pool, int thread_index, int thread_count
                 Real* const arrays[6] = {task->left, task->bottom, task->diagonal, level->left, level->bottom, level->diagonal};
                 for (Real* values : arrays) memset(values + row * stride, 0, stride * sizeof(Real));
                 memset(task->solution + row * stride, 0, stride * sizeof(Real));
+                if (!is_empty_space) continue;
+                for (size_t cell = row * stride; cell < (row + 1) * stride; cell++) {
+                    task->left[cell] = task->bottom[cell] = level->left[cell] = level->bottom[cell] = 1;
+                    task->diagonal[cell] = 4;
+                }
             }
             threadPoolBarrier(pool);
             for (int row = first_row; row <= last_row && is_in_walls; row++) {
@@ -1491,7 +1568,7 @@ static void staticFieldTask(ThreadPool* pool, int thread_index, int thread_count
                     if (row == n) task->bottom[cell + stride] = level->bottom[cell + stride] = task->walls[cell + stride] == wall;
                 }
             }
-            for (int row = first_row; row <= last_row && !is_in_walls; row++) {
+            for (int row = first_row; row <= last_row && is_in_cells; row++) {
                 const int grid_row = row + simulation->first_row;
                 const size_t first_cell = grid_row * grid_stride + simulation->first_column;
                 Real *left = task->left + row * stride, *bottom = task->bottom + row * stride, *diagonal = task->diagonal + row * stride;
@@ -1575,12 +1652,12 @@ static void staticFieldTask(ThreadPool* pool, int thread_index, int thread_count
             for (int i = 1; i <= n; i++) {
                 residual[row * stride + i] = left[i + 1] * slopes_left[i + 1] - left[i] * slopes_left[i] + bottom[i + stride] * slopes_bottom[i + stride] - bottom[i] * slopes_bottom[i];
                 // Where a wall ends they are not the ones of the field. With the ones that were there before, small changes need less precision
-                if (is_in_walls || walls[i] == walls[i - 1]) flux_sum += left[i] * slopes_left[i] * slopes_left[i];
-                if (is_in_walls || walls[i] == walls[(ptrdiff_t)i - (ptrdiff_t)stride]) flux_sum += bottom[i] * slopes_bottom[i] * slopes_bottom[i];
+                if (!is_in_cells || walls[i] == walls[i - 1]) flux_sum += left[i] * slopes_left[i] * slopes_left[i];
+                if (!is_in_cells || walls[i] == walls[(ptrdiff_t)i - (ptrdiff_t)stride]) flux_sum += bottom[i] * slopes_bottom[i] * slopes_bottom[i];
                 flux_sum += left[i] * previous_left[i] * previous_left[i] + bottom[i] * previous_bottom[i] * previous_bottom[i];
             }
             const int grid_row = row + simulation->first_row;
-            for (int j = simulation->row_first_irregular[grid_row]; j < simulation->row_end_irregular[grid_row] && simulation->has_slope_jumps && !is_in_walls; j++) {
+            for (int j = simulation->row_first_irregular[grid_row]; j < simulation->row_end_irregular[grid_row] && simulation->has_slope_jumps && is_in_cells; j++) {
                 const IrregularCell* irregular = &simulation->irregular_cells[j];
                 const int i = (int)(irregular->cell - grid_cell);
                 double slopes[4], sum = 0.0;
@@ -1590,7 +1667,7 @@ static void staticFieldTask(ThreadPool* pool, int thread_index, int thread_count
             }
             task->row_sums[row] = flux_sum;
         }
-        const int wall_count = is_in_walls ? 0 : task->wall_count;
+        const int wall_count = is_in_cells ? task->wall_count : 0;
         if (thread_index == 0) task->row_sums[0] = 0.0;
         const double flux_sum = sumOfRows(pool, task);
 
@@ -1660,7 +1737,7 @@ static void staticFieldTask(ThreadPool* pool, int thread_index, int thread_count
             const double sum = sumOfRows(pool, task);
             if (thread_index == 0) task->iteration_count = iteration;
             // Twice the energy of the error, more or less
-            if (!(sum > task->tolerance * flux_sum)) break;
+            if (!(sum > tolerance * flux_sum)) break;
             const Real ratio = iteration > 0 ? (Real)(sum / previous_product) : (Real)0;
             previous_product = sum;
             for (int row = first_row; row <= last_row; row++) {
@@ -1683,7 +1760,7 @@ static void staticFieldTask(ThreadPool* pool, int thread_index, int thread_count
                     product[cell] = task->diagonal[cell] * direction[cell] - task->left[cell] * direction[cell - 1] - task->left[cell + 1] * direction[cell + 1] - task->bottom[cell] * direction[cell - stride] - task->bottom[cell + stride] * direction[cell + stride];
                 }
                 const int grid_row = row + simulation->first_row;
-                for (int j = simulation->row_first_irregular[grid_row]; j < simulation->row_end_irregular[grid_row] && simulation->has_slope_jumps && !is_in_walls; j++) {
+                for (int j = simulation->row_first_irregular[grid_row]; j < simulation->row_end_irregular[grid_row] && simulation->has_slope_jumps && is_in_cells; j++) {
                     const IrregularCell* irregular = &simulation->irregular_cells[j];
                     const size_t cell = row_start + irregular->cell - (grid_row * grid_stride + simulation->first_column);
                     const Real corners[4] = {direction[cell - stride - 1], direction[cell - stride + 1], direction[cell + stride - 1], direction[cell + stride + 1]};
@@ -1698,7 +1775,7 @@ static void staticFieldTask(ThreadPool* pool, int thread_index, int thread_count
             const double direction_sum = sumOfRows(pool, task);
             // While it converges the length is below 3. A closed box has the same field with any constant added to the solution, and when only rounding
             // is left the direction is that constant, with almost no fluxes
-            if (!(direction_sum > 0.0) || (sum < 1e3 * task->tolerance * flux_sum && sum > 3.0 * direction_sum)) break;
+            if (!(direction_sum > 0.0) || (sum < 1e3 * tolerance * flux_sum && sum > 3.0 * direction_sum)) break;
             const Real length = (Real)(sum / direction_sum);
             for (int row = first_row; row <= last_row; row++) {
                 for (size_t cell = row * stride + 1; cell <= row * stride + n; cell++) {
@@ -1761,7 +1838,13 @@ static bool addStaticField(Simulation* simulation, ThreadPool* pool, int thread_
         if (side <= 8) break;
     }
     task.cleared_size = (value_count * sizeof(Real) + 63) & ~(size_t)63;
-    if (memoryArenaAvailable(scratch) < task.cleared_size + 2 * size * sizeof(int) + kept_count * sizeof(StaticWallCell) + 2 * stride * sizeof(double) + 5 * (kept_count + 1) * sizeof(double) + (has_periodic_edges ? 10 * stride * thread_count * sizeof(double) : 0) + 4096) return false;
+    const size_t needed_size = task.cleared_size + 2 * size * sizeof(int) + kept_count * sizeof(StaticWallCell) + 2 * stride * sizeof(double) + 5 * (kept_count + 1) * sizeof(double) + (has_periodic_edges ? 10 * stride * thread_count * sizeof(double) : 0) + 4096;
+    if (memoryArenaAvailable(scratch) < needed_size) return false;
+    // Each charge takes as long as an iteration, more or less, and without the field of each one some ten more are needed
+    const size_t box_part_count = (size_t)2 * n * charge_count;
+    if (simulation->is_periodic[0] && simulation->is_periodic[1] && charge_count > 16 && memoryArenaAvailable(scratch) >= needed_size + box_part_count * sizeof(double)) {
+        task.box_parts = memoryArenaPushArrayUncleared<double>(scratch, box_part_count);
+    }
     task.cleared_memory = (char*)memoryArenaPushUncleared(scratch, task.cleared_size, 64);
     Real* next_values = (Real*)task.cleared_memory;
     Real** const fine_arrays[8] = {&task.left, &task.bottom, &task.diagonal, &task.solution, &task.direction, &task.product, &task.slopes[0], &task.slopes[1]};

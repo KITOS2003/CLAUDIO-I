@@ -66,7 +66,9 @@ the user: first everything with still shapes, then the graphics card, and shapes
   band counts the beams and the real cost of the layers at the sides. 3 to 9% less at 512 and 1024, 7% in `lens` and 13% in `crystal` at 2048, nothing clear in `crystal` at 1024. Now they work 85 to 90% of the time. Of the rest, some
   2 or 3% can't be avoided: the first thread has no edge below. The remainder is mostly some thread that is late in a pass, a different one each time
 - To compare versions, with 9 rounds there are still differences of 5% between equal programs
-- The start with many charges is slow at 2048: 9 s in `plasma` and `two_streams`, 5 in `recombination`
+- The start with many charges in periodic domains took 9 s at 2048 in `plasma` and `two_streams`, and now 1.1 (`addBoxCharges`). Adding the field of each charge in each cell was almost all of it. With more than 16, the
+  solver starts from a very simple field with the right charge in each square, first in empty space and then with what there is in the scene. Against the one in `double` the result has the same errors as before, also
+  with glass and walls. With edges that are not periodic it is still the field of each charge, 0.7 s for 276 at 2048 in `plasma_mirror`: there the field is not 0 at the edges
 - The static field pushes the waves now, so its precision matters. In closed boxes the conjugate gradients were spoiled by rounding (errors of
   1e-3 in `float`): they stop when only the constant is left. Now 1e-5 to 5e-5, and up to 3e-4 with walls with a fixed value at 1536 cells
 - `tools/maxwell_prototype.cpp` has the leapfrog with light drag and shapes that move, needed at the end. It only compiles with the

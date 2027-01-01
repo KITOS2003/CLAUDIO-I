@@ -2667,6 +2667,44 @@ int main() {
             check(left_there < 1e-3, "a charge leaves something where it starts");
         }
 
+        // With many charges in a periodic domain the start does not add the field of each one. It has to have their charge in each square between four
+        // centers of cells, no forces and no average
+        {
+            arena.used = charges_start;
+            emptyScene(scene, {BOUNDARY_PERIODIC});
+            const int n = 128, groups = 4, copies = 6, count = groups * copies;
+            for (int i = 0; i < groups; i++) {
+                sceneAddCharge(scene, {-0.97 + 0.07 * i, 0.9 * sin(1.7 * i)}, 0.05 + 0.01 * i, i % 2 == 0 ? 0.3 : -0.2, {});
+                scene->pulses[i].repeater = {{0.31, 0.03}, copies};
+            }
+            if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, n, core_count, error, sizeof(error))) fatalError("%s", error);
+            double charge_error = 0.0, force = 0.0, largest = 0.0, sums[2] = {};
+            const double size = simulation->cell_size;
+            for (int cell = 0; cell < n * n; cell++) {
+                const int column = cell % n, row = cell / n, i = simulationCell(simulation, column, row);
+                const int before = simulationCell(simulation, (column + n - 1) % n, row), below = simulationCell(simulation, column, (row + n - 1) % n);
+                const int after = simulationCell(simulation, (column + 1) % n, row), above = simulationCell(simulation, column, (row + 1) % n);
+                const Real* const* slopes = simulation->slopes;
+                const double flux = (double)slopes[1][i] - (double)slopes[1][before] - (double)slopes[0][i] + (double)slopes[0][below];
+                double charge = -0.1 * (count / 2) / (n * n); // what is spread everywhere
+                for (int k = 0; k < count; k++) {
+                    const Pulse* pulse = &scene->pulses[k / copies];
+                    const double high[2] = {-1.0 + (column + 0.5) * size, -1.0 + (row + 0.5) * size}, center[2] = {pulse->center.x + 0.31 * (k % copies), pulse->center.y + 0.03 * (k % copies)};
+                    double parts[2] = {};
+                    for (int axis = 0; axis < 2; axis++) for (int copy = -1; copy <= 1; copy++) {
+                        const double distance = high[axis] - center[axis] + 2.0 * copy;
+                        parts[axis] += 0.5 * (erf(distance / pulse->radius) - erf((distance - size) / pulse->radius));
+                    }
+                    charge += pulse->height * parts[0] * parts[1];
+                }
+                charge_error = fmax(charge_error, fabs(flux * sqrt(simulation->regular_coefficient) * size - charge));
+                force = fmax(force, fabs((double)slopes[0][after] - (double)slopes[0][i] + (double)slopes[1][above] - (double)slopes[1][i]));
+                for (int k = 0; k < 2; k++) sums[k] += (double)slopes[k][i] / (n * n), largest = fmax(largest, fabs((double)slopes[k][i]));
+            }
+            printf("static field of %d charges: charge of each square to %.1e, forces %.1e and averages %.1e %.1e of the largest slope\n", count, charge_error, force / largest, sums[0] / largest, sums[1] / largest);
+            check(charge_error < 1e-7 && force < 1e-4 * largest && hypot(sums[0], sums[1]) < 1e-5 * largest, "the static field of many charges is not right");
+        }
+
         // The time between two pushes depends on the density where they are, and not on how many there are far away. It follows them when they get closer
         {
             int intervals[3], last_interval = 0;
