@@ -60,7 +60,12 @@ the user: first everything with still shapes, then the graphics card, and shapes
 - Profile of `lens` with 8 threads, in % of the time at 1024 and 2048: wave 27 and 32, slopes 29 and 33, layers 19 and 13, waits 15 and 14, irregular cells 4 and 3, the rest 3. The two loops alone, in a synthetic copy with the data in
   the L2 or the L3, would take 0.072 and 0.30 ms of the 0.155 and 0.61: they are at some 80% of their limit. What is left to gain is in the layers (4.5% of the cells at 1024) and in the waits
 - The left and right layers have a formula of their own (`leapfrogSideCells`), since the general one was slow with 12 cells at a time: they went from 14% of the time at 1024 to 7%, and a step takes 6 to 13%
-  less. The results are the same, bit by bit. It needs the `ivdep`, or the compiler doesn't use vectors. The lower and upper layers are 4%, and the weights of the bands (`layer_cost`) are still the ones from before
+  less. The results are the same, bit by bit. It needs the `ivdep`, or the compiler doesn't use vectors. The lower and upper layers are 4%
+- The threads waited 15% of the time. Three changes, and the results are the same bit by bit, with 1 to 16 threads: each thread only waits for the ones of the bands at its sides (`PassProgress`), and all of them only
+  when thread 0 looks at the clock, after each half of the passes that fit in the time left (with charges, in every pass); the first and the last band are smaller, because they only share one side; and the work of a
+  band counts the beams and the real cost of the layers at the sides. 3 to 9% less at 512 and 1024, 7% in `lens` and 13% in `crystal` at 2048, nothing clear in `crystal` at 1024. Now they work 85 to 90% of the time. Of the rest, some
+  2 or 3% can't be avoided: the first thread has no edge below. The remainder is mostly some thread that is late in a pass, a different one each time
+- To compare versions, with 9 rounds there are still differences of 5% between equal programs
 - The start with many charges is slow at 2048: 9 s in `plasma` and `two_streams`, 5 in `recombination`
 - The static field pushes the waves now, so its precision matters. In closed boxes the conjugate gradients were spoiled by rounding (errors of
   1e-3 in `float`): they stop when only the constant is left. Now 1e-5 to 5e-5, and up to 3e-4 with walls with a fixed value at 1536 cells

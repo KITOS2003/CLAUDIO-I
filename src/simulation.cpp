@@ -3046,8 +3046,9 @@ static void computeFreeAccelerations(Simulation* simulation, uint64_t shapes, Ve
 //
 // Reading the memory of big grids is much slower than computing, so a pass over the grid does several steps. The rows of
 // each step go two behind the ones of the previous step, that are still in the cache. The threads can't do that across the limits
-// of their bands. First each one leaves there the rows that need some of its neighbors, two more in each step, and when all of
-// them have finished they do what is left around the first row of their band:
+// of their bands. First each one leaves there the rows that need some of its neighbors, two more in each step, and when
+// it and the thread before have finished they do what is left around the first row of their band. Each thread only waits for the ones of the bands
+// at both sides, also in the next passes, and if one is late sometimes the others don't notice:
 //
 //     step 3   | . . . . . . A A A . . . . . . |
 //     step 2   | . . . . A A A A A A A . . . . |
@@ -3055,6 +3056,19 @@ static void computeFreeAccelerations(Simulation* simulation, uint64_t shapes, Ve
 //     step 0   | A A A A A A A A A A A A A A A |
 
 static const int MIN_BAND_ROWS = 8; // for one step in each pass, and 4 more for each of the others
+
+// How many passes a thread has done in its band, and around its first row. In their own cache lines because others wait reading them
+struct alignas(64) PassProgress {
+    int band_count, edge_count;
+};
+
+static void waitForPasses(const int* count, int pass_count) {
+    // Like threadPoolBarrier
+    for (int spin_count = 0; __atomic_load_n(count, __ATOMIC_ACQUIRE) < pass_count; spin_count++) {
+        if (spin_count < 4000) __builtin_ia32_pause();
+        else sched_yield();
+    }
+}
 
 struct LeapfrogTask {
     Simulation* simulation;
@@ -3069,9 +3083,10 @@ struct LeapfrogTask {
     // Of each step of a pass, in its middle
     double boundary_values[MAX_STEPS_PER_PASS][MAX_BOUNDARY_CONDITIONS];
     Real beam_factors[MAX_STEPS_PER_PASS][MAX_PULSES][2];
-    // After even and odd passes. Written by thread 0 before the barrier and read by all after
-    // it, when thread 0 may already be in the next pass
+    // Written by thread 0 before a barrier and read by all after it. In advanceChargesTask, after even and odd steps: thread 0 may already be in the next one
     bool is_finished[2];
+    int next_barrier_pass;           // of leapfrogTask, where all of them wait and thread 0 decides if they go on
+    PassProgress progress[MAX_THREADS];
     // Of shiftSlopesTask
     Real shift;
     int next_row; // also the next charge, see advanceChargesTask
@@ -3738,46 +3753,65 @@ static void leapfrogTask(ThreadPool* pool, int thread_index, int thread_count, v
     LeapfrogRowFunction* const compute_row = simulation->uses_avx2 ? leapfrogRowAvx2 : leapfrogRowSse2;
     const int rows = simulation->rows, start = task->band_starts[thread_index], end = task->band_starts[thread_index + 1];
     const bool has_neighbor_below = thread_index > 0 || simulation->is_periodic[1], has_neighbor_above = thread_index < thread_count - 1 || simulation->is_periodic[1];
+    PassProgress* const progress = &task->progress[thread_index];
+    const PassProgress *const below = &task->progress[thread_index > 0 ? thread_index - 1 : thread_count - 1], *const above = &task->progress[thread_index < thread_count - 1 ? thread_index + 1 : 0];
+    // Without charges each thread has its own sources, because not all of them are in the same pass
+    const bool has_charges = simulation->charge_count > 0, pushes_charges = simulation->free_charge_count > 0;
+    LeapfrogTask own_task; // only what the rows need
+    own_task.simulation = simulation;
+    own_task.time_step = task->time_step;
+    LeapfrogTask* const row_task = has_charges ? task : &own_task;
+    double time = simulation->time;
     for (int step_count = 0, pass = 0;; pass++) {
         const int steps_left = task->max_step_count - step_count;
         int steps = steps_left < task->steps_per_pass ? steps_left : task->steps_per_pass;
-        const bool pushes_charges = simulation->free_charge_count > 0;
-        if (simulation->charge_count > 0) steps = advanceCharges(pool, thread_index, task, steps);
+        if (has_charges) steps = advanceCharges(pool, thread_index, task, steps);
         step_count += steps;
-        for (int step = 0; step < steps && thread_index == 0 && simulation->charge_count == 0; step++) {
-            simulationSourceValues(simulation, simulation->time + 0.5 * task->time_step, task->boundary_values[step], task->beam_factors[step]);
-            simulation->time += task->time_step;
+        for (int step = 0; step < steps && !has_charges; step++) {
+            simulationSourceValues(simulation, time + 0.5 * task->time_step, row_task->boundary_values[step], row_task->beam_factors[step]);
+            time += task->time_step;
         }
-        threadPoolBarrier(pool);
-        const bool computes_forces = simulation->charge_count > 0 && task->computes_forces;
+        const bool computes_forces = has_charges && task->computes_forces;
         UpperSide tops[MAX_CHARGES];
         memset(tops, 0, computes_forces ? simulation->charge_count * sizeof(UpperSide) : 0);
+        if (has_neighbor_above) waitForPasses(&above->edge_count, pass);
         for (int front = start; front < end + 2 * steps + 2; front++) {
             for (int step = 0; step < steps; step++) {
                 const int row = front - 2 * step;
                 const int first_wave = has_neighbor_below ? start + 2 * step : 1, last_wave = has_neighbor_above ? end - 1 - 2 * step : rows;
-                if (row >= first_wave && row <= last_wave) compute_row(task, thread_rows, step, row, true);
+                if (row >= first_wave && row <= last_wave) compute_row(row_task, thread_rows, step, row, true);
                 const int first_slope = has_neighbor_below ? start + 1 + 2 * step : 1, last_slope = has_neighbor_above ? end - 2 - 2 * step : rows + 1;
-                if (row - 1 >= first_slope && row - 1 <= last_slope) compute_row(task, thread_rows, step, row - 1, false);
+                if (row - 1 >= first_slope && row - 1 <= last_slope) compute_row(row_task, thread_rows, step, row - 1, false);
                 // The row before is finished, and also the ones at both sides of it
                 if (computes_forces && step == steps - 1 && row - 2 >= (has_neighbor_below ? first_slope + 1 : 1) && row - 1 <= last_slope) computeForcesOfRow(simulation, steps - 1, steps, row - 2, tops);
             }
         }
-        threadPoolBarrier(pool);
-        for (int step = 0; step < steps && has_neighbor_below; step++) {
-            for (int row = start - 2 * step; row < start + 2 * step; row++) compute_row(task, thread_rows, step, row, true);
-            for (int row = start - 1 - 2 * step; row <= start + 2 * step; row++) compute_row(task, thread_rows, step, row, false);
+        __atomic_store_n(&progress->band_count, pass + 1, __ATOMIC_RELEASE);
+        if (has_neighbor_below) {
+            waitForPasses(&below->band_count, pass + 1);
+            for (int step = 0; step < steps; step++) {
+                for (int row = start - 2 * step; row < start + 2 * step; row++) compute_row(row_task, thread_rows, step, row, true);
+                for (int row = start - 1 - 2 * step; row <= start + 2 * step; row++) compute_row(row_task, thread_rows, step, row, false);
+            }
+            for (int row = start - 2 * steps; row < start + 2 * steps && computes_forces; row++) computeForcesOfRow(simulation, steps - 1, steps, row < 1 ? row + rows : row, tops);
+            __atomic_store_n(&progress->edge_count, pass + 1, __ATOMIC_RELEASE);
         }
-        for (int row = start - 2 * steps; row < start + 2 * steps && has_neighbor_below && computes_forces; row++) computeForcesOfRow(simulation, steps - 1, steps, row < 1 ? row + rows : row, tops);
+        if (pass < task->next_barrier_pass) continue;
+        threadPoolBarrier(pool);
         if (thread_index == 0) {
             struct timespec now;
             clock_gettime(CLOCK_MONOTONIC, &now);
-            const double seconds = (double)(now.tv_sec - start_time.tv_sec) + (double)(now.tv_nsec - start_time.tv_nsec) * 1e-9;
+            const double seconds = (double)(now.tv_sec - start_time.tv_sec) + (double)(now.tv_nsec - start_time.tv_nsec) * 1e-9, passes_left = (task->max_seconds - seconds) / seconds * (pass + 1);
             task->step_count = step_count;
-            task->is_finished[pass % 2] = step_count >= task->max_step_count || (pushes_charges && simulation->steps_since_push == 0 && fadedChargesAreDue(simulation)) || seconds / (pass + 1) * (pass + 2) >= task->max_seconds; // another pass would not fit
+            if (!has_charges) simulation->time = time;
+            // Another one has to fit in the time
+            task->is_finished[0] = step_count >= task->max_step_count || (pushes_charges && simulation->steps_since_push == 0 && fadedChargesAreDue(simulation)) || passes_left <= 1.0;
+            // Without charges, up to half of what fits before looking at the clock again
+            const int max_passes = (task->max_step_count - step_count + task->steps_per_pass - 1) / task->steps_per_pass;
+            task->next_barrier_pass = pass + (has_charges ? 1 : (int)fmax(fmin(0.5 * passes_left, max_passes), 1.0));
         }
         threadPoolBarrier(pool);
-        if (task->is_finished[pass % 2]) break;
+        if (task->is_finished[0]) break;
     }
 }
 
@@ -3933,8 +3967,11 @@ int simulationAdvance(Simulation* simulation, ThreadPool* pool, int thread_count
                 if (grid_row >= 1 && grid_row <= rows) charge_work[grid_row] += charge_row_cost + charge_cell_cost * count;
             }
         }
-        const double irregular_cost = 12.0, layer_cost = 4.0, row_cost = 150.0;
-        double total_work = 0.0;
+        const double irregular_cost = 12.0, layer_cost = 4.0, side_layer_cost = 8.0, beam_cost = 1.0, row_cost = 150.0;
+        // In each step a band loses two rows at every side that it shares, and the edges between bands are done later. The first and the last one
+        // only share one side, so with the same rows they would have more to do before the others can go on
+        const int pass_steps = simulation->steps_per_pass < task.max_step_count ? simulation->steps_per_pass : task.max_step_count;
+        double total_work = 0.0, side_work = 0.0; // what is left for later at each side of a band
         for (int round = 0; round < 2; round++) {
             // The first one only adds everything
             int band = 1;
@@ -3943,23 +3980,32 @@ int simulationAdvance(Simulation* simulation, ThreadPool* pool, int thread_count
             for (int row = 1; row <= rows; row++) {
                 if (round == 1 && band < thread_count) {
                     const int min_start = task.band_starts[band - 1] + MIN_BAND_ROWS, max_start = rows + 1 - (thread_count - band) * MIN_BAND_ROWS;
-                    if (row >= max_start || (row >= min_start && work >= total_work * band / thread_count)) task.band_starts[band++] = row;
+                    if (row >= max_start || (row >= min_start && work >= (total_work - 2.0 * (thread_count - 1) * side_work) * band / thread_count + (2 * band - 1) * side_work)) task.band_starts[band++] = row;
                 }
                 // Solid cells between others take almost as long as them. The slopes are computed in all of them
                 const int first_run = simulation->row_first_fluid_run[row], last_run = simulation->row_end_fluid_run[row] - 1;
                 const int span = first_run > last_run ? 0 : simulation->fluid_runs[last_run].first_cell + simulation->fluid_runs[last_run].cell_count - simulation->fluid_runs[first_run].first_cell;
                 const bool is_layer_row = row <= simulation->first_row || row > simulation->first_row + simulation->cells_per_side;
-                work += (layer_cost - 1.0) * (is_layer_row ? columns : columns - simulation->cells_per_side);
+                work += is_layer_row ? (layer_cost - 1.0) * columns : (side_layer_cost - 1.0) * (columns - simulation->cells_per_side);
+                if (simulation->row_first_beam_run && simulation->row_first_beam_run[row] < simulation->row_first_beam_run[row + 1]) {
+                    // Two values for each cell, one after the other
+                    const BeamRun *first_beam = &simulation->beam_runs[simulation->row_first_beam_run[row]], *last_beam = &simulation->beam_runs[simulation->row_first_beam_run[row + 1] - 1];
+                    work += beam_cost * (0.5 * (double)(last_beam->first_value - first_beam->first_value) + last_beam->cell_count);
+                }
                 work += charge_work[row];
                 work += row_cost + 0.5 * span + 0.5 * columns + irregular_cost * (simulation->row_end_irregular[row] - simulation->row_first_irregular[row]);
             }
             total_work = work;
+            // At most half of a band
+            if (!simulation->is_periodic[1] && thread_count > 1) side_work = fmin(pass_steps - 1, 0.25 * rows / thread_count) * work / rows;
         }
         task.band_starts[thread_count] = rows + 1;
     }
     task.steps_per_pass = simulation->steps_per_pass < MAX_STEPS_PER_PASS ? simulation->steps_per_pass : MAX_STEPS_PER_PASS;
     for (int band = 0; band < thread_count && (thread_count > 1 || simulation->is_periodic[1]); band++) {
-        const int max_steps = (task.band_starts[band + 1] - task.band_starts[band] - 4) / 4;
+        // The edges take two rows for each step at every side that is shared
+        const bool has_one_side = !simulation->is_periodic[1] && (band == 0 || band == thread_count - 1);
+        const int max_steps = (task.band_starts[band + 1] - task.band_starts[band] - 4) / (has_one_side ? 2 : 4);
         if (task.steps_per_pass > max_steps) task.steps_per_pass = max_steps;
     }
     if (simulation->free_charge_count == 0) threadPoolRun(pool, thread_count, leapfrogTask, &task);
@@ -3971,6 +4017,8 @@ int simulationAdvance(Simulation* simulation, ThreadPool* pool, int thread_count
             // It also stops when some charge has faded
             task.max_step_count = max_step_count - step_count < 1 ? 1 : max_step_count - step_count;
             task.max_seconds = max_seconds - seconds;
+            memset(task.progress, 0, sizeof(task.progress));
+            task.next_barrier_pass = 0;
             threadPoolRun(pool, thread_count, simulation->charge_method == CHARGES_SINGLE_STEPS ? advanceChargesTask : leapfrogTask, &task);
             step_count += task.step_count;
             if (simulation->steps_since_push == 0 && fadedChargesAreDue(simulation)) takeFadedChargesAway(simulation, pool, thread_count);
