@@ -3011,6 +3011,20 @@ int main() {
             remove(path);
             scenes[2].pulses[3].motion.velocity = {0.8, 0.61};
             check(is_valid && is_option_kept && !sceneValidate(&scenes[2], error, sizeof(error)), "the option of relativity is not right");
+            // The collision core, that is not written when it does nothing
+            scenes[2] = scenes[1];
+            for (int i = 0; i < 4; i++) {
+                const double cores[] = {0.3, 1.0, MIN_COLLISION_CORE, 0.0};
+                scenes[2].collision_core = cores[i];
+                const bool is_kept = sceneValidate(&scenes[2], error, sizeof(error)) && sceneFileSave(&scenes[2], path, error, sizeof(error)) && sceneFileLoad(&scenes[3], path, &scratch, error, sizeof(error));
+                check(is_kept && scenes[3].collision_core == (cores[i] == 1.0 ? 0.0 : cores[i]), "the collision core is not kept in the file");
+                remove(path);
+            }
+            for (int i = 0; i < 4; i++) {
+                const double cores[] = {0.1, 1.1, -0.5, NAN};
+                scenes[2].collision_core = cores[i];
+                check(!sceneValidate(&scenes[2], error, sizeof(error)), "a wrong collision core is accepted");
+            }
             // They turn and move with the rest
             scenes[2] = scenes[1];
             sceneRotateAndScaleItems(&scenes[2], {0, 4}, {0.0, 0.0}, 90.0, 1.0);
@@ -3262,6 +3276,134 @@ int main() {
         }
         arena.used = arena_start;
         scratch.used = 0;
+    }
+
+    // The cores of the charges
+    {
+        Scene* scene = memoryArenaPushArray<Scene>(&arena, 1);
+        Simulation* simulation = memoryArenaPushArray<Simulation>(&arena, 1);
+        ChargeStatistics* statistics = memoryArenaPushArray<ChargeStatistics>(&arena, 1);
+        chargeStatisticsInitialize(statistics, &arena);
+        const size_t arena_start = arena.used;
+        char error[256] = {};
+        // The force and the energy between two of them, of different radius and through a periodic corner
+        for (int test = 0; test < 3; test++) {
+            const double ratio = test == 0 ? 0.5 : test == 1 ? 0.25 : MIN_COLLISION_CORE, square_radius = 0.06 * 0.06 + 0.04 * 0.04;
+            double max_error = 0.0, max_energy_error = 0.0, max_force = 0.0, sum = 0.0, last_energy = 0.0;
+            const int count = 2000;
+            arena.used = arena_start;
+            scratch.used = 0;
+            emptyScene(scene, {BOUNDARY_PERIODIC});
+            scene->collision_core = ratio;
+            Motion motion = {};
+            motion.free_mass = 1.0;
+            sceneAddCharge(scene, {0.97, 0.98}, 0.06, 0.5, motion);
+            sceneAddCharge(scene, {-0.97, -0.98}, 0.04, -0.7, motion);
+            if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, 64, core_count, error, sizeof(error))) fatalError("%s", error);
+            for (int i = 0; i <= count; i++) {
+                const double distance = 0.24 * (1.0 - (double)i / count), x = 0.6 * distance, y = 0.8 * distance, square = distance * distance;
+                simulation->charges[0].position = {1.0 - 0.5 * x, 1.0 - 0.5 * y};
+                simulation->charges[1].position = {-1.0 + 0.5 * x + 2.0 * (i % 3), -1.0 + 0.5 * y};
+                sortCores(simulation, simulation->time_step);
+                const double energy = simulationCoreEnergy(simulation, pool, core_count);
+                const int place = simulation->cores->order[0] == 0 ? 0 : 1;
+                placeCores(simulation, 0, 2, 0.0);
+                const Vector2 force = coreForce(simulation, place, nullptr), other = coreForce(simulation, 1 - place, nullptr);
+                const double exact = distance == 0.0 ? 0.0 : -0.5 * 0.7 / (2.0 * M_PI * distance) * (exp(-square / square_radius) - exp(-square / (square_radius * ratio * ratio)));
+                // The first one is at the lower left of the other one
+                max_error = fmax(max_error, hypot(force.x + 0.6 * exact, force.y + 0.8 * exact));
+                max_force = fmax(max_force, fabs(exact));
+                check(force.x == -other.x && force.y == -other.y, "the forces between two cores are not opposite");
+                // What it gains when they get closer, with the force in the middle
+                if (i > 0) {
+                    const double middle = distance + 0.5 * 0.24 / count;
+                    sum += -0.5 * 0.7 / (2.0 * M_PI * middle) * (exp(-middle * middle / square_radius) - exp(-middle * middle / (square_radius * ratio * ratio))) * 0.24 / count;
+                    max_energy_error = fmax(max_energy_error, fabs(energy - sum));
+                }
+                last_energy = energy;
+            }
+            const double deepest = -0.5 * 0.7 / (2.0 * M_PI) * log(1.0 / ratio);
+            printf("cores of %.3f: errors of the force %.1e of %.2f, of the energy %.1e of %.3f\n", ratio, max_error, max_force, max_energy_error, deepest);
+            check(max_error < 1e-4 * max_force && max_energy_error < 2e-4 * fabs(deepest) && fabs(last_energy / deepest - 1.0) < 1e-4, "the force between the cores is not right");
+        }
+
+        // Two that meet, against two that are really that small, in a finer grid. And their energy. The cores don't have the magnetic force between them, that is
+        // (v / c)^2 of the other one: the error has to decrease like that, with charges that turn the same angle
+        double missing_parts[3];
+        for (int collision = 0; collision < 3; collision++) {
+            const bool is_relativistic = collision == 2;
+            const double speed = collision == 1 ? 0.25 : 0.5, charge = 0.7 * speed;
+            Vector2 velocities[3];
+            double changes[2] = {}, exchanged[2] = {};
+            for (int test = 0; test < 3; test++) {
+                arena.used = arena_start;
+                scratch.used = 0;
+                emptyScene(scene, {BOUNDARY_PERIODIC});
+                scene->charges_are_relativistic = is_relativistic;
+                if (test < 2) scene->collision_core = test == 0 ? 0.25 : 0.0;
+                const double radius = test < 2 ? 0.08 : 0.02;
+                Motion motion = {{speed, 0.0}};
+                motion.free_mass = 0.5;
+                sceneAddCharge(scene, {-0.3, 0.02}, radius, charge, motion);
+                motion.velocity = {-speed, 0.0};
+                sceneAddCharge(scene, {0.3, -0.02}, radius, charge, motion);
+                if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, test < 2 ? 256 : 1024, core_count, error, sizeof(error))) fatalError("%s", error);
+                chargeStatisticsStart(statistics, simulation);
+                while (simulation->time < 0.6 / speed) {
+                    if (test < 2) {
+                        simulationUpdateStaticField(simulation, pool, core_count, true);
+                        chargeStatisticsUpdate(statistics, pool, core_count, simulation, true, true);
+                        changes[test] = fmax(changes[test], fabs(statistics->energies[ENERGY_TOTAL] - statistics->first_energies[ENERGY_TOTAL]));
+                        exchanged[test] = fmax(exchanged[test], fabs(statistics->energies[ENERGY_KINETIC] - statistics->first_energies[ENERGY_KINETIC]));
+                    }
+                    simulationAdvance(simulation, pool, core_count, simulation->time_step, test < 2 ? 3 : 100, INFINITY);
+                }
+                velocities[test] = simulation->charges[0].velocity;
+                check(hypot(simulation->charges[0].velocity.x + simulation->charges[1].velocity.x, simulation->charges[0].velocity.y + simulation->charges[1].velocity.y) < 1e-3, "a collision changes the momentum");
+            }
+            double angles[3];
+            for (int test = 0; test < 3; test++) angles[test] = atan2(velocities[test].y, velocities[test].x);
+            printf("collision at %.2f c%s: a core turns them %.3f, %.3f if they are small and %.3f without it. The total energy changes %.1e of %.2e, %.1e of %.2e without it\n", speed, is_relativistic ? " with relativity" : "",
+                angles[0], angles[2], angles[1], changes[0], exchanged[0], changes[1], exchanged[1]);
+            missing_parts[collision] = fabs(angles[0] - angles[2]) / fabs(angles[1] - angles[2]);
+            check(changes[0] < 0.02 * exchanged[0], "the collisions with a core don't keep the energy");
+        }
+        printf("of what small charges turn more, the cores miss %.3f, and %.3f at half the speed\n", missing_parts[0], missing_parts[1]);
+        check(missing_parts[0] < 0.25 && missing_parts[2] < 0.25 && missing_parts[1] < 0.07 && missing_parts[1] < 0.4 * missing_parts[0], "charges with a core don't collide like small ones");
+
+        // The same with any number of threads, and with the steps in any parts
+        {
+            Charge* charges[3];
+            for (int i = 0; i < 3; i++) charges[i] = memoryArenaPushArray<Charge>(&arena, 300);
+            const size_t charges_end = arena.used;
+            int interval = 0;
+            for (int test = 0; test < 3; test++) {
+                arena.used = charges_end;
+                scratch.used = 0;
+                emptyScene(scene, {BOUNDARY_PERIODIC});
+                scene->collision_core = 0.25;
+                Motion motion = {{0.2, 0.1}};
+                motion.free_mass = 0.05;
+                sceneAddCharge(scene, {-0.95, -0.95}, 0.04, 0.05, motion);
+                scene->pulses[0].repeater = {{0.2, 0.0}, 10, {0.0, 0.13}, 15, 0, 0.5, 1};
+                motion.velocity = {-0.3, 0.0};
+                sceneAddCharge(scene, {-0.9, -0.9}, 0.03, -0.05, motion);
+                scene->pulses[1].repeater = {{0.2, 0.0}, 10, {0.0, 0.13}, 15, 0, 0.5, 2};
+                if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, 512, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+                interval = simulation->push_interval;
+                for (int step = 0; step < 300;) step += simulationAdvance(simulation, pool, test == 0 ? 1 : core_count, simulation->time_step, test == 2 && step < 299 ? 1 + step % 2 : 300 - step, INFINITY);
+                check(simulation->charge_count == 300, "the test of the cores needs its charges");
+                memcpy(charges[test], simulation->charges, 300 * sizeof(Charge));
+            }
+            int different[2] = {};
+            for (int i = 0; i < 300; i++) {
+                for (int j = 0; j < 2; j++) different[j] += memcmp(&charges[0][i].position, &charges[j + 1][i].position, sizeof(Vector2)) != 0 || memcmp(&charges[0][i].velocity, &charges[j + 1][i].velocity, sizeof(Vector2)) != 0;
+            }
+            printf("300 charges with cores, pushed every %d steps: %d are different with other threads, %d with the steps in parts\n", interval, different[0], different[1]);
+            check(interval > 1 && different[0] == 0, "the cores depend on the number of threads");
+            check(different[1] == 0, "the cores depend on how many steps are asked for");
+        }
+        arena.used = arena_start;
     }
 
     // Statistics of the charges

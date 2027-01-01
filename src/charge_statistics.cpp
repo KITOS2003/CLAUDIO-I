@@ -133,6 +133,7 @@ void chargeStatisticsUpdate(ChargeStatistics* statistics, ThreadPool* pool, int 
     statistics->energies[ENERGY_KINETIC] = kinetic_energy;
     if (has_field_energy) {
         simulationFieldEnergy(simulation, pool, thread_count, &statistics->energies[ENERGY_ELECTRIC], &statistics->energies[ENERGY_MAGNETIC]);
+        statistics->energies[ENERGY_ELECTRIC] += simulationCoreEnergy(simulation, pool, thread_count);
         statistics->energies[ENERGY_TOTAL] = kinetic_energy + statistics->energies[ENERGY_ELECTRIC] + statistics->energies[ENERGY_MAGNETIC];
         if (!statistics->has_energies) memcpy(statistics->first_energies, statistics->energies, sizeof(statistics->energies));
         statistics->has_energies = true;

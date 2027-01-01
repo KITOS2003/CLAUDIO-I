@@ -206,6 +206,10 @@ static bool repeaterValidate(const Repeater* repeater, const char* object, int n
 }
 
 bool sceneValidate(const Scene* scene, char* error, size_t error_size) {
+    if (scene->collision_core != 0.0 && !(scene->collision_core >= MIN_COLLISION_CORE && scene->collision_core <= 1.0)) {
+        snprintf(error, error_size, "the collision core has to be between %g and 1", MIN_COLLISION_CORE);
+        return false;
+    }
     const double max_coordinate = 10.0; // far outside of the domain curves only waste memory
     if (!(scene->wave_speed >= 1e-3 && scene->wave_speed <= 1e3)) {
         snprintf(error, error_size, "the speed of light (wave_speed) must be between 0.001 and 1000");

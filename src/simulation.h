@@ -97,6 +97,7 @@ struct Charge {
     Vector2 proper_velocity; // the momentum divided by the mass. Only with has_relativistic_charges
     Vector2 force; // of the electric field, multiplied by the charge like the next one
     double magnetic_field;
+    Vector2 core_force; // of the other charges, see ChargeCores
     // In scenes that have some, how much of it an absorbing edge leaves, see chargePresence, and the one of faded_charges that is still open
     double previous_magnetic_field; // of the previous push. Only with CHARGES_CONSTANT_VELOCITY
     size_t first_value; // in charge_values, for each instant
@@ -222,6 +223,7 @@ struct Simulation {
     StillCharge* faded_charges; // what has appeared or disappeared at the absorbing edges and is not yet in static_slopes. Only in scenes with some of them
     int faded_charge_count, max_faded_charges;
     bool has_relativistic_charges;
+    struct ChargeCores* cores; // null without Scene.collision_core
     size_t charge_value_count; // numbers in charge_values for each instant
     Real* charge_values;       // see computeChargeMoments
     struct ChargeMoment* charge_moments; // of all the charges, for each step of a pass
@@ -378,6 +380,8 @@ float simulationWriteQuantity(const Simulation* simulation, ThreadPool* pool, in
 // Before anything that uses the energy or the electric field: with charges that go through absorbing edges, part of it is only
 // computed when it is needed. Without them it does nothing. It uses what is free in the scratch arena of simulationInitialize
 void simulationUpdateStaticField(Simulation* simulation, ThreadPool* pool, int thread_count, bool is_exact);
+// Energy of the force between the cores of the charges, see ChargeCores
+double simulationCoreEnergy(const Simulation* simulation, ThreadPool* pool, int thread_count);
 // Energy of the fields in the domain at this moment, in the units of the one of the charges. The electric one has the field of each charge alone, that
 // is there although nothing pushes it
 void simulationFieldEnergy(const Simulation* simulation, ThreadPool* pool, int thread_count, double* electric, double* magnetic);

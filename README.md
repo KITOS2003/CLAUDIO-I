@@ -16,7 +16,7 @@ run into: obstacles, mirrors, lenses, gratings, cavities, crystals.
   the Doppler effect. They can also be dragged with the mouse while the waves go on,
   or be pushed by the waves. **Disabled for now**, while the way to compute the waves changes
 - Electric charges that move and radiate, along a path or pushed by the fields with the Lorentz force, also their own. Up to
-  10000 of them, for plasmas and beams, and with relativity if the scene asks for it
+  10000 of them, for plasmas and beams, and with relativity if the scene asks for it. Their collisions can be as hard as the ones of smaller charges
 - Lenses with their own permittivity and permeability, pulses, laser-like beams, and shapes repeated in patterns
 - It can show the magnetic field, its average amplitude, the electric field, also with arrows, the electric potential, the energy, its average and
   where it flows, with several palettes. Over any of them, also in 3D, the electric field lines and the equipotential ones
@@ -119,6 +119,10 @@ for each charge at its place and velocity along x; the temperature along x and y
 electric and magnetic fields and back. In periodic scenes without obstacles, "Temperature of the waves" compares the one of each
 wavelength of the magnetic field with the one of the charges: in `filaments` the long waves get to it in some minutes. `two_streams` and `filaments` are good ones to start with.
 
+The charges are wide, so they go through each other with soft collisions. "Collision core", in "Medium" of the editor, makes the ones that
+the fields push attract and repel each other as if their radius was only that part of it, down to 1/8. The plasmas get to equilibrium sooner, and it
+costs much less than smaller charges. See `collision`. The force of the core is instantaneous and only electric, so close to the speed of light it is not exact.
+
 "Record images for a video", in the File menu, saves each frame until it is stopped, always with the
 same simulated time between them. Everything is saved in `captures`. To make a video with ffmpeg:
 
@@ -131,7 +135,8 @@ one point by point, and Enter closes it. Click a shape to select it, drag it to 
 change it: white squares are its points, the green circle rotates it and the green square
 resizes it. The right click menu has the rest, like turning a shape into a lens or repeating it
 in a pattern. The panel on the left has the exact values, and Ctrl+click on a slider lets you
-type them.
+type them. The round arrow next to a slider, only there
+when it has been changed, takes it back to its default.
 
 To make a shape or a group move, use "Motion" at the end of its panel: at a constant speed, back and forth,
 turning, or pushed by the waves. Drag the red circle to change its speed and direction, or how far it goes, and

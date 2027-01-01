@@ -98,6 +98,11 @@ enum SimulationDevice {
     SIMULATION_DEVICE_GRAPHICS,  // also if it is slower
 };
 
+// Where the sliders start, and go back to
+const double DEFAULT_SIMULATION_SPEED = 0.3, DEFAULT_AVERAGING_TIME = 1.0, DEFAULT_LINES_PER_CHARGE = 16.0;
+const float DEFAULT_AMPLITUDE_RANGE = 0.6f, DEFAULT_HEIGHT_SCALE = 0.12f, DEFAULT_SOLID_HEIGHT = 0.05f;
+const float DEFAULT_PROBE_TIME = 2.0f, DEFAULT_STATISTICS_TIME = 10.0f, DEFAULT_SPECTRUM_TIME = 5.0f;
+
 struct Interface {
     BlockAllocator allocator; // used by imgui
 
@@ -111,7 +116,7 @@ struct Interface {
     int cells_per_vertex;
     int max_cells_per_side;
     int max_vertices_per_side;
-    int thread_count, max_thread_count;
+    int thread_count, default_thread_count, max_thread_count;
     bool pins_threads;
     SimulationDevice simulation_device;
     bool can_use_graphics_device;

@@ -172,6 +172,52 @@ the entropy or how fast two copies of the system separate, and the Debye length,
 - Later, from the same spectrum: the curve of Rayleigh-Jeans, the entropy of the field (the sum of ln T) and the pressure of the radiation
 - Wide Gaussians collide softly, so there are scenes that will take very long to get to the distribution of Maxwell
 
+## Collision core (2027-01-01)
+
+Idea of the user. Gaussians of radius a collide softly. `Scene.collision_core` (k, from 1/8 to 1; `collision_core` in the files, "Collision core" in "Medium" of the editor) adds to each pair of dynamic charges
+the force between two Gaussians of radius k a minus the one of their own radius: q1 q2 / (2 pi r) (exp(-r^2 / S^2) - exp(-r^2 / (k S)^2)), with S^2 = a1^2 + a2^2.
+Its energy is q1 q2 / (4 pi) (E1(r^2 / S^2) - E1(r^2 / (k S)^2)), and is in the electric one of the statistics (`simulationCoreEnergy`).
+
+- `ChargeCores` in `src/simulation.cpp`. The fields push each `push_interval` steps as always, so the long passes stay. Between two pushes `advanceCores` evolves the pairs in each step, or in up to 16 parts of it, before the
+  pass, and the currents follow those paths. Cells with the charges are made in each push, by one thread. Each thread adds the whole force on its own charges, so the results don't depend on the threads
+- The force and the energy come from a table with Taylor terms, up to r^2 / S^2 = 10
+- Scene `collision`: a beam against a heavy charge. With the core some turn back, without it all pass
+- Tests: force and energy against the exact ones, energy and momentum of a collision, the same as charges that are really small, threads and parts of the steps, and the file
+- It has no magnetic part: at 0.5 c it misses 17% of what small charges turn more, and 5% at 0.25 c, like (v / c)^2
+- Long runs with it (`recombination` at 256 until time 80, two starts): with 1/2 the modes warm up like with charges of half the radius, they arrive at 1 and stay. The total energy changes by 0.03 to 0.08% with 1/2
+  and 0.2 to 0.4% with 1/4. `two_streams` with 1/4: less than 0.01%
+- ms per step at 1024, 8 threads, with a core of 1, 1/2 and 1/4. `recombination` (256 charges): 0.45 to 0.51, 0.47, 0.47. `many_electrons`: 5.6, 6.4, 6.6. `filaments`: 4.8, 5.1, 5.3. `two_streams`: 0.48, 0.48, 0.49.
+  At 2048 `recombination` doesn't notice it: 1.5 to 1.65 always. With 1 nothing is calculated
+- CHARGES_SINGLE_STEPS, the reference of the tests, doesn't have it. Inside of a lens the force is the one of empty space
+
+What was found before, with a prototype (`build/tools/proto`, not in git):
+
+- In 2D a fast charge turns the same angle whatever the distance it passes at, by erf(b / S) for Gaussians. So softness only takes away the encounters closer than 0.8 S of the ones within a Debye
+  length: 27% in `two_streams`, 25% in `filaments`, 9% in `many_electrons`, and almost all in `plasma` and `recombination`. That is where it matters
+- A prototype (`build/tools/proto`, not in git) gives the same as charges that really have the smaller radius in a finer grid. `two_streams` with other velocities along x and y: they become equal 1.25 times faster with a core of a / 2
+  and 1.4 with a / 4 (1.21 and 1.32 in theory). `recombination`: mode 6 has 0.12 of the temperature at time 120 without it, 0.12 at 7.5 with a / 2 (0.13 with the real radius) and at 2 with a / 4
+- It doesn't break the equilibrium: the force comes from a potential that only depends on the positions, so each mode still has T / 2 of magnetic energy. Until time 160 the modes arrive at 1 and stay
+- Short waves have two limits: the Gaussian of the current, that takes exp(-k^2 a^2 / 2) of the power, and that the collisions have to be fast enough to have the frequency c k. The equilibrium is the same with any radius, T in
+  all the modes of the grid: the radius and the core only change how fast each one gets there
+- Test of the radius (two starts of each, until time 80, 7.7 cells per radius, `build/tools/proto/rates*.cpp`). How much the temperature of the waves grows per unit of time, relative to the one of the charges:
+
+  | `recombination` | grid | 7-9 | 10-12 | 13-16 | 17-22 | 23-30 | 31-42 |
+  |---|---|---|---|---|---|---|---|
+  | radius 0.03 | 256 | 1.6e-4 | 2e-6 | 0 | 0 | 0 | 0 |
+  | 0.03, core 1/4 | 256 | 1.1e-2 | 5.9e-3 | 1.8e-3 | 2.3e-4 | 7.7e-6 | 8e-8 |
+  | 0.015 | 512 | 4.6e-3 | 8.3e-4 | 1.2e-4 | 9e-6 | 1e-7 | 0 |
+  | 0.015, core 1/2 | 512 | 1.3e-2 | 8.4e-3 | 3.7e-3 | 7.4e-4 | 6.6e-5 | 3.2e-6 |
+  | 0.0075 | 1024 | 1.2e-2 | 9.2e-3 | 3.8e-3 | 8.6e-4 | 1.0e-4 | 7.3e-6 |
+
+  Slow charges only heat up the short waves in hard collisions, so there the core does almost everything until the Gaussian takes away a good part
+- `two_streams` is different: up to mode 12 the radius hardly matters. Some 0.3% of its charges are faster than light, that is possible without relativity, and they radiate without collisions. With
+  `relativistic` modes 10 to 22 heat up 14 to 46 times slower with a radius of 0.03, and 7 to 18 with 0.015. So to study the temperature of the waves the scenes of fast charges should be relativistic
+- Smaller charges in the program, 8 threads at 1024, units of time per second with 0.03, 0.015 and 0.0075: 2.4, 1.7 and 1.1 (the pushes go from each 5 steps to each one). At 2048 with 0.0075, 0.24
+- Pairs with a list of cells: 0.01 ms with 256 charges, 0.6 with 5000, 2.2 with 10000 of radius 0.015 and 7.4 of 0.03, with one thread, for each time that the forces are calculated
+- Between two pushes the pairs have to be evolved in each step: with a / 4 at 512 in `two_streams`, pushing them only each 2, 4 and 8 steps the energy changes by 0.2, 0.8 and 3% of what is exchanged
+- The wide ions that don't move have to stay out of it. With relativity it has no magnetic part nor delay: two charges side by side at gamma = 3 would feel a correction gamma^2 times too strong
+- With opposite charges and q^2 / (2 pi T) over 2 the pairs collapse until the core stops them, so the final temperature depends on it (`recombination` has some 4)
+
 ## Scene browser
 
 - "Scenes" in the menu bar, Ctrl+O. The directories in `scenes` are its categories, and the comments at the start of each file its
@@ -449,6 +495,27 @@ is for later, and the version for the processor stays. See Speed.
    In streams of 968 charges at 512 it is some 85% of the time (54 ms each solve, 8.9 ms per step), and with 5000 at 1024 each one takes 1 s, more than a frame. Not tried: a limit that looks at all the charge
    that has faded together, or the exact field only at the edges and the rest as with periodic ones (`addBoxCharges`)
 
+7. **The rest of the statistics. For later, asked by the user on 2027-01-01.** What there is now is in "Statistics of the charges":
+   - From the spectrum that is already there: the curve of Rayleigh-Jeans (energy against k), the entropy of the field (the sum of ln T over the modes, up to a constant) and the pressure of the radiation
+     (half of the energy density of the waves). With the entropy of the charges, the total one while the beams mix
+   - Pair correlation g(r), by kind of charge: the screening in `plasma`, the pairs in `recombination`. It needs the same search of neighbors as TODO 8
+   - Maps over the view: density, temperature and mean velocity of the charges
+   - How fast two copies of the system that are almost the same separate (Lyapunov)
+   - Debye length, plasma frequency and coupling, as numbers
+8. **A more realistic collision core with relativity.** Asked for by the user on 2027-01-01. Now its force is the one between charges at rest: instantaneous and only electric. It misses 17% of what small charges turn more at
+   0.5 c, and side by side at the same speed it is gamma^2 times too strong. Ideas, nothing is tried yet:
+   - The field of a charge with a constant velocity is known exactly, with its magnetic part: the force of that one with the smaller radius minus the one with its own. It is enough while they hardly accelerate in the time that light
+     takes to go from one to the other. The simpler step is only the first order in (v / c)^2 (Darwin)
+   - Those charges are rigid circles also when they move, so the difference between both fields has a quadrupole and doesn't end at a few radii like now: it decreases like 1 / r^3. See how much the cutoff takes away, or choose a
+     core with another shape
+   - The force depends on the velocity, so the leapfrog of the pairs needs something like Boris, and neither the energy nor the momentum of the particles alone are kept: part of them is in the fields. Look for what has to be in the plot of the energy
+   - It doesn't radiate what a hard collision should: the currents follow the real paths, but with the Gaussian of the wide charge
+   - Check it as now, against charges that are really small in a finer grid (the test of the collisions in `src/tests.cpp`, with higher speeds), and the cost in `filaments`
+9. Try `two_streams` with relativity, proposed and not answered yet. First check that its instability still grows like in theory (1.1, and 1.09 in theory, without it)
+10. `tools/screenshot.sh` crashes with scenes of moving shapes (`scan`), that are disabled. The program doesn't
+
+The user has more minor fixes, for a new session.
+
 ## Now: polishing the editor and the usability at 1024
 
 The user chose this over more optimization. First round, done:
@@ -469,6 +536,8 @@ Second round, done:
   so that dragging doesn't lose it
 - The Help menu explains Snap
 - The numbers of the editor are real sliders. Ctrl+click to type values, also out of their range
+- A round arrow at the end of the row takes a slider back to its default (2027-01-01, `resetButton`). It is only there with another value. Objects go back to what the tools place
+  (`NEW_...` in `src/interface.cpp`), and the simulation to `DEFAULT_...` of `src/interface.h`. Positions, sizes of shapes, copies and alignment have no default, so no arrow
 - Rectangles stay rectangles (`form` of `Shape`, `shape obstacle rectangle` in the files),
   with handles in corners, sides and center. "Turn into free lines" gives the old behavior
 
@@ -832,7 +901,7 @@ Results must be identical with any number of threads; the tests check it.
 
 ## Check scripts, in `tools`
 
-- `editor_checks.sh`: the editor with scripted mouse and keyboard, 385 checks
+- `editor_checks.sh`: the editor with scripted mouse and keyboard, 407 checks. Some 30 of moving shapes fail while they are disabled
 - `screenshot.sh NAME [options]`: image of the window with the interface
 - `frame_times.sh [COMMIT]`: time of each part of a frame at 1024 and 2048, 2D and 3D
 - `compare_images.sh COMMIT`: same moments drawn by a commit and by the current source

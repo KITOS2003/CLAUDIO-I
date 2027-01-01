@@ -51,9 +51,47 @@ static bool boundaryCombo(const char* label, const Scene* scene, int* condition,
     return has_changed;
 }
 
+// Of what the tools of the editor place, and where its sliders go back to
+static const double NEW_PULSE_RADIUS = 0.08, NEW_BEAM_RADIUS = 0.15, NEW_WAVELENGTH = 0.08, NEW_CHARGE_RADIUS = 0.03, NEW_CHARGE = 0.3;
+
+// A round arrow at the end of the row of the next slider, only when it has another value. It goes first, so that what is asked about the last item is about the slider
+static bool resetButton(const char* label, bool has_default_value) {
+    if (has_default_value) return false;
+    const ImVec2 start = ImGui::GetCursorScreenPos();
+    const float width = 20.0f, height = ImGui::GetFrameHeight(), radius = 5.0f;
+    ImGui::SetCursorScreenPos(ImVec2(start.x + ImGui::GetContentRegionAvail().x - width, start.y));
+    ImGui::PushID(label);
+    const bool was_clicked = ImGui::InvisibleButton("reset", ImVec2(width, height));
+    ImGui::PopID();
+    ImGui::SetItemTooltip("Back to the default value");
+    const ImVec2 low = ImGui::GetItemRectMin(), center = ImVec2(low.x + 0.5f * width, low.y + 0.5f * height);
+    const ImU32 color = ImGui::GetColorU32(ImGui::IsItemHovered() ? ImGuiCol_Text : ImGuiCol_TextDisabled);
+    ImDrawList* draw_list = ImGui::GetWindowDrawList();
+    draw_list->PathArcTo(center, radius, -0.75f * (float)M_PI, 0.8f * (float)M_PI);
+    draw_list->PathStroke(color, 1.5f);
+    const ImVec2 end = ImVec2(center.x - 0.7071f * radius, center.y - 0.7071f * radius);
+    draw_list->AddTriangleFilled(ImVec2(end.x - 2.5f, end.y - 3.5f), ImVec2(end.x - 2.5f, end.y + 3.0f), ImVec2(end.x + 4.0f, end.y + 3.0f), color);
+    ImGui::SetCursorScreenPos(start);
+    return was_clicked;
+}
+
+static bool floatSlider(const char* label, float* value, float low, float high, const char* format, float default_value, ImGuiSliderFlags flags = ImGuiSliderFlags_Logarithmic) {
+    const bool was_reset = resetButton(label, fabsf(*value - default_value) <= 1e-5f * fabsf(default_value));
+    if (was_reset) *value = default_value;
+    return ImGui::SliderFloat(label, value, low, high, format, flags | ImGuiSliderFlags_AlwaysClamp) || was_reset;
+}
+
 // The slider covers the usual values, from low to high. Typing them reaches the
-// others, from min to max.
-static bool numberSlider(const char* label, double* value, double low, double high, double min, double max, const char* format, ImGuiSliderFlags flags = 0) {
+// others, from min to max. Without default_value it can't be reset.
+static bool numberSlider(const char* label, double* value, double low, double high, double min, double max, const char* format, ImGuiSliderFlags flags = 0, double default_value = NAN) {
+    if (!isnan(default_value)) {
+        default_value = fmin(fmax(default_value, min), max);
+        if (resetButton(label, fabs(*value - default_value) <= 1e-9 * fmax(fabs(default_value), 1.0))) {
+            *value = default_value;
+            ImGui::SliderScalar(label, ImGuiDataType_Double, value, &low, &high, format, flags);
+            return true;
+        }
+    }
     bool has_changed = ImGui::SliderScalar(label, ImGuiDataType_Double, value, &low, &high, format, flags);
     // With the mouse each pixel is around two degrees, without steps it could jump over 0 or 90
     if (has_changed && strstr(format, "deg") && ImGui::IsMouseDown(ImGuiMouseButton_Left)) *value = round(*value / 5.0) * 5.0;
@@ -807,13 +845,13 @@ static void motionSliders(Scene* scene, SceneItems items) {
     // What the rotation leaves
     const double max_line_speed = fmax(max_speed - fabs(motion.angular_velocity) * M_PI / 180.0 * common.radius, 0.001 * wave_speed);
     if (type == 1) {
-        has_changed |= numberSlider("Speed", &speed, 0.001 * wave_speed, fmin(max_line_speed, 2.0 * wave_speed), 0.001 * wave_speed, max_line_speed, "%.4g");
+        has_changed |= numberSlider("Speed", &speed, 0.001 * wave_speed, fmin(max_line_speed, 2.0 * wave_speed), 0.001 * wave_speed, max_line_speed, "%.4g", 0, (is_charge ? 0.6 : 0.2) * wave_speed);
     } else if (type == 2) {
         double distance = speed / motion.angular_frequency, period = 2.0 * M_PI / motion.angular_frequency;
         const double max_distance = max_line_speed / motion.angular_frequency, min_period = 2.0 * M_PI * distance / max_line_speed;
-        const bool changes_distance = numberSlider("Distance", &distance, 0.005, fmin(max_distance, 1.0), 0.001, max_distance, "%.4g");
+        const bool changes_distance = numberSlider("Distance", &distance, 0.005, fmin(max_distance, 1.0), 0.001, max_distance, "%.4g", 0, is_charge ? 0.05 : 0.2);
         ImGui::SetItemTooltip("To each side of where it is drawn");
-        const bool changes_period = numberSlider("Period", &period, min_period, fmax(20.0 / wave_speed, 2.0 * min_period), min_period, 1e4 / wave_speed, "%.4g", ImGuiSliderFlags_Logarithmic);
+        const bool changes_period = numberSlider("Period", &period, min_period, fmax(20.0 / wave_speed, 2.0 * min_period), min_period, 1e4 / wave_speed, "%.4g", ImGuiSliderFlags_Logarithmic, 2.0 * M_PI * (is_charge ? 0.05 / 0.6 : 0.2 / 0.15) / wave_speed);
         ImGui::SetItemTooltip("Time to go and come back. The shortest one depends on the distance");
         if (changes_distance || changes_period) {
             has_changed = true;
@@ -822,19 +860,19 @@ static void motionSliders(Scene* scene, SceneItems items) {
         }
     }
     if (type == 3 && is_charge) {
-        has_changed |= numberSlider("Mass", &motion.free_mass, 0.01, 100.0, MIN_FREE_MASS, MAX_FREE_MASS, "%.3g", ImGuiSliderFlags_Logarithmic);
+        has_changed |= numberSlider("Mass", &motion.free_mass, 0.01, 100.0, MIN_FREE_MASS, MAX_FREE_MASS, "%.3g", ImGuiSliderFlags_Logarithmic, 1.0);
         ImGui::SetItemTooltip("Its acceleration is the force divided by this. What it carries around, its own field, also has some inertia");
-        has_changed |= numberSlider("Initial speed", &speed, 0.0, fmin(max_line_speed, wave_speed), 0.0, max_line_speed, "%.4g");
+        has_changed |= numberSlider("Initial speed", &speed, 0.0, fmin(max_line_speed, wave_speed), 0.0, max_line_speed, "%.4g", 0, 0.6 * wave_speed);
         if (scene->charges_are_relativistic && speed < wave_speed) ImGui::TextDisabled("Lorentz factor %.4g", 1.0 / sqrt(1.0 - speed * speed / (wave_speed * wave_speed)));
     } else if (type == 3) {
-        has_changed |= numberSlider("Density", &motion.free_density, 1.0, 1e5, 1.0, 1e12, "%.3g", ImGuiSliderFlags_Logarithmic);
+        has_changed |= numberSlider("Density", &motion.free_density, 1.0, 1e5, 1.0, 1e12, "%.3g", ImGuiSliderFlags_Logarithmic, 50.0);
         ImGui::SetItemTooltip("Mass for each unit of area, if the medium has 1. The push grows with the square\nof the strength of the waves and of their frequency. It does not make them turn");
-        has_changed |= numberSlider("First speed", &speed, 0.0, max_line_speed, 0.0, max_line_speed, "%.4g");
+        has_changed |= numberSlider("First speed", &speed, 0.0, max_line_speed, 0.0, max_line_speed, "%.4g", 0, 0.0);
     }
-    if (type != 0) has_changed |= numberSlider("Direction", &direction, -180.0, 180.0, -360.0, 360.0, "%.4g deg");
+    if (type != 0) has_changed |= numberSlider("Direction", &direction, -180.0, 180.0, -360.0, 360.0, "%.4g deg", 0, 0.0);
     const double max_turn = fmax(max_speed - speed, 0.0) / common.radius * 180.0 / M_PI, usual_turn = fmin(max_turn, is_charge ? 720.0 : 180.0);
     const bool turned = motion.angular_velocity != 0.0;
-    if (type != 3) has_changed |= numberSlider("Turning speed", &motion.angular_velocity, -usual_turn, usual_turn, -max_turn, max_turn, "%.4g deg/time");
+    if (type != 3) has_changed |= numberSlider("Turning speed", &motion.angular_velocity, -usual_turn, usual_turn, -max_turn, max_turn, "%.4g deg/time", 0, 0.0);
     if (type != 3) ImGui::SetItemTooltip(is_charge ? "Counterclockwise. Near the speed of light, what it sends goes in front of it" : "Counterclockwise. Its farthest point can't go faster than half of the speed of the waves, in the slowest lens");
     // A charge that turns around itself does nothing
     if (is_charge && !turned && motion.angular_velocity != 0.0) turning_point.x -= 0.2;
@@ -884,10 +922,10 @@ static void lensSliders(Scene* scene, uint64_t shapes) {
         // Between them, but not a round number: typing the value it already has would change nothing
         values[j] = is_common ? lowest[j] : sqrt(lowest[j] * highest[j]) * (1.0 + 1e-9);
     }
-    const bool changes_speed = numberSlider("Speed of light##lens", &values[0], 0.1 * outside, 5.0 * outside, 0.001 * outside, 10.0 * outside, formats[0], ImGuiSliderFlags_Logarithmic);
-    const bool changes_index = numberSlider("Refractive index", &values[1], 0.5, 3.0, 0.1, 1000.0, formats[1]);
+    const bool changes_speed = numberSlider("Speed of light##lens", &values[0], 0.1 * outside, 5.0 * outside, 0.001 * outside, 10.0 * outside, formats[0], ImGuiSliderFlags_Logarithmic, outside / 1.5);
+    const bool changes_index = numberSlider("Refractive index", &values[1], 0.5, 3.0, 0.1, 1000.0, formats[1], 0, 1.5);
     ImGui::SetItemTooltip("Speed of light outside divided by the one inside");
-    const bool changes_slope = numberSlider("Permittivity", &values[2], 0.1, 10.0, 0.01, 100.0, formats[2], ImGuiSliderFlags_Logarithmic);
+    const bool changes_slope = numberSlider("Permittivity", &values[2], 0.1, 10.0, 0.01, 100.0, formats[2], ImGuiSliderFlags_Logarithmic, values[1] * values[1]);
     ImGui::SetItemTooltip("Relative to the one outside. The permeability is the square of the index divided by it");
     // They use the current index of each lens, changing it later only changes the permittivity of the dielectric ones
     const bool is_only_magnetic = ImGui::Button("Magnetic");
@@ -1202,7 +1240,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                                    "  and the green square to change its size\n"
                                    "  Double click on a curve to add a point there (rectangles, mirrors, lenses and circles must be turned into free lines\n"
                                    "  or ellipses before)\n"
-                                   "  Ctrl+click on a slider to type a value\n"
+                                   "  Ctrl+click on a slider to type a value. The round arrow next to it takes it back to the default one\n"
                                    "  Right click, Turn into a repeater: equidistant copies along a line. Drag the orange circle\n"
                                    "  to change their distance and direction (Shift: in steps of 15 degrees), and the violet one to\n"
                                    "  rotate every copy in its place. The green circle rotates the whole set\n"
@@ -1283,10 +1321,12 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         ImGui::SeparatorText("Time");
         // Two ways to write the same. What is kept is the time, so that the waves go on at the same pace with another resolution
         const double min_speed = 0.01, max_speed = 3.0;
+        if (resetButton("Time units / s", interface->simulation_speed == DEFAULT_SIMULATION_SPEED)) interface->simulation_speed = DEFAULT_SIMULATION_SPEED;
         ImGui::SliderScalar("Time units / s", ImGuiDataType_Double, &interface->simulation_speed, &min_speed, &max_speed, "%.3g", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
         ImGui::SetItemTooltip("Simulated time in each second. It only changes how fast it is shown:\nthe time step and the accuracy stay the same");
         if (status->time_step > 0.0) {
             const double min_steps = min_speed / status->time_step, max_steps = max_speed / status->time_step;
+            if (resetButton("Time steps / s", interface->simulation_speed == DEFAULT_SIMULATION_SPEED)) interface->simulation_speed = DEFAULT_SIMULATION_SPEED;
             double steps = interface->simulation_speed / status->time_step;
             if (ImGui::SliderScalar("Time steps / s", ImGuiDataType_Double, &steps, &min_steps, &max_steps, "%.0f", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp)) {
                 // It rounds them to whole ones, that can be 0 with few cells
@@ -1341,6 +1381,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         }
 
         if (ImGui::TreeNode("Processor")) {
+            if (resetButton("Threads", interface->thread_count == interface->default_thread_count)) interface->thread_count = interface->default_thread_count;
             ImGui::SliderInt("Threads", &interface->thread_count, 1, interface->max_thread_count, "%d", ImGuiSliderFlags_AlwaysClamp);
             ImGui::Checkbox("Keep each thread in one core", &interface->pins_threads);
             ImGui::SetItemTooltip("Faster, unless other programs are using the processor");
@@ -1376,6 +1417,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             ImGui::EndDisabled();
             if (settings->field_lines_enabled || (settings->equipotentials_enabled && has_charges)) {
                 const double min_lines = 1.0, max_lines = 64.0;
+                if (resetButton("Line density", interface->lines_per_charge == DEFAULT_LINES_PER_CHARGE)) interface->lines_per_charge = DEFAULT_LINES_PER_CHARGE;
                 ImGui::SliderScalar("Line density", ImGuiDataType_Double, &interface->lines_per_charge, &min_lines, &max_lines, "%.0f", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
                 ImGui::SetItemTooltip("Lines that come out of the strongest charge. There can be more for the others\nto have a whole number, and less if there are many charges");
                 if (interface->line_notice) ImGui::TextDisabled("%s", interface->line_notice);
@@ -1384,12 +1426,13 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         }
         if (interface->has_flows || interface->quantity == QUANTITY_AVERAGE_AMPLITUDE || interface->quantity == QUANTITY_AVERAGE_ENERGY) {
             double min_time = 0.05, max_time = 20.0;
+            if (resetButton("Averaged time", interface->averaging_time == DEFAULT_AVERAGING_TIME)) interface->averaging_time = DEFAULT_AVERAGING_TIME;
             ImGui::SliderScalar("Averaged time", ImGuiDataType_Double, &interface->averaging_time, &min_time, &max_time, "%.2f", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
             ImGui::SetItemTooltip("Simulated time that they remember");
             if (ImGui::Button("Average from now")) interface->should_restart_average = true;
         }
         if (settings->view_mode == VIEW_MODE_2D) {
-            ImGui::SliderFloat("Zoom", &settings->top_down_view.zoom, 0.2f, 50.0f, "%.2f", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
+            floatSlider("Zoom", &settings->top_down_view.zoom, 0.2f, 50.0f, "%.2f", 1.0f);
             if (ImGui::Button("Reset view")) settings->top_down_view = {0.0f, 0.0f, 1.0f};
             if (MOVING_SHAPES_ENABLED) {
                 ImGui::SameLine();
@@ -1397,10 +1440,10 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 ImGui::SetItemTooltip("With the mouse, while the waves go on. They follow it at up to half of the speed\nof the waves. The scene does not change, and Restart takes them back");
             }
         } else {
-            ImGui::SliderFloat("Field height", &interface->height_scale, 0.005f, 1.0f, "%.3f", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
+            floatSlider("Field height", &interface->height_scale, 0.005f, 1.0f, "%.3f", DEFAULT_HEIGHT_SCALE);
             float degrees = settings->camera.vertical_field_of_view * 180.0f / (float)M_PI;
-            if (ImGui::SliderFloat("Field of view", &degrees, 15.0f, 100.0f, "%.0f deg")) settings->camera.vertical_field_of_view = degrees * (float)M_PI / 180.0f;
-            ImGui::SliderFloat("Obstacle height", &interface->solid_height, 0.0f, 0.3f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+            if (floatSlider("Field of view", &degrees, 15.0f, 100.0f, "%.0f deg", cameraOrbitAtTime(0.0).vertical_field_of_view * 180.0f / (float)M_PI, 0)) settings->camera.vertical_field_of_view = degrees * (float)M_PI / 180.0f;
+            floatSlider("Obstacle height", &interface->solid_height, 0.0f, 0.3f, "%.3f", DEFAULT_SOLID_HEIGHT, 0);
             ImGui::Checkbox("Light", &interface->light_enabled);
             ImGui::SameLine();
             ImGui::Checkbox("Occlusion", &interface->ambient_occlusion_enabled);
@@ -1411,9 +1454,14 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
 
         ImGui::SeparatorText("Colors");
         ImGui::Combo("Palette", &settings->palette, PALETTE_NAMES, ARRAY_COUNT(PALETTE_NAMES));
+        // The magnetic field starts with a fixed one, and the rest with the automatic one
+        if (resetButton("Color range", interface->automatic_range || (interface->quantity == QUANTITY_WAVE && settings->amplitude_range == DEFAULT_AMPLITUDE_RANGE))) {
+            interface->automatic_range = interface->quantity != QUANTITY_WAVE;
+            settings->amplitude_range = interface->automatic_range ? fmaxf(settings->max_amplitude, 1e-4f) : DEFAULT_AMPLITUDE_RANGE;
+        }
         if (ImGui::SliderFloat("Color range", &settings->amplitude_range, 0.001f, interface->quantity == QUANTITY_ENERGY || interface->quantity == QUANTITY_AVERAGE_ENERGY || interface->quantity == QUANTITY_ENERGY_FLOW || interface->quantity == QUANTITY_ELECTRIC_FIELD || interface->quantity == QUANTITY_POTENTIAL ? 1e5f : 5.0f, "%.3g", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp)) interface->automatic_range = false;
         ImGui::SetItemTooltip("Amplitude with the most intense color");
-        ImGui::SliderFloat("Weak fields", &interface->weak_wave_boost, 1.0f, 100.0f, "x %.3g", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
+        floatSlider("Weak fields", &interface->weak_wave_boost, 1.0f, 100.0f, "x %.3g", 1.0f);
         ImGui::SetItemTooltip("How much stronger they look, to see them next to strong ones.\nx 1 is a linear scale");
         if (ImGui::Checkbox("Automatic range", &interface->automatic_range) && interface->automatic_range) settings->amplitude_range = fmaxf(settings->max_amplitude, 1e-4f);
         ImGui::SetItemTooltip("Follows the strongest value");
@@ -1618,7 +1666,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 }
             }
             double percentage = 100.0 * repeater.disorder;
-            if (numberSlider("Disorder", &percentage, 0.0, 50.0, 0.0, 100.0, "%.3g%%")) {
+            if (numberSlider("Disorder", &percentage, 0.0, 50.0, 0.0, 100.0, "%.3g%%", 0, 0.0)) {
                 has_changed = true;
                 repeater.disorder = 0.01 * percentage;
             }
@@ -1646,21 +1694,21 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             const bool is_beam = pulse->angular_frequency > 0.0, is_charge = pulse->is_charge;
             ImGui::SeparatorText(is_charge ? "Selected charge" : is_beam ? "Selected beam" : "Selected pulse");
             pointSlider("Center", &pulse->center.x);
-            numberSlider("Radius", &pulse->radius, 0.005, 0.5, 0.005, 5.0, "%.4g");
+            numberSlider("Radius", &pulse->radius, 0.005, 0.5, 0.005, 5.0, "%.4g", 0, is_charge ? NEW_CHARGE_RADIUS : is_beam ? NEW_BEAM_RADIUS : NEW_PULSE_RADIUS);
             if (is_beam) ImGui::SetItemTooltip("At its center. The narrower it is, the more it spreads");
             if (is_charge) {
                 ImGui::SetItemTooltip("It is not a point. It hardly sends waves shorter than this");
-                numberSlider("Charge", &pulse->height, -1.0, 1.0, -100.0, 100.0, "%.3g");
+                numberSlider("Charge", &pulse->height, -1.0, 1.0, -100.0, 100.0, "%.3g", 0, NEW_CHARGE);
                 ImGui::SetItemTooltip("Moving, it makes a magnetic field out of the plane. At rest it only has an electric field");
                 const double cells = 0.5 * pulse->radius * interface->status.cells_per_side;
                 if (interface->status.cells_per_side > 0 && cells < 3.0) ImGui::TextDisabled("Its radius is only %.1f cells", cells);
-            } else numberSlider("Strength", &pulse->height, -2.0, 2.0, -100.0, 100.0, "%.3g");
+            } else numberSlider("Strength", &pulse->height, -2.0, 2.0, -100.0, 100.0, "%.3g", 0, 1.0);
             if (is_beam) {
-                numberSlider("Direction##beam", &pulse->direction, -180.0, 180.0, -360.0, 360.0, "%.4g deg");
+                numberSlider("Direction##beam", &pulse->direction, -180.0, 180.0, -360.0, 360.0, "%.4g deg", 0, 0.0);
                 double wavelength = 2.0 * M_PI * scene->wave_speed / pulse->angular_frequency;
-                if (numberSlider("Wavelength", &wavelength, 0.02, 0.5, 0.001, 10.0, "%.4g", ImGuiSliderFlags_Logarithmic)) pulse->angular_frequency = 2.0 * M_PI * scene->wave_speed / wavelength;
+                if (numberSlider("Wavelength", &wavelength, 0.02, 0.5, 0.001, 10.0, "%.4g", ImGuiSliderFlags_Logarithmic, NEW_WAVELENGTH)) pulse->angular_frequency = 2.0 * M_PI * scene->wave_speed / wavelength;
                 ImGui::SetItemTooltip("Outside of the lenses. The frequency is what stays the same if the speed of light changes");
-                numberSlider("Frequency##beam", &pulse->angular_frequency, 10.0, 300.0, 1e-3, 1e6, "%.4g", ImGuiSliderFlags_Logarithmic);
+                numberSlider("Frequency##beam", &pulse->angular_frequency, 10.0, 300.0, 1e-3, 1e6, "%.4g", ImGuiSliderFlags_Logarithmic, 2.0 * M_PI * scene->wave_speed / NEW_WAVELENGTH);
                 ImGui::SetItemTooltip("Angular frequency, like the one of the boundaries");
                 const double sine = wavelength / (M_PI * pulse->radius), cells = 0.5 * wavelength * interface->status.cells_per_side;
                 const double wave_number = 2.0 * M_PI / wavelength, max_focus = beamMaxFocusDistance(pulse->radius, wave_number);
@@ -1668,7 +1716,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 if (ImGui::Checkbox("Converges", &converges)) pulse->focus_distance = converges ? fmin(0.6, 0.7 * max_focus) : 0.0;
                 ImGui::SetItemTooltip("Like after a lens, until it is narrowest at some distance");
                 if (converges) {
-                    numberSlider("Focus distance", &pulse->focus_distance, 0.05, 2.0, 0.01, 100.0, "%.4g");
+                    numberSlider("Focus distance", &pulse->focus_distance, 0.05, 2.0, 0.01, 100.0, "%.4g", 0, fmin(0.6, 0.7 * max_focus));
                     ImGui::SetItemTooltip("From its center to where it is narrowest. In the view, drag the circle on its axis");
                     ImGui::TextDisabled("Radius at the focus: %.3g", beamFocusRadius(pulse->radius, pulse->focus_distance, wave_number));
                     if (pulse->focus_distance > max_focus) ImGui::TextDisabled("It can't converge further than %.3g.\nA wider beam or shorter waves can", max_focus);
@@ -1702,7 +1750,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 shape->repeater = {{0.0, 0.0}, 1};
                 const double previous = alignmentOrientation(scene, {shape_bit, 0});
                 double rotation = previous;
-                if (numberSlider("Rotation##shape", &rotation, -180.0, 180.0, -360.0, 360.0, "%.4g deg")) {
+                if (numberSlider("Rotation##shape", &rotation, -180.0, 180.0, -360.0, 360.0, "%.4g deg", 0, 0.0)) {
                     Vector2 low, high;
                     sceneItemsBounds(scene, {shape_bit, 0}, &low, &high, previous);
                     const double x = 0.5 * (low.x + high.x), y = 0.5 * (low.y + high.y), c = cos(previous * M_PI / 180.0), d = sin(previous * M_PI / 180.0);
@@ -1723,7 +1771,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 bool has_changed = pointSlider("Center", &rectangle.center.x);
                 has_changed |= numberSlider("Width", &rectangle.width, 0.01, 2.0, 0.005, 10.0, "%.4g");
                 has_changed |= numberSlider("Height", &rectangle.height, 0.01, 2.0, 0.005, 10.0, "%.4g");
-                has_changed |= numberSlider("Rotation", &rectangle.rotation, -180.0, 180.0, -360.0, 360.0, "%.4g deg");
+                has_changed |= numberSlider("Rotation", &rectangle.rotation, -180.0, 180.0, -360.0, 360.0, "%.4g deg", 0, 0.0);
                 if (has_changed) sceneSetRectangle(scene, shape_index, rectangle);
             } else if (shape->form == FORM_MIRROR) {
                 // It can't be deeper than two times its width
@@ -1734,7 +1782,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 ImGui::SetItemTooltip("From the vertex. The focus stays when the width changes");
                 has_changed |= numberSlider("Width", &mirror.width, 0.01, 2.0, 0.01, fmin(32.0 * mirror.focus, 10.0), "%.4g");
                 has_changed |= numberSlider("Thickness", &mirror.thickness, 0.01, 0.5, 0.005, 5.0, "%.4g");
-                has_changed |= numberSlider("Rotation", &mirror.rotation, -180.0, 180.0, -360.0, 360.0, "%.4g deg");
+                has_changed |= numberSlider("Rotation", &mirror.rotation, -180.0, 180.0, -360.0, 360.0, "%.4g deg", 0, 0.0);
                 if (has_changed) sceneSetMirror(scene, shape_index, mirror);
             } else if (shape->form == FORM_BICONVEX) {
                 Biconvex biconvex = sceneGetBiconvex(scene, shape_index);
@@ -1742,7 +1790,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 bool has_changed = pointSlider("Center", &biconvex.center.x);
                 has_changed |= numberSlider("Height", &biconvex.height, 0.01, 2.0, fmax(biconvex.thickness, 0.01), 10.0, "%.4g");
                 has_changed |= numberSlider("Thickness", &biconvex.thickness, 0.005, fmin(biconvex.height, 1.0), 0.005, biconvex.height, "%.4g");
-                has_changed |= numberSlider("Rotation", &biconvex.rotation, -180.0, 180.0, -360.0, 360.0, "%.4g deg");
+                has_changed |= numberSlider("Rotation", &biconvex.rotation, -180.0, 180.0, -360.0, 360.0, "%.4g deg", 0, 0.0);
                 if (has_changed) sceneSetBiconvex(scene, shape_index, biconvex);
                 if (is_lens) {
                     const double focus = sceneFocalDistance(scene, shape_index);
@@ -1782,7 +1830,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 has_changed |= numberSlider("Length", &grating.length, min_length, fmax(min_length, 2.5), min_length, 10.0, "%.4g");
                 ImGui::SetItemTooltip("From end to end. The first and the last wall cover what the slits leave");
                 has_changed |= numberSlider("Thickness", &grating.thickness, 0.01, 0.5, 0.005, 5.0, "%.4g");
-                has_changed |= numberSlider("Rotation", &grating.rotation, -180.0, 180.0, -360.0, 360.0, "%.4g deg");
+                has_changed |= numberSlider("Rotation", &grating.rotation, -180.0, 180.0, -360.0, 360.0, "%.4g deg", 0, 0.0);
                 if (has_changed) sceneSetGrating(scene, shape_index, grating);
                 const double narrowest = fmin(fmin(grating.slit_width, grating.thickness), grating.slit_count > 1 ? grating.spacing - grating.slit_width : INFINITY);
                 const double cells = 0.5 * narrowest * interface->status.cells_per_side;
@@ -1926,15 +1974,22 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         {
             uint64_t dielectrics = 0;
             for (int i = 0; i < scene->shape_count; i++) dielectrics |= (uint64_t)lensIsDielectric(scene, &scene->shapes[i]) << i;
-            if (numberSlider("Speed of light", &scene->wave_speed, 0.1, 10.0, 0.01, 100.0, "%.3g", ImGuiSliderFlags_Logarithmic)) {
+            if (numberSlider("Speed of light", &scene->wave_speed, 0.1, 10.0, 0.01, 100.0, "%.3g", ImGuiSliderFlags_Logarithmic, 1.0)) {
                 for (int i = 0; i < scene->shape_count; i++) if (dielectrics >> i & 1) setDielectric(scene, &scene->shapes[i]);
             }
         }
-        numberSlider("Damping", &scene->damping, 0.0, 5.0, 0.0, 100.0, "%.3g");
+        numberSlider("Damping", &scene->damping, 0.0, 5.0, 0.0, 100.0, "%.3g", 0, 0.0);
         {
             bool is_relativistic = scene->charges_are_relativistic != 0;
             if (ImGui::Checkbox("Relativistic charges", &is_relativistic)) scene->charges_are_relativistic = is_relativistic;
             ImGui::SetItemTooltip("The dynamic charges get heavier as they get close to the speed of light, and never reach it.\nWithout it they follow Newton and can be faster");
+            bool has_free_charges = false;
+            for (int i = 0; i < scene->pulse_count; i++) has_free_charges = has_free_charges || (scene->pulses[i].is_charge && scene->pulses[i].motion.free_mass > 0.0);
+            if (has_free_charges) {
+                double core = scene->collision_core == 0.0 ? 1.0 : scene->collision_core;
+                if (numberSlider("Collision core", &core, MIN_COLLISION_CORE, 1.0, MIN_COLLISION_CORE, 1.0, "x %.3g", ImGuiSliderFlags_Logarithmic, 1.0)) scene->collision_core = core == 1.0 ? 0.0 : core;
+                ImGui::SetItemTooltip("The dynamic charges are wide and collide softly. With less than 1 they attract and repel each other\nas if their radius was this part of it, and the collisions are harder. Their waves don't change.\nClose to the speed of light the force between them is not exact");
+            }
         }
 
         // Boundary conditions
@@ -1990,10 +2045,10 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             ImGui::SetItemTooltip("Conductor: a perfect one, without electric field along it (Neumann, of the magnetic field).\nFixed field: the magnetic field has a given value there, and with 0 it is a perfect magnetic\nconductor (Dirichlet)");
             if (condition->type == BOUNDARY_DIRICHLET || condition->type == BOUNDARY_NEUMANN) {
                 ImGui::TextDisabled(condition->type == BOUNDARY_DIRICHLET ? "Value of the magnetic field:" : "Slope of the magnetic field towards the wall:");
-                numberSlider("Offset", &condition->offset, -2.0, 2.0, -100.0, 100.0, "%.3g");
-                numberSlider("Amplitude", &condition->amplitude, 0.0, 2.0, 0.0, 100.0, "%.3g");
-                numberSlider("Frequency", &condition->angular_frequency, 0.0, 100.0, 0.0, 1000.0, "%.4g rad/s");
-                numberSlider("Phase", &condition->phase, -180.0, 180.0, -360.0, 360.0, "%.4g deg");
+                numberSlider("Offset", &condition->offset, -2.0, 2.0, -100.0, 100.0, "%.3g", 0, 0.0);
+                numberSlider("Amplitude", &condition->amplitude, 0.0, 2.0, 0.0, 100.0, "%.3g", 0, 0.0);
+                numberSlider("Frequency", &condition->angular_frequency, 0.0, 100.0, 0.0, 1000.0, "%.4g rad/s", 0, 0.0);
+                numberSlider("Phase", &condition->phase, -180.0, 180.0, -360.0, 360.0, "%.4g deg", 0, 0.0);
             }
             ImGui::PopID();
         }
@@ -3053,14 +3108,13 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             const double min_size = 0.5 * pick_distance;
 
             if (tool == TOOL_PULSE) {
-                double radius = has_size ? fmax(hypot(offset.x, offset.y), 0.005) : 0.08;
+                double radius = has_size ? fmax(hypot(offset.x, offset.y), 0.005) : NEW_PULSE_RADIUS;
                 sceneAddPulse(scene, start, radius, 1.0);
                 if (has_size) snprintf(drag_label, sizeof(drag_label), "radius %.3f", radius);
             } else if (tool == TOOL_BEAM) {
                 double direction = has_size ? atan2(offset.y, offset.x) * 180.0 / M_PI : 0.0;
                 if (io->KeyShift) direction = round(direction / 15.0) * 15.0;
-                const double wavelength = 0.08;
-                sceneAddBeam(scene, start, 0.15, 1.0, direction, 2.0 * M_PI * scene->wave_speed / wavelength);
+                sceneAddBeam(scene, start, NEW_BEAM_RADIUS, 1.0, direction, 2.0 * M_PI * scene->wave_speed / NEW_WAVELENGTH);
                 if (has_size) snprintf(drag_label, sizeof(drag_label), "%.1f deg", direction);
             } else if (tool == TOOL_CHARGE) {
                 // The arrow of its velocity goes until the mouse
@@ -3069,7 +3123,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 if (io->KeyShift) direction = round(direction * 12.0 / M_PI) * M_PI / 12.0;
                 Motion motion = {};
                 motion.velocity = {speed * cos(direction), speed * sin(direction)};
-                sceneAddCharge(scene, start, 0.03, 0.3, motion);
+                sceneAddCharge(scene, start, NEW_CHARGE_RADIUS, NEW_CHARGE, motion);
                 if (has_size) snprintf(drag_label, sizeof(drag_label), "speed %.3f, %.1f deg", speed, direction * 180.0 / M_PI);
             } else if (tool == TOOL_CIRCLE) {
                 double radius = has_size ? fmax(hypot(mouse.x - start.x, mouse.y - start.y), min_size) : 0.2;
@@ -3701,7 +3755,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 for (int i = 0; i < interface->probe_count; i++) lines[i] = {times + first, values + i * MAX_PROBE_SAMPLES + first, sample_count - first, PROBE_COLORS[i]};
                 drawPlot("time", "Magnetic field", lines, interface->probe_count, first_time, first_time + interface->shown_probe_time, true);
                 ImGui::SetNextItemWidth(200.0f);
-                ImGui::SliderFloat("Time shown", &interface->shown_probe_time, 0.1f, 20.0f, "%.2f", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
+                floatSlider("Time shown", &interface->shown_probe_time, 0.1f, 20.0f, "%.2f", DEFAULT_PROBE_TIME);
             }
             if (interface->has_profile) {
                 ImGui::TextDisabled("%s along the line, from its white end", QUANTITY_NAMES[interface->quantity]);
@@ -3883,7 +3937,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 ImGui::SetItemTooltip("Twice the magnetic energy of the waves of each length, from the longest on the left to the shortest, divided by the temperature of the charges.\n"
                                       "In equilibrium they have the temperature of the charges, the white line. The ones shorter than the charges take extremely long to heat up");
                 ImGui::SetNextItemWidth(160.0f);
-                ImGui::SliderFloat("Averaged over", &interface->spectrum_averaging_time, 0.1f, 100.0f, "%.2f", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
+                floatSlider("Averaged over", &interface->spectrum_averaging_time, 0.1f, 100.0f, "%.2f", DEFAULT_SPECTRUM_TIME);
             }
 
             interface->energies_are_shown = ImGui::CollapsingHeader("Energy", ImGuiTreeNodeFlags_DefaultOpen);
@@ -3904,7 +3958,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 }
             }
             ImGui::SetNextItemWidth(200.0f);
-            ImGui::SliderFloat("Time shown", &interface->shown_statistics_time, 0.1f, 100.0f, "%.2f", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
+            floatSlider("Time shown", &interface->shown_statistics_time, 0.1f, 100.0f, "%.2f", DEFAULT_STATISTICS_TIME);
         } else {
             interface->energies_are_shown = interface->spectrum_is_shown = false;
         }

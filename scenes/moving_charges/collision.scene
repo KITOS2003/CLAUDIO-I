@@ -1,0 +1,21 @@
+# A beam of light charges hits a heavy one of the same sign. The charges are wide and would go through it almost in a straight line,
+# but the collision core makes them collide as if they were 8 times smaller: the ones in the middle bounce back.
+# Put "Collision core" at 1 in the scene editor to see them pass.
+wave_speed 1
+damping 0
+collision_core 0.125
+
+boundary absorbing absorbing
+
+edges absorbing absorbing absorbing absorbing
+
+# the heavy one
+charge 0.2 0 0.12 1
+dynamic 50
+
+# and the beam
+charge -0.9 -0.176 0.12 0.005
+moves 0.5 0
+dynamic 0.025
+repeat 3 0.12 0
+rows grid 13 0 0.03

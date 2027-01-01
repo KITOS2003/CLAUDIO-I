@@ -168,6 +168,7 @@ const int MAX_SHAPES = 64;
 const int MAX_CURVES = 512;
 const int MAX_PULSES = 16;
 const double MAX_CHARGE_SPEED = 10.0; // relative to the waves outside of the lenses
+const double MIN_COLLISION_CORE = 0.125;
 const double MAX_RELATIVISTIC_SPEED = 0.9999; // the first one of dynamic charges, with charges_are_relativistic
 const double MIN_FREE_MASS = 1e-6, MAX_FREE_MASS = 1e12;
 const int MAX_SLITS = 60;
@@ -179,6 +180,9 @@ const int MAX_TOTAL_COPIES = 10000; // of all of them
 struct Scene {
     double wave_speed;
     double damping; // adds -damping * du/dt to the equation
+    // Dynamic charges are wide and collide softly. With a core they push each other as if their radius was this part of it, and with the waves nothing changes.
+    // From MIN_COLLISION_CORE to 1, and 0 is the same as 1
+    double collision_core;
     BoundaryCondition boundary_conditions[MAX_BOUNDARY_CONDITIONS];
     int boundary_condition_count;
     int edge_conditions[4]; // indexed by DomainEdge

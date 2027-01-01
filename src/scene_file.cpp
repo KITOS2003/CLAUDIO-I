@@ -100,7 +100,7 @@ bool sceneFileLoad(Scene* scene, const char* path, MemoryArena* scratch, char* e
             first_number = 2;
             max_numbers = format->parameter_count + (format->has_range ? 2 : 0);
             min_numbers = format->range_is_optional ? format->parameter_count : max_numbers;
-        } else if (strcmp(keyword, "wave_speed") == 0 || strcmp(keyword, "damping") == 0 || strcmp(keyword, "rotated") == 0 || strcmp(keyword, "speed") == 0 || strcmp(keyword, "slope") == 0) {
+        } else if (strcmp(keyword, "wave_speed") == 0 || strcmp(keyword, "damping") == 0 || strcmp(keyword, "collision_core") == 0 || strcmp(keyword, "rotated") == 0 || strcmp(keyword, "speed") == 0 || strcmp(keyword, "slope") == 0) {
             first_number = 1;
             min_numbers = max_numbers = 1;
         } else if (strcmp(keyword, "relativistic") == 0) {
@@ -217,6 +217,8 @@ bool sceneFileLoad(Scene* scene, const char* path, MemoryArena* scratch, char* e
             }
         } else if (strcmp(keyword, "damping") == 0) {
             loaded->damping = numbers[0];
+        } else if (strcmp(keyword, "collision_core") == 0) {
+            loaded->collision_core = numbers[0];
         } else if (strcmp(keyword, "relativistic") == 0) {
             loaded->charges_are_relativistic = 1;
         } else if (strcmp(keyword, "pulse") == 0 || strcmp(keyword, "beam") == 0 || strcmp(keyword, "charge") == 0) {
@@ -407,6 +409,10 @@ bool sceneFileSave(const Scene* scene, const char* path, char* error, size_t err
     fputs("\ndamping", file);
     writeNumber(file, scene->damping);
     if (scene->charges_are_relativistic) fputs("\nrelativistic", file);
+    if (scene->collision_core != 0.0 && scene->collision_core != 1.0) {
+        fputs("\ncollision_core", file);
+        writeNumber(file, scene->collision_core);
+    }
     fputs("\n\n# boundary <name> <type> [offset amplitude angular_frequency phase]\n", file);
     for (int i = 0; i < scene->boundary_condition_count; i++) {
         const BoundaryCondition* condition = &scene->boundary_conditions[i];

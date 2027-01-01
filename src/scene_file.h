@@ -8,6 +8,7 @@
 //   wave_speed <value>
 //   damping <value>
 //   relativistic                                         the dynamic charges can't reach the speed of light
+//   collision_core <ratio>                               the dynamic charges collide as if their radius was this part of it
 //   boundary <name> dirichlet|neumann|absorbing|periodic [offset amplitude angular_frequency phase]
 //   edges <left> <right> <bottom> <top>                  names of boundaries
 //   pulse <x> <y> <radius> <height>

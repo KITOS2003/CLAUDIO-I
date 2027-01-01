@@ -103,7 +103,7 @@ size_t simulationArenaSize(int cells_per_side) {
     const size_t row_buffers = LAYER_FIELDS * (2 * LAYER_CELLS + PACKED_LAYER_COLUMNS) * side * sizeof(Real) + 4 * side * (6 * sizeof(Real) + 16 * sizeof(LayerSource))
         + (size_t)MAX_THREADS * THREAD_ROWS * (side + 16) * sizeof(Real) + charge_buffers;
     return row_buffers + cells * (2 * sizeof(Real) + sizeof(double) + 2 + sizeof(IrregularCell) + sizeof(RegularRun) + sizeof(CellRun) + sizeof(BoundarySource) + sizeof(BoundaryPoint) + sizeof(Vector2) + 12 * sizeof(Real) + 1
-        + BEAM_VALUES_PER_CELL * sizeof(Real)) + cells / CELLS_PER_BEAM_RUN * sizeof(BeamRun) + 1024 * 1024;
+        + BEAM_VALUES_PER_CELL * sizeof(Real)) + cells / CELLS_PER_BEAM_RUN * sizeof(BeamRun) + 3 * 1024 * 1024; // the last part is also for ChargeCores
 }
 
 size_t simulationScratchSize(int cells_per_side) {
@@ -2139,6 +2139,167 @@ static void prepareChargeWeights(Simulation* simulation, MemoryArena* arena) {
     }
 }
 
+// The charges are as wide as some cells, and two of them that go through each other hardly notice it. To each pair this adds the force between two Gaussians of a smaller
+// radius, the core, minus the one between theirs, that the fields already have: with r^2 / (radius_1^2 + radius_2^2) = s and c = 1 / ratio^2,
+//     charge_1 * charge_2 / (2 pi r) * (exp(-s) - exp(-c s))
+// It goes to zero at a few radii. CHARGES_SINGLE_STEPS doesn't have it. It doesn't need the fields, so between two pushes the charges feel it in each step. It is instantaneous and only electric, as if they were slow and out of the lenses
+struct ChargeCores {
+    double square_ratio; // c
+    int sub_steps;       // in each time step
+    double velocity_age; // from the time of the velocities, as what this force changes, to the one of the positions
+    // In order of the square of the domain where they are in the last push
+    int side;
+    int* first_charges; // of each square, the last one is the end
+    int count;
+    int *order, *squares; // index in Simulation.charges, and square
+    Vector2 *shifts, *starts; // what the periodic edges add to the position, and where they were at the start of a step
+    double *x, *y, *charges, *square_radii; // charges with what the absorbing edges leave of them, radius^2
+    // (exp(-s) - exp(-c s)) / s with its two derivatives, and its integral from each s, in equidistant places
+    double (*table)[4];
+};
+
+static const double CORE_REACH = 10.0; // of s, there the force is 5e-5 of the one between two points
+static const int CORE_TABLE_SIZE = 4096, MAX_CORE_SQUARES = 64, MAX_CORE_SUB_STEPS = 16;
+
+// In the squares, when the fields push them. In one thread, to have the same order with any number of them
+static void sortCores(Simulation* simulation, double time_step) {
+    ChargeCores* cores = simulation->cores;
+    double max_radius = 0.0, min_radius = INFINITY, max_speed = 0.0, max_charge = 0.0, min_mass = INFINITY;
+    for (int i = 0; i < simulation->charge_count; i++) {
+        const Charge* charge = &simulation->charges[i];
+        if (charge->motion.free_mass == 0.0) continue;
+        max_radius = fmax(max_radius, charge->radius);
+        min_radius = fmin(min_radius, charge->radius);
+        max_speed = fmax(max_speed, hypot(charge->velocity.x, charge->velocity.y));
+        max_charge = fmax(max_charge, fabs(charge->charge));
+        min_mass = fmin(min_mass, charge->motion.free_mass);
+    }
+    // Until the next push each one goes through a quarter of its radius at most
+    const double reach = sqrt(2.0 * CORE_REACH) * max_radius + 0.5 * max_radius;
+    const int side = cores->side = 2.0 / reach < 3.0 ? 1 : (int)fmin(2.0 / reach, MAX_CORE_SQUARES);
+    // Two that meet don't go through more than a third of their cores at once, and the oscillation of two in the same place has some 20 parts
+    const double core = sqrt(2.0 / cores->square_ratio) * min_radius, frequency = max_charge * sqrt((cores->square_ratio - 1.0) / (2.0 * M_PI * min_radius * min_radius * min_mass));
+    cores->sub_steps = (int)fmin(fmax(ceil(time_step * fmax(2.0 * max_speed / (0.35 * core), frequency / 0.3)), 1.0), MAX_CORE_SUB_STEPS);
+    memset(cores->first_charges, 0, (side * side + 2) * sizeof(int));
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < simulation->charge_count; i++) {
+            const Charge* charge = &simulation->charges[i];
+            if (charge->motion.free_mass == 0.0) continue;
+            const Vector2 position = {periodicDistance(charge->position.x, simulation->is_periodic[0]), periodicDistance(charge->position.y, simulation->is_periodic[1])};
+            const int square = (int)fmin(fmax(0.5 * (position.y + 1.0) * side, 0.0), side - 1.0) * side + (int)fmin(fmax(0.5 * (position.x + 1.0) * side, 0.0), side - 1.0);
+            if (pass == 0) {
+                cores->first_charges[square + 2]++;
+                continue;
+            }
+            const int place = cores->first_charges[square + 1]++;
+            cores->order[place] = i;
+            cores->squares[place] = square;
+            cores->shifts[place] = {position.x - charge->position.x, position.y - charge->position.y};
+            cores->charges[place] = charge->charge * charge->presence;
+            cores->square_radii[place] = charge->radius * charge->radius;
+        }
+        for (int square = 2; square < side * side + 2 && pass == 0; square++) cores->first_charges[square] += cores->first_charges[square - 1];
+    }
+}
+
+static void startCores(Simulation* simulation, MemoryArena* arena, double ratio) {
+    ChargeCores* cores = simulation->cores = memoryArenaPushArray<ChargeCores>(arena, 1);
+    const int count = cores->count = simulation->free_charge_count;
+    cores->square_ratio = 1.0 / (ratio * ratio);
+    cores->first_charges = memoryArenaPushArray<int>(arena, MAX_CORE_SQUARES * MAX_CORE_SQUARES + 2);
+    cores->order = memoryArenaPushArray<int>(arena, 2 * count);
+    cores->squares = cores->order + count;
+    cores->shifts = memoryArenaPushArray<Vector2>(arena, 2 * count);
+    cores->starts = cores->shifts + count;
+    cores->x = memoryArenaPushArray<double>(arena, 4 * count);
+    cores->y = cores->x + count;
+    cores->charges = cores->y + count;
+    cores->square_radii = cores->charges + count;
+    cores->table = (double(*)[4])memoryArenaPushArray<double>(arena, 4 * (CORE_TABLE_SIZE + 1));
+    const double c = cores->square_ratio, spacing = CORE_REACH / CORE_TABLE_SIZE;
+    for (int i = CORE_TABLE_SIZE; i >= 0; i--) {
+        const double s = i * spacing;
+        double* values = cores->table[i];
+        if (c * s < 0.5) {
+            // Its series, the differences are too small for the other way
+            double power = 1.0, factorial = 1.0, c_power = 1.0;
+            values[0] = values[1] = values[2] = 0.0;
+            double powers[3] = {0.0, 0.0, 1.0}; // s^(n - 3), s^(n - 2) and s^(n - 1), when they are not below zero
+            for (int n = 1; n < 20; n++) {
+                factorial *= -n;
+                c_power *= c;
+                const double factor = (1.0 - c_power) / factorial;
+                values[0] += factor * powers[2];
+                values[1] += factor * (n - 1) * powers[1];
+                values[2] += factor * (n - 1) * (n - 2) * powers[0];
+                power *= s;
+                powers[0] = powers[1], powers[1] = powers[2], powers[2] = power;
+            }
+        } else {
+            const double wide = exp(-s), narrow = exp(-c * s);
+            values[0] = (wide - narrow) / s;
+            values[1] = (c * narrow - wide - values[0]) / s;
+            values[2] = (wide - c * c * narrow - 2.0 * values[1]) / s;
+        }
+        // With the values and the derivatives at both sides
+        const double* next = cores->table[i + 1];
+        values[3] = i == CORE_TABLE_SIZE ? 0.0 : next[3] + spacing * (0.5 * (values[0] + next[0]) + spacing * (0.1 * (values[1] - next[1]) + spacing / 120.0 * (values[2] + next[2])));
+    }
+    sortCores(simulation, simulation->time_step);
+}
+
+static void placeCores(const Simulation* simulation, int first, int last, double duration) {
+    ChargeCores* cores = simulation->cores;
+    for (int i = first; i < last; i++) {
+        const Charge* charge = &simulation->charges[cores->order[i]];
+        cores->x[i] = charge->position.x + duration * charge->velocity.x + cores->shifts[i].x;
+        cores->y[i] = charge->position.y + duration * charge->velocity.y + cores->shifts[i].y;
+    }
+}
+
+// Of the rest of them on one, from the places of placeCores. energy can be null, and it is half of the one of each pair
+static Vector2 coreForce(const Simulation* simulation, int index, double* energy) {
+    const ChargeCores* cores = simulation->cores;
+    const int side = cores->side, column = cores->squares[index] % side, row = cores->squares[index] / side, reach = side == 1 ? 0 : 1;
+    const double x = cores->x[index], y = cores->y[index], charge = cores->charges[index], square_radius = cores->square_radii[index];
+    const double period_x = simulation->is_periodic[0] ? 2.0 : 0.0, period_y = simulation->is_periodic[1] ? 2.0 : 0.0, scale = CORE_TABLE_SIZE / CORE_REACH;
+    Vector2 force = {};
+    double energy_sum = 0.0;
+    for (int i = -reach; i <= reach; i++) {
+        for (int j = -reach; j <= reach; j++) {
+            int other_row = row + i, other_column = column + j;
+            if (simulation->is_periodic[1]) other_row = (other_row + side) % side;
+            if (simulation->is_periodic[0]) other_column = (other_column + side) % side;
+            if (other_row < 0 || other_row >= side || other_column < 0 || other_column >= side) continue;
+            const int square = other_row * side + other_column, end = cores->first_charges[square + 1];
+            for (int start = cores->first_charges[square]; start < end; start += 64) {
+                // Most of them are too far
+                double distances_x[64], distances_y[64], squares[64];
+                const int count = end - start < 64 ? end - start : 64;
+                for (int k = 0; k < count; k++) {
+                    double distance_x = x - cores->x[start + k], distance_y = y - cores->y[start + k];
+                    distance_x -= distance_x > 1.0 ? period_x : distance_x < -1.0 ? -period_x : 0.0;
+                    distance_y -= distance_y > 1.0 ? period_y : distance_y < -1.0 ? -period_y : 0.0;
+                    distances_x[k] = distance_x, distances_y[k] = distance_y;
+                    squares[k] = (distance_x * distance_x + distance_y * distance_y) / (square_radius + cores->square_radii[start + k]);
+                }
+                for (int k = 0; k < count; k++) {
+                    if (!(squares[k] < CORE_REACH) || start + k == index) continue;
+                    const double place = squares[k] * scale;
+                    const int closest = (int)(place + 0.5);
+                    const double* values = cores->table[closest];
+                    const double t = (place - closest) / scale;
+                    const double factor = charge * cores->charges[start + k] / (2.0 * M_PI * (square_radius + cores->square_radii[start + k])) * (values[0] + t * (values[1] + 0.5 * t * values[2]));
+                    force = {force.x + factor * distances_x[k], force.y + factor * distances_y[k]};
+                    if (energy) energy_sum += charge * cores->charges[start + k] / (4.0 * M_PI) * (values[3] - t * (values[0] + t * (0.5 * values[1] + t / 6.0 * values[2])));
+                }
+            }
+        }
+    }
+    if (energy) *energy = 0.5 * energy_sum;
+    return force;
+}
+
 // How many steps the charges that the fields push can go in a straight line. As with the steps of the waves there is a limit to be stable: the
 // plasma frequency, that is the one of the density where each charge is. For a set of charges the matrix of what each one does to the others
 // has the integrals of the products of their densities, and its eigenvalues are at most the largest sum of a row. The charges can get closer
@@ -2505,6 +2666,7 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
         simulation->faded_charges = memoryArenaPushArray<StillCharge>(arena, simulation->max_faded_charges);
         simulation->charge_method = CHARGES_CONSTANT_VELOCITY;
         choosePushInterval(simulation, simulation->time_step);
+        if (scene->collision_core > 0.0 && scene->collision_core < 1.0 && simulation->free_charge_count > 1) startCores(simulation, arena, scene->collision_core);
     }
     int still_charge_count = 0; // all of them, also the ones that don't move
     for (int i = 0; i < scene->pulse_count; i++) still_charge_count += scene->pulses[i].is_charge && scene->pulses[i].height != 0.0 ? repeaterPlaceCount(&scene->pulses[i].repeater) : 0;
@@ -3384,7 +3546,8 @@ Vector2 simulationProperVelocity(const Simulation* simulation, const Charge* cha
     const int steps = simulation->steps_since_push == 0 ? simulation->previous_push_interval : simulation->steps_since_push;
     const double duration = steps * time_step - simulation->slope_lead - simulation->velocity_age, factor = duration / charge->motion.free_mass;
     const double turn = charge->magnetic_field / (sqrt(simulation->regular_coefficient) * simulation->cell_size);
-    return {start.x + factor * (charge->force.x + turn * charge->velocity.y), start.y + factor * (charge->force.y - turn * charge->velocity.x)};
+    const double core_factor = simulation->cores ? (simulation->cores->velocity_age - simulation->slope_lead) / charge->motion.free_mass : 0.0;
+    return {start.x + factor * (charge->force.x + turn * charge->velocity.y) + core_factor * charge->core_force.x, start.y + factor * (charge->force.y - turn * charge->velocity.x) + core_factor * charge->core_force.y};
 }
 
 bool simulationFreeCharge(const Simulation* simulation, int pulse, int copy, Vector2* position, Vector2* velocity) {
@@ -3703,6 +3866,19 @@ static void takeFadedChargesAway(Simulation* simulation, ThreadPool* pool, int t
     }
 }
 
+// From the momentum, if it is relativistic. More than the highest speed would skip cells, the time step leaves some margin over the first one
+static void setChargeVelocity(Charge* charge, double wave_speed, bool is_relativistic, double max_speed) {
+    Vector2 velocity = charge->velocity;
+    if (is_relativistic) {
+        const Vector2 proper = charge->proper_velocity;
+        const double factor = sqrt(1.0 + (proper.x * proper.x + proper.y * proper.y) / (wave_speed * wave_speed));
+        velocity = {proper.x / factor, proper.y / factor};
+    }
+    const double speed = hypot(velocity.x, velocity.y), allowed_speed = fmin(MAX_CHARGE_SPEED * wave_speed, max_speed);
+    if (speed > allowed_speed) velocity = {velocity.x * allowed_speed / speed, velocity.y * allowed_speed / speed};
+    charge->velocity = velocity;
+}
+
 // Boris push: half of the electric force, all the rotation of the magnetic one, and the other half. The rotation doesn't change the speed
 // With relativity it is the same with the momentum, and it turns slower. The Gaussian doesn't contract: for the waves it is a charge like any other, and
 // the energy stays the same
@@ -3714,15 +3890,10 @@ static void pushCharge(Charge* charge, double time_step, double wave_speed, bool
     const double turn = half_step * charge->magnetic_field / wave_speed / middle_factor, sine = 2.0 * turn / (1.0 + turn * turn);
     const Vector2 middle = {velocity.x + turn * velocity.y, velocity.y - turn * velocity.x};
     velocity = {velocity.x + sine * middle.y + half_step * charge->force.x, velocity.y - sine * middle.x + half_step * charge->force.y};
-    if (is_relativistic) {
-        charge->proper_velocity = velocity;
-        const double factor = sqrt(1.0 + (velocity.x * velocity.x + velocity.y * velocity.y) / (wave_speed * wave_speed));
-        velocity = {velocity.x / factor, velocity.y / factor};
-    }
-    // More would skip cells. The time step leaves some margin over the first speed
-    const double speed = hypot(velocity.x, velocity.y), allowed_speed = fmin(MAX_CHARGE_SPEED * wave_speed, max_speed < INFINITY ? max_speed : 0.5 * charge->radius / time_step);
-    if (speed > allowed_speed) velocity = {velocity.x * allowed_speed / speed, velocity.y * allowed_speed / speed};
+    if (is_relativistic) charge->proper_velocity = velocity;
     charge->velocity = velocity;
+    setChargeVelocity(charge, wave_speed, is_relativistic, max_speed < INFINITY ? max_speed : 0.5 * charge->radius / time_step);
+    velocity = charge->velocity;
     charge->position = {charge->position.x + time_step * velocity.x, charge->position.y + time_step * velocity.y};
 }
 
@@ -3959,6 +4130,37 @@ __attribute__((target("avx2"))) static void leapfrogRowAvx2(const LeapfrogTask* 
     leapfrogRow(task, thread_rows, step, row, is_wave);
 }
 
+// The charges that the fields push, in the steps of a pass. In each one their current goes in a straight line from where they start to where they end
+static void advanceCores(ThreadPool* pool, int thread_index, int thread_count, LeapfrogTask* task, int steps, double wave_speed) {
+    Simulation* simulation = task->simulation;
+    ChargeCores* cores = simulation->cores;
+    const int first = (int)((int64_t)cores->count * thread_index / thread_count), last = (int)((int64_t)cores->count * (thread_index + 1) / thread_count), sub_steps = cores->sub_steps;
+    const double sub_step = task->time_step / sub_steps;
+    for (int i = 0; i < steps * sub_steps; i++) {
+        const double duration = (i == 0 ? cores->velocity_age : 0.5 * sub_step) + 0.5 * sub_step;
+        placeCores(simulation, first, last, 0.0);
+        threadPoolBarrier(pool);
+        for (int j = first; j < last; j++) {
+            const int index = cores->order[j];
+            Charge* charge = &simulation->charges[index];
+            if (i % sub_steps == 0) cores->starts[j] = charge->position;
+            charge->core_force = coreForce(simulation, j, nullptr);
+            if (charge->core_force.x != 0.0 || charge->core_force.y != 0.0) {
+                const double factor = duration / charge->motion.free_mass;
+                Vector2* velocity = simulation->has_relativistic_charges ? &charge->proper_velocity : &charge->velocity;
+                *velocity = {velocity->x + factor * charge->core_force.x, velocity->y + factor * charge->core_force.y};
+                setChargeVelocity(charge, wave_speed, simulation->has_relativistic_charges, 0.5 * charge->radius / task->time_step);
+            }
+            charge->position = {charge->position.x + sub_step * charge->velocity.x, charge->position.y + sub_step * charge->velocity.y};
+            if (i % sub_steps != sub_steps - 1) continue;
+            const Vector2 velocity = {(charge->position.x - cores->starts[j].x) / task->time_step, (charge->position.y - cores->starts[j].y) / task->time_step};
+            computeChargeMoment(simulation, index, {charge->position.x - simulation->slope_lead * velocity.x, charge->position.y - simulation->slope_lead * velocity.y}, velocity, i / sub_steps);
+        }
+        threadPoolBarrier(pool);
+    }
+    if (thread_index == 0) cores->velocity_age = 0.5 * sub_step;
+}
+
 // Computes the currents of the next steps. The charges that the fields push do it with the time step of a whole interval, and between two pushes they go in a straight line. It is a leapfrog too: the forces
 // where they are, at the time of the slopes, and the velocities in the middle of the intervals. The steps are up to the next push
 static int advanceCharges(ThreadPool* pool, int thread_index, int thread_count, LeapfrogTask* task, int max_steps) {
@@ -4001,6 +4203,7 @@ static int advanceCharges(ThreadPool* pool, int thread_index, int thread_count, 
             pushCharge(charge, duration, wave_speed, simulation->has_relativistic_charges, 0.5 * charge->radius / task->time_step);
             charge->position = position;
         }
+        if (is_free && simulation->cores) continue; // below
         double time = simulation->time;
         for (int step = 0; step < steps; step++) {
             time += task->time_step;
@@ -4017,6 +4220,20 @@ static int advanceCharges(ThreadPool* pool, int thread_index, int thread_count, 
         } else if (computes_forces) simulation->charge_moments[(size_t)steps * simulation->charge_count + first] = simulation->charge_moments[(size_t)(steps - 1) * simulation->charge_count + first];
     }
     threadPoolBarrier(pool);
+    if (simulation->cores) {
+        if (thread_index == 0 && steps_since_push == 0) {
+            if (!simulation->has_pushed) simulation->cores->velocity_age = simulation->velocity_age;
+            sortCores(simulation, task->time_step);
+        }
+        threadPoolBarrier(pool);
+        advanceCores(pool, thread_index, thread_count, task, steps, wave_speed);
+        for (int i = simulation->cores->count * thread_index / thread_count; i < simulation->cores->count * (thread_index + 1) / thread_count && computes_forces; i++) {
+            const Charge* charge = &simulation->charges[simulation->cores->order[i]];
+            computeChargeMoment(simulation, simulation->cores->order[i], charge->position, charge->velocity, steps);
+            memset(simulation->row_forces + charge->first_value / 4, 0, charge->weights->count * sizeof(ForceOfRow));
+        }
+        threadPoolBarrier(pool);
+    }
     findRowCharges(pool, thread_index, thread_count, simulation, 0, computes_forces ? steps + 1 : steps);
     if (thread_index == 0) {
         for (int step = 0; step < steps; step++) {
@@ -4650,6 +4867,30 @@ void simulationFieldEnergy(const Simulation* simulation, ThreadPool* pool, int t
     }
     *electric = sums[0] * simulation->cell_size * simulation->cell_size;
     *magnetic = sums[1] * simulation->cell_size * simulation->cell_size;
+}
+
+struct CoreEnergyTask {
+    const Simulation* simulation;
+    double* energies;
+};
+
+static void coreEnergyTask(ThreadPool* pool, int thread_index, int thread_count, void* data) {
+    const CoreEnergyTask* task = (const CoreEnergyTask*)data;
+    const int count = task->simulation->cores->count, first = (int)((int64_t)count * thread_index / thread_count), last = (int)((int64_t)count * (thread_index + 1) / thread_count);
+    placeCores(task->simulation, first, last, -task->simulation->slope_lead); // at the time of the wave
+    threadPoolBarrier(pool);
+    for (int i = first; i < last; i++) coreForce(task->simulation, i, &task->energies[i]);
+}
+
+double simulationCoreEnergy(const Simulation* simulation, ThreadPool* pool, int thread_count) {
+    if (!simulation->cores) return 0.0;
+    static double energies[MAX_CHARGES];
+    static CoreEnergyTask task;
+    task = {simulation, energies};
+    threadPoolRun(pool, thread_count < simulation->max_thread_count ? thread_count : simulation->max_thread_count, coreEnergyTask, &task);
+    double sum = 0.0;
+    for (int i = 0; i < simulation->cores->count; i++) sum += energies[i];
+    return sum;
 }
 
 struct AverageFlowTask {
