@@ -674,7 +674,11 @@ static void testInput19(Interface* i) {
     // the two sliders of the speed: the one of the steps to its left end, and the one of the time to the right one
     if (f == 4003) { step = i->status.time_step; io->AddMousePosEvent(100, 201); } if (f == 4005) DOWN; if (f == 4007) io->AddMousePosEvent(5, 201); if (f == 4010) UP;
     if (f == 4012) { printf("       speed %.5f, time step %.5f\n", i->simulation_speed, step); expect(i->simulation_speed >= 0.01 && i->simulation_speed < 0.01 + step, "the slider of the steps changes the speed"); io->AddMousePosEvent(100, 168); } if (f == 4014) DOWN; if (f == 4016) io->AddMousePosEvent(230, 168); if (f == 4019) UP;
-    if (f == 4021) { expect(fabs(i->simulation_speed - 3.0) < 1e-6, "and the one of the time too"); expect(step > 0.0 && i->status.time_step == step, "the time step stays the same"); printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
+    if (f == 4021) { expect(fabs(i->simulation_speed - 3.0) < 1e-6, "and the one of the time too"); expect(step > 0.0 && i->status.time_step == step, "the time step stays the same"); }
+    // the option of relativity
+    if (f == 4025) { i->is_editing = true; selectItems(i, {}); } if (f == 4030) io->AddMousePosEvent(25, 235); if (f == 4032) DOWN; if (f == 4034) UP;
+    if (f == 4045) { expect(s->charges_are_relativistic == 1 && ok && i->simulation->has_relativistic_charges, "the charges can be relativistic"); c->motion.velocity = {1.5, 0.0}; }
+    if (f == 4050) { expect(strstr(i->status.error, "relativistic") != nullptr, "then they can't start faster than light"); printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
 }
 
 // T20: the scene browser

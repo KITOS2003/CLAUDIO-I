@@ -7,6 +7,7 @@
 //
 //   wave_speed <value>
 //   damping <value>
+//   relativistic                                         the dynamic charges can't reach the speed of light
 //   boundary <name> dirichlet|neumann|absorbing|periodic [offset amplitude angular_frequency phase]
 //   edges <left> <right> <bottom> <top>                  names of boundaries
 //   pulse <x> <y> <radius> <height>

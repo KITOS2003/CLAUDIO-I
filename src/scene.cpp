@@ -276,6 +276,10 @@ bool sceneValidate(const Scene* scene, char* error, size_t error_size) {
                 snprintf(error, error_size, "charge %d moves at %.3g times the speed of light, the maximum is %.3g", i + 1, speed / scene->wave_speed, MAX_CHARGE_SPEED);
                 return false;
             }
+            if (scene->charges_are_relativistic && motion->free_mass > 0.0 && speed > MAX_RELATIVISTIC_SPEED * scene->wave_speed * (1.0 + 1e-9)) {
+                snprintf(error, error_size, "charge %d is relativistic and starts at %.4g times the speed of light, the maximum is %g", i + 1, speed / scene->wave_speed, MAX_RELATIVISTIC_SPEED);
+                return false;
+            }
         }
         if (pulse->is_charge && pulse->angular_frequency != 0.0) {
             snprintf(error, error_size, "charge %d can't be a beam", i + 1);

@@ -103,6 +103,8 @@ bool sceneFileLoad(Scene* scene, const char* path, MemoryArena* scratch, char* e
         } else if (strcmp(keyword, "wave_speed") == 0 || strcmp(keyword, "damping") == 0 || strcmp(keyword, "rotated") == 0 || strcmp(keyword, "speed") == 0 || strcmp(keyword, "slope") == 0) {
             first_number = 1;
             min_numbers = max_numbers = 1;
+        } else if (strcmp(keyword, "relativistic") == 0) {
+            first_number = 1;
         } else if (strcmp(keyword, "repeat") == 0) {
             first_number = 1;
             min_numbers = max_numbers = 3;
@@ -215,6 +217,8 @@ bool sceneFileLoad(Scene* scene, const char* path, MemoryArena* scratch, char* e
             }
         } else if (strcmp(keyword, "damping") == 0) {
             loaded->damping = numbers[0];
+        } else if (strcmp(keyword, "relativistic") == 0) {
+            loaded->charges_are_relativistic = 1;
         } else if (strcmp(keyword, "pulse") == 0 || strcmp(keyword, "beam") == 0 || strcmp(keyword, "charge") == 0) {
             const bool is_beam = strcmp(keyword, "beam") == 0;
             if (loaded->pulse_count == MAX_PULSES) snprintf(message, sizeof(message), "there are more than %d pulses, beams and charges", MAX_PULSES);
@@ -402,6 +406,7 @@ bool sceneFileSave(const Scene* scene, const char* path, char* error, size_t err
     writeNumber(file, scene->wave_speed);
     fputs("\ndamping", file);
     writeNumber(file, scene->damping);
+    if (scene->charges_are_relativistic) fputs("\nrelativistic", file);
     fputs("\n\n# boundary <name> <type> [offset amplitude angular_frequency phase]\n", file);
     for (int i = 0; i < scene->boundary_condition_count; i++) {
         const BoundaryCondition* condition = &scene->boundary_conditions[i];

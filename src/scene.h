@@ -168,6 +168,7 @@ const int MAX_SHAPES = 64;
 const int MAX_CURVES = 512;
 const int MAX_PULSES = 16;
 const double MAX_CHARGE_SPEED = 10.0; // relative to the waves outside of the lenses
+const double MAX_RELATIVISTIC_SPEED = 0.9999; // the first one of dynamic charges, with charges_are_relativistic
 const double MIN_FREE_MASS = 1e-6, MAX_FREE_MASS = 1e12;
 const int MAX_SLITS = 60;
 const int MAX_COPIES = 2500;        // of a repeater, with the places that its pattern leaves empty
@@ -181,6 +182,7 @@ struct Scene {
     BoundaryCondition boundary_conditions[MAX_BOUNDARY_CONDITIONS];
     int boundary_condition_count;
     int edge_conditions[4]; // indexed by DomainEdge
+    int charges_are_relativistic; // 0 or 1. The dynamic ones have the momentum of relativity, with the speed of light outside of the lenses
     Shape shapes[MAX_SHAPES];
     int shape_count;
     Curve curves[MAX_CURVES];

@@ -2550,6 +2550,39 @@ int main() {
             check(errors[2] < 1e-4 && log2(errors[1] / errors[2]) > 1.8, "a dynamic charge does not follow the Lorentz force");
         }
 
+        // With relativity. In a magnetic field it turns slower by its Lorentz factor, and in an electric one the momentum is the force by the time.
+        // One that is slow does the same as without it
+        for (int test = 0; test < 3; test++) {
+            double errors[2];
+            for (int i = 0; i < 2; i++) {
+                const double charge = 1e-6, speed = test == 0 ? 0.95 : test == 1 ? 0.0 : 1e-3, field = test == 1 ? 0.0 : 8.0, electric_field = test == 1 ? 4.0 : 0.0;
+                const double end_time = 1.7, factor = 1.0 / sqrt(1.0 - speed * speed), frequency = field / factor;
+                arena.used = charges_start;
+                emptyScene(scene, {BOUNDARY_PERIODIC});
+                scene->charges_are_relativistic = 1;
+                Motion motion = {{speed, 0.0}};
+                motion.free_mass = charge;
+                sceneAddCharge(scene, {0.1, 0.2}, 0.08, charge, motion);
+                if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, 64 << i, core_count, error, sizeof(error))) fatalError("%s", error);
+                for (int cell = 0; cell < simulation->stride * (simulation->rows + 2); cell++) {
+                    simulation->fields.velocity[cell] = (Real)field;
+                    simulation->slopes[1][cell] += (Real)(electric_field * simulation->cell_size);
+                }
+                const int step_count = (int)ceil(end_time / simulation->time_step);
+                for (int step = 0; step < step_count;) step += simulationAdvance(simulation, pool, core_count, end_time / step_count, step_count - step, INFINITY);
+                simulationSynchronize(simulation, pool, core_count);
+                Vector2 position, velocity;
+                if (!simulationFreeCharge(simulation, 0, 0, &position, &velocity)) fatalError("there is no dynamic charge");
+                const double t = simulation->time, momentum = electric_field * t;
+                const Vector2 exact = test == 1 ? Vector2{0.1 + (sqrt(1.0 + momentum * momentum) - 1.0) / electric_field, 0.2}
+                                                : Vector2{0.1 + speed * sin(frequency * t) / frequency, 0.2 - speed * (1.0 - cos(frequency * t)) / frequency};
+                errors[i] = hypot(position.x - exact.x, position.y - exact.y) / (test == 2 ? speed : 1.0);
+                check(hypot(velocity.x, velocity.y) < 1.0, "a relativistic charge is faster than light");
+            }
+            printf("relativistic charge, %s: errors %.1e %.1e\n", test == 0 ? "turning at 0.95 c" : test == 1 ? "accelerated to 0.99 c" : "slow", errors[0], errors[1]);
+            check(errors[1] < 2e-3 && errors[1] < 0.5 * errors[0], "a relativistic charge does not follow the Lorentz force");
+        }
+
         // The force between two of them, and one alone that must not push itself
         {
             arena.used = charges_start;
@@ -2575,13 +2608,17 @@ int main() {
         }
 
         // What they get is what the waves lose, also when they go through glass and into a conductor
-        for (int test = 0; test < 3; test++) {
+        for (int test = 0; test < 4; test++) {
             double changes[2], moved[2];
             for (int i = 0; i < 2; i++) {
                 arena.used = charges_start;
                 emptyScene(scene, {test == 1 ? BOUNDARY_NEUMANN : BOUNDARY_PERIODIC});
                 Motion motions[2] = {{{0.0, 0.5}}, {{0.1, -0.4}}};
                 motions[0].free_mass = 0.3, motions[1].free_mass = 0.2;
+                if (test == 3) {
+                    scene->charges_are_relativistic = 1;
+                    motions[0].velocity = {0.0, 0.9}, motions[1].velocity = {0.2, -0.85};
+                }
                 sceneAddCharge(scene, {-0.2, 0.05}, 0.08, 0.5, motions[0]);
                 sceneAddCharge(scene, {0.25, -0.03}, 0.08, -0.5, motions[1]);
                 const int wall = sceneAddBoundaryCondition(scene, {BOUNDARY_NEUMANN, 0.0, 0.0, 0.0, 0.0, "wall"});
@@ -2594,7 +2631,8 @@ int main() {
                     simulationSynchronize(simulation, pool, core_count);
                     for (int c = 0; c < simulation->charge_count; c++) {
                         const Charge* charge = &simulation->charges[c];
-                        kinetic[end] += 0.5 * charge->motion.free_mass * (charge->velocity.x * charge->velocity.x + charge->velocity.y * charge->velocity.y);
+                        const double square = charge->velocity.x * charge->velocity.x + charge->velocity.y * charge->velocity.y;
+                        kinetic[end] += charge->motion.free_mass * (test == 3 ? 1.0 / sqrt(1.0 - square) - 1.0 : 0.5 * square);
                     }
                     // Of each flux half is in each of its cells
                     double sum = 0.0;
@@ -2624,7 +2662,7 @@ int main() {
                 changes[i] = fabs(energies[1] - energies[0]);
                 moved[i] = fabs(kinetic[1] - kinetic[0]);
             }
-            printf("dynamic charges %s: their energy changes %.4f, the total %.1e and %.1e\n", test == 0 ? "alone" : test == 1 ? "and a conductor" : "and glass", moved[1], changes[0], changes[1]);
+            printf("dynamic charges %s: their energy changes %.4f, the total %.1e and %.1e\n", test == 0 ? "alone" : test == 1 ? "and a conductor" : test == 2 ? "and glass" : "with relativity", moved[1], changes[0], changes[1]);
             check(moved[1] > 1e-3 && changes[1] < 5e-3 * moved[1] && changes[0] < 1e-2 * moved[0], "dynamic charges and the waves don't keep their energy");
         }
 
@@ -2884,7 +2922,7 @@ int main() {
         printf("\nmotions\n");
         arena.used = arena_start;
         scratch.used = 0;
-        Scene* scenes = memoryArenaPushArray<Scene>(&arena, 3);
+        Scene* scenes = memoryArenaPushArray<Scene>(&arena, 4);
         const Motion motions[4] = {{{0.1, -0.2}, 0.0, 0.0, {}, 1234.5}, {{0.0, 0.3}, 1.7, 0.0, {}}, {{0.0, 0.0}, 0.0, 12.3, {}}, {{-0.05, 0.01}, 0.7, -20.0, {0.1, 1.0 / 3.0}}};
         emptyScene(&scenes[0], {BOUNDARY_NEUMANN});
         sceneAddCircle(&scenes[0], SHAPE_OBSTACLE, 0, {0.2, 0.1}, 0.1);
@@ -2926,6 +2964,15 @@ int main() {
                 if (i == 9) scenes[2].shapes[0].motion.free_mass = 1.0;
                 check(!sceneValidate(&scenes[2], error, sizeof(error)), "a wrong charge is accepted");
             }
+            // With relativity only the dynamic ones have to be slower than light
+            scenes[2] = scenes[1];
+            scenes[2].charges_are_relativistic = 1;
+            scenes[2].pulses[1].motion.velocity.x = 1.5;
+            const bool is_valid = sceneValidate(&scenes[2], error, sizeof(error));
+            const bool is_option_kept = sceneFileSave(&scenes[2], path, error, sizeof(error)) && sceneFileLoad(&scenes[3], path, &scratch, error, sizeof(error)) && scenes[3].charges_are_relativistic == 1;
+            remove(path);
+            scenes[2].pulses[3].motion.velocity = {0.8, 0.61};
+            check(is_valid && is_option_kept && !sceneValidate(&scenes[2], error, sizeof(error)), "the option of relativity is not right");
             // They turn and move with the rest
             scenes[2] = scenes[1];
             sceneRotateAndScaleItems(&scenes[2], {0, 4}, {0.0, 0.0}, 90.0, 1.0);

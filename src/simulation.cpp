@@ -2171,6 +2171,7 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
     simulation->cell_size = 2.0 / n;
     simulation->uses_avx2 = __builtin_cpu_supports("avx2");
     simulation->damping = scene->damping;
+    simulation->has_relativistic_charges = scene->charges_are_relativistic != 0;
     simulation->is_integrated = true;
     simulation->boundary_condition_count = scene->boundary_condition_count;
     memcpy(simulation->boundary_conditions, scene->boundary_conditions, sizeof(scene->boundary_conditions));
@@ -2396,13 +2397,17 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
             Charge* charge = &simulation->charges[simulation->charge_count++];
             *charge = {position, center, pulse->motion, pulse->radius, pulse->height, i, copy};
             charge->velocity = pulse->motion.velocity;
+            if (simulation->has_relativistic_charges && pulse->motion.free_mass > 0.0) {
+                const double x = charge->velocity.x / scene->wave_speed, y = charge->velocity.y / scene->wave_speed, factor = 1.0 / sqrt(1.0 - x * x - y * y);
+                charge->proper_velocity = {factor * charge->velocity.x, factor * charge->velocity.y};
+            }
             charge->presence = charge->static_presence = chargePresence(simulation, placementPoint(&placement, position));
             charge->faded_charge = -1;
             charge->first_value = first_value;
             // They can go through many cells in a step, but not through all their width
             double max_speed = hypot(pulse->motion.velocity.x, pulse->motion.velocity.y) + fabs(placement.angular_velocity) * hypot(position.x - placement.center.x, position.y - placement.center.y);
             if (pulse->motion.free_mass > 0.0) {
-                max_speed = fmax(1.5 * max_speed, 2.0 * scene->wave_speed); // later they can be faster
+                max_speed = simulation->has_relativistic_charges ? scene->wave_speed : fmax(1.5 * max_speed, 2.0 * scene->wave_speed); // later they can be faster
                 simulation->free_charge_count++;
                 // With its own field it oscillates at the frequency of a plasma. The square of its density has this integral
                 plasma_stiffness += pulse->height * pulse->height / (2.0 * M_PI * pulse->radius * pulse->radius * pulse->motion.free_mass);
@@ -3591,11 +3596,21 @@ static void takeFadedChargesAway(Simulation* simulation, ThreadPool* pool, int t
 }
 
 // Boris push: half of the electric force, all the rotation of the magnetic one, and the other half. The rotation doesn't change the speed
-static void pushCharge(Charge* charge, double time_step, double wave_speed, double max_speed = INFINITY) {
-    const double half_step = 0.5 * time_step / charge->motion.free_mass, turn = half_step * charge->magnetic_field / wave_speed, sine = 2.0 * turn / (1.0 + turn * turn);
-    Vector2 velocity = {charge->velocity.x + half_step * charge->force.x, charge->velocity.y + half_step * charge->force.y};
+// With relativity it is the same with the momentum, and it turns slower. The Gaussian doesn't contract: for the waves it is a charge like any other, and
+// the energy stays the same
+static void pushCharge(Charge* charge, double time_step, double wave_speed, bool is_relativistic, double max_speed = INFINITY) {
+    const Vector2 start = is_relativistic ? charge->proper_velocity : charge->velocity;
+    const double half_step = 0.5 * time_step / charge->motion.free_mass;
+    Vector2 velocity = {start.x + half_step * charge->force.x, start.y + half_step * charge->force.y};
+    const double middle_factor = is_relativistic ? sqrt(1.0 + (velocity.x * velocity.x + velocity.y * velocity.y) / (wave_speed * wave_speed)) : 1.0;
+    const double turn = half_step * charge->magnetic_field / wave_speed / middle_factor, sine = 2.0 * turn / (1.0 + turn * turn);
     const Vector2 middle = {velocity.x + turn * velocity.y, velocity.y - turn * velocity.x};
     velocity = {velocity.x + sine * middle.y + half_step * charge->force.x, velocity.y - sine * middle.x + half_step * charge->force.y};
+    if (is_relativistic) {
+        charge->proper_velocity = velocity;
+        const double factor = sqrt(1.0 + (velocity.x * velocity.x + velocity.y * velocity.y) / (wave_speed * wave_speed));
+        velocity = {velocity.x / factor, velocity.y / factor};
+    }
     // More would skip cells. The time step leaves some margin over the first speed
     const double speed = hypot(velocity.x, velocity.y), allowed_speed = fmin(MAX_CHARGE_SPEED * wave_speed, max_speed < INFINITY ? max_speed : 0.5 * charge->radius / time_step);
     if (speed > allowed_speed) velocity = {velocity.x * allowed_speed / speed, velocity.y * allowed_speed / speed};
@@ -3875,7 +3890,7 @@ static int advanceCharges(ThreadPool* pool, int thread_index, int thread_count, 
             charge->magnetic_field = magnetic_field + (simulation->has_pushed ? simulation->slope_lead / (simulation->previous_push_interval * task->time_step) * (magnetic_field - charge->previous_magnetic_field) : 0.0);
             charge->previous_magnetic_field = magnetic_field;
             const Vector2 position = charge->position;
-            pushCharge(charge, duration, wave_speed, 0.5 * charge->radius / task->time_step);
+            pushCharge(charge, duration, wave_speed, simulation->has_relativistic_charges, 0.5 * charge->radius / task->time_step);
             charge->position = position;
         }
         double time = simulation->time;
@@ -4037,7 +4052,7 @@ static void advanceChargesTask(ThreadPool* pool, int thread_index, int thread_co
             Vector2 velocity, position;
             if (charge->motion.free_mass > 0.0) {
                 charge->magnetic_field += 0.5 * magneticFieldOnCharge(simulation, &force_moments[first]);
-                pushCharge(charge, task->time_step, wave_speed);
+                pushCharge(charge, task->time_step, wave_speed, simulation->has_relativistic_charges);
                 velocity = charge->velocity;
                 position = {charge->position.x + duration * velocity.x, charge->position.y + duration * velocity.y};
             } else position = chargePosition(simulation, charge, time, &velocity);

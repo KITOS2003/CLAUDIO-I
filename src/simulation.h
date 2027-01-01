@@ -94,6 +94,7 @@ struct Charge {
     int pulse, copy; // of the scene
     // Only of the ones that the fields push. Their position is the one of now, at the instant of the slopes, and the velocity is at the one of the wave
     Vector2 velocity;
+    Vector2 proper_velocity; // the momentum divided by the mass. Only with has_relativistic_charges
     Vector2 force; // of the electric field, multiplied by the charge like the next one
     double magnetic_field;
     // In scenes that have some, how much of it an absorbing edge leaves, see chargePresence, and the one of faded_charges that is still open
@@ -213,6 +214,7 @@ struct Simulation {
     double velocity_age; // from the time of the velocities to the one of the slopes at the next push
     struct StillCharge* faded_charges; // what has appeared or disappeared at the absorbing edges and is not yet in static_slopes. Only in scenes with some of them
     int faded_charge_count, max_faded_charges;
+    bool has_relativistic_charges;
     size_t charge_value_count; // numbers in charge_values for each instant
     Real* charge_values;       // see computeChargeMoments
     struct ChargeMoment* charge_moments; // of all the charges, for each step of a pass

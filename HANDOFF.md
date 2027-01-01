@@ -162,7 +162,16 @@ the user: first everything with still shapes, then the graphics card, and shapes
 
 Asked by the user: "Dynamic" in the motion of a charge, with a mass and an initial velocity. `dynamic <mass>` in the files, `Motion.free_mass`.
 
-- Newton with the Lorentz force, m a = q (E + v x H / c), without relativity: they can be faster than light. What limits them is that they radiate then
+- Newton with the Lorentz force, m a = q (E + v x H / c), and without the option of relativity they can be faster than light. What limits them is that they radiate then
+- `relativistic` in the files, "Relativistic charges" in the editor, `Scene.charges_are_relativistic` (2027-01-01): the same push with the momentum, `Charge.proper_velocity`. c is the speed
+  outside of the lenses, so in glass they can still be faster than light there. Only for dynamic charges, that have to start under 0.9999 c
+  - The Gaussians don't contract, agreed with the user. Charge and energy are kept anyway (4e-5 when 0.41 are exchanged), only the field closer than gamma radii and the inertia of its own field
+    are not the ones of relativity. That inertia is some q^2 / (4 pi m c^2) of the mass: 0.4 in `plasma_mirror`, 0.2 in `scattering`, 0.05 in `plasma`, under 0.02 in the rest
+  - The grid makes the short waves slower, and a charge close to c radiates some that should not exist. Measured with a radius of 1/16 against 48 cells per radius: what it slows down of more, relative to the
+    largest force of its own static field, doesn't grow over gamma = 7. 3% with 2 cells per radius, 1.3% with 3, 0.6% with 4, 0.1% with 8, along the grid, and half in diagonal. So there is no limit nor warning.
+    Not measured: if in a beam of many charges those waves grow
+  - Decided with the user: the solver is not rewritten for this. A higher c as input doesn't solve it, because the error depends on the frequency and the direction: along the axes waves of 20 cells are 0.22% slower,
+    of 10 cells 0.9% and of 5 cells 3.7%, and in diagonal some 17 times less. Long waves are already right and would be too fast. It would need a wider stencil or a spectral solver
 - E and H are averages with the Gaussian of the charge. `electricForce` weighs each face as the current of the charge does, with the fluxes of the energy, so
   the energy that a charge gets is the one that the waves lose, also in glass and cut cells: total changes of 1e-5 when 0.04 are exchanged, order 1.8 to 2
 - It feels its own field too: it loses what it radiates, and its field adds inertia. A charge that starts with some speed slows down a bit while its magnetic field appears

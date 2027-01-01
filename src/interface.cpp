@@ -675,7 +675,9 @@ static double slowestWaveSpeed(const Scene* scene) {
 
 // Of everything that moves together. Charges have no walls and can be faster than the waves
 static double maxItemSpeed(const Scene* scene, SceneItems items) {
-    return items.shapes ? MAX_SHAPE_SPEED * slowestWaveSpeed(scene) : MAX_CHARGE_SPEED * scene->wave_speed;
+    bool is_relativistic = false;
+    for (int i = 0; i < scene->pulse_count && scene->charges_are_relativistic; i++) is_relativistic = is_relativistic || ((items.pulses >> i & 1) && scene->pulses[i].motion.free_mass > 0.0);
+    return items.shapes ? MAX_SHAPE_SPEED * slowestWaveSpeed(scene) : (is_relativistic ? MAX_RELATIVISTIC_SPEED : MAX_CHARGE_SPEED) * scene->wave_speed;
 }
 
 static void motionSliders(Scene* scene, SceneItems items) {
@@ -699,6 +701,7 @@ static void motionSliders(Scene* scene, SceneItems items) {
         else if (type == 0 || (type == 3 && !is_charge)) speed = 0.0;
         motion.free_density = type == 3 && !is_charge ? 50.0 : 0.0;
         motion.free_mass = type == 3 && is_charge ? 1.0 : 0.0;
+        if (motion.free_mass > 0.0 && scene->charges_are_relativistic) speed = fmin(speed, MAX_RELATIVISTIC_SPEED * wave_speed);
         if (type == 3) motion.angular_velocity = 0.0;
         motion.angular_frequency = type == 2 ? speed / (is_charge ? 0.05 : 0.2) : 0.0;
     }
@@ -724,6 +727,7 @@ static void motionSliders(Scene* scene, SceneItems items) {
         has_changed |= numberSlider("Mass", &motion.free_mass, 0.01, 100.0, MIN_FREE_MASS, MAX_FREE_MASS, "%.3g", ImGuiSliderFlags_Logarithmic);
         ImGui::SetItemTooltip("Its acceleration is the force divided by this. What it carries around, its own field, also has some inertia");
         has_changed |= numberSlider("Initial speed", &speed, 0.0, fmin(max_line_speed, wave_speed), 0.0, max_line_speed, "%.4g");
+        if (scene->charges_are_relativistic && speed < wave_speed) ImGui::TextDisabled("Lorentz factor %.4g", 1.0 / sqrt(1.0 - speed * speed / (wave_speed * wave_speed)));
     } else if (type == 3) {
         has_changed |= numberSlider("Density", &motion.free_density, 1.0, 1e5, 1.0, 1e12, "%.3g", ImGuiSliderFlags_Logarithmic);
         ImGui::SetItemTooltip("Mass for each unit of area, if the medium has 1. The push grows with the square\nof the strength of the waves and of their frequency. It does not make them turn");
@@ -1801,6 +1805,11 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             }
         }
         numberSlider("Damping", &scene->damping, 0.0, 5.0, 0.0, 100.0, "%.3g");
+        {
+            bool is_relativistic = scene->charges_are_relativistic != 0;
+            if (ImGui::Checkbox("Relativistic charges", &is_relativistic)) scene->charges_are_relativistic = is_relativistic;
+            ImGui::SetItemTooltip("The dynamic charges get heavier as they get close to the speed of light, and never reach it.\nWithout it they follow Newton and can be faster");
+        }
 
         // Boundary conditions
         ImGui::SeparatorText("Boundaries");
