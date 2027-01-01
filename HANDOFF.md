@@ -16,7 +16,7 @@ card. The rest of what was asked for is finished, except the TODOs. The git repo
     build/tests_release
     build/gpu_tests_release       # the graphics card against the processor
 
-`main` has everything, `maxwell-prototype` was merged on 2027-01-01. The images of the README are made with `tools/screenshot.sh`. The user decides when to push to GitHub (`origin`).
+Lenses that conduct are in the branch `ohmic-conductors`, not merged yet. `main` has everything else, `maxwell-prototype` was merged on 2027-01-01. The images of the README are made with `tools/screenshot.sh`. The user decides when to push to GitHub (`origin`).
 
 ## The main loop, a leapfrog (2026-12-31)
 
@@ -147,6 +147,33 @@ Asked by the user as the first visual improvements. Chosen without asking, open 
 - Shapes that move: both are prepared when the simulation starts (`electricLinesStart`, `potentialStart`), with them it would have to be done as they move
 - ms per frame, 8 threads, with both: 1024, 8 with few charges, 11 in `smith_purcell`, 18 to 28 with thousands; 2048, 18 and up to 53. In the program `bound_pair` has 60 fps at 1024 and 26 at 2048.
   To gain time at 2048: half of the vertices for the lines, that is more than the pixels of most screens
+
+## Ohmic conductors (2027-01-01)
+
+Asked by the user after going over the physics: J = sigma E in a linear medium, and the charge of the surface from the slopes, without a boundary condition of its own.
+It is `Shape.conductivity` of a lens (`conductivity` in the files). Branch `ohmic-conductors`.
+
+- Inside, the slopes decay at a rate of sigma / epsilon. Before the normal loop they are multiplied by one number and after it by another
+  (`ConductingRun`), so that the loop doesn't change and the decay is the exact exponential, stable with any conductivity
+- At the surface E along it is continuous and D across it is not, and the slopes between the centers can't say it. Each square between four centers that the
+  surface crosses (`ConductingSquare`) has its own state: D across it at each side, and E along it. `W x' = -R x + B^T H`, with the matrix exponential. W and R
+  are sums of a positive part for each side, so the energy can't grow
+- Tried in a prototype before: the mean conductivity in the cut faces is only of first order, the exact (not symmetric) R is a bit more accurate but unstable with a lot of conductivity,
+  and a term against the hourglass mode makes it of first order
+- Squares with three media, or that touch a wall, use the mean of each face: stable, of first order
+- Checked in `tests.cpp`: uniform decay, round conductors against a radial solution (order 2.0 to 2.3, and 0.9 if the skin depth is much less than a cell), a charge next to one, the energy with
+  dynamic charges, 24 random scenes up to 1e6, threads, the charge between two conductors with a constant current, lines, potential and heat. Scenes without conductors give the same results, bit by bit
+- Speed: nothing changes without conductors. `skin_depth` at 1024, 0.20 ms per step, and 0.12 with its lenses not conducting
+- The static field at the start has the charge already in the surface, E = 0 inside. With `unscreened` ("Conductors start without charge") the field goes through them like in glass, and the charge
+  moves then. **This default was chosen without an answer of the user.** What changes later (charges that fade at an edge) is always with the charge in place
+- The potential has the charge of the conductors as it is at that moment (`simulationConductorCharges`, the turn of the slopes around each corner), also at the absorbing edges. With
+  waves it is not 0 anymore if something conducts. The field lines have a stream function in each conductor, that is why they are not the same ones at both sides of a surface
+- "Heat" in the energy of the statistics is the sum of the power at each frame (trapezoids): not exact if something decays in less than a frame, and then the total changes a little
+- Not done: conductors that move (moving shapes are off), and in the graphics card (off). A charge inside of a conductor leaves a seam in the lines
+- Next to a wall with a fixed field, what is between the wall and the cell also decays (`wall_rate`). An obstacle of that type that crosses the surface of a conductor sends a weak wave at the start if there are
+  charges (1e-2 with a charge of 1): the static field doesn't have both things exactly. Not done either: that decay in the corners where a fixed edge meets an absorbing one
+- Known limit, from before: absorbing edges don't see the static field of what is inside. A conductor that starts without charge ends 3.5% away from the static field of a start with it, and 0.3% with other edges
+- Scenes: `skin_depth`, `charging`, `resistive_drag` and `shield`
 
 ## Statistics of the charges (2027-01-01)
 

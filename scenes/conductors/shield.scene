@@ -1,0 +1,28 @@
+# Two rings in front of a pulse, that is a wave with many frequencies. The one above conducts well and keeps its inside almost without waves, and the one below
+# is as thick but conducts 100 times less, and only makes them weaker.
+wave_speed 1
+damping 0
+
+boundary absorbing absorbing
+
+edges absorbing absorbing absorbing absorbing
+
+pulse -0.6 0 0.06 2
+
+shape lens circle
+    speed 1
+    conductivity 300
+    ellipse absorbing 0.25 0.45 0.35 0.35 0
+
+shape lens circle
+    speed 1
+    ellipse absorbing 0.25 0.45 0.29 0.29 0
+
+shape lens circle
+    speed 1
+    conductivity 3
+    ellipse absorbing 0.25 -0.45 0.35 0.35 0
+
+shape lens circle
+    speed 1
+    ellipse absorbing 0.25 -0.45 0.29 0.29 0

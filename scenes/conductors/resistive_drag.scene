@@ -1,0 +1,29 @@
+# A heavy charge goes along two plates that conduct. The opposite charge that it attracts in their surface comes late, because of their resistance,
+# and pulls it back: what it loses is the heat of the currents. "Statistics of the charges" has the energy.
+wave_speed 1
+damping 0
+
+boundary absorbing absorbing
+boundary sides periodic
+
+edges sides sides absorbing absorbing
+
+charge -0.6 0 0.05 0.5
+moves 0.4 0
+dynamic 2
+
+shape lens rectangle
+    speed 1
+    conductivity 4
+    line absorbing -1.05 -0.45 1.05 -0.45
+    line absorbing 1.05 -0.45 1.05 -0.15
+    line absorbing 1.05 -0.15 -1.05 -0.15
+    line absorbing -1.05 -0.15 -1.05 -0.45
+
+shape lens rectangle
+    speed 1
+    conductivity 4
+    line absorbing -1.05 0.15 1.05 0.15
+    line absorbing 1.05 0.15 1.05 0.45
+    line absorbing 1.05 0.45 -1.05 0.45
+    line absorbing -1.05 0.45 -1.05 0.15

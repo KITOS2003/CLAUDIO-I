@@ -57,7 +57,7 @@ static void testInput(Interface* i, GLFWwindow*) {
     if (f == 144) s->damping = 0.5; CHORD(147, ImGuiKey_Q, false)
     if (f == 151) { expect(!i->should_quit && ImGui::IsPopupOpen("Unsaved changes", ImGuiPopupFlags_AnyPopup), "quitting with changes asks first"); }
     TAP(152, ImGuiKey_Escape) if (f == 156) expect(!i->should_quit && i->pending_action == FILE_ACTION_NONE && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup), "Esc cancels");
-    CHORD(157, ImGuiKey_O, false) if (f == 161) { expect(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup) && i->files->count == 30, "open dialog lists the scenes"); } TAP(162, ImGuiKey_Escape)
+    CHORD(157, ImGuiKey_O, false) if (f == 161) { expect(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup) && i->files->count == 34, "open dialog lists the scenes"); } TAP(162, ImGuiKey_Escape)
     if (f == 166) { memcpy(i->saved_scene, s, sizeof(Scene)); } TAP(167, ImGuiKey_N) if (f == 171) expect(strstr(i->path, "/scenes/") != nullptr, "N opens the next scene");
     if (f == 172) { i->settings.grid_size = 256; i->cells_per_vertex = 2; i->should_restart = true; } if (f == 176) expect(i->status.cells_per_side == 512, "the resolution can change while running");
     CHORD(178, ImGuiKey_N, false) if (f == 182) expect(s->shape_count == 0 && !i->path[0] && i->status.is_valid && i->is_editing, "new scene");
@@ -433,16 +433,17 @@ static void testInput11(Interface* i) {
     DRAGFROM(193, -0.65, 0.0, -0.7, 0.0) if (f == 206) { expect(NEAR(beam.radius, 0.2) && fabs(beam.direction - 90.0) < 1.0, "its side changes its radius"); expect(sceneValidate(s, error, sizeof(error)) && i->status.is_valid, "and it is still valid");
         // several lenses at once, with other shape among them
         s->shape_count = s->curve_count = s->pulse_count = 0; sceneAddCircle(s, SHAPE_LENS, 1, {-0.5, 0}, 0.2); sceneAddCircle(s, SHAPE_LENS, 1, {0, 0}, 0.2); s->shapes[0].wave_speed = 0.5; s->shapes[1].wave_speed = 0.8; s->shapes[1].slope_ratio = 4; }
-    // the panel: section, count, type, speed, index, slope, buttons
+    // the panel: section, count, type, speed, index, slope, conductivity, buttons
     #define LENSES(speed_0, speed_1, slope_0, slope_1) (fabs(s->shapes[0].wave_speed - (speed_0)) + fabs(s->shapes[1].wave_speed - (speed_1)) + fabs(s->shapes[0].slope_ratio - (slope_0)) + fabs(s->shapes[1].slope_ratio - (slope_1)) < 1e-9)
     CHORD(208, ImGuiKey_A, false) if (f == 213) { expect(i->selection == SELECTION_GROUP && LENSES(0.5, 0.8, 1, 4), "selecting lenses doesn't change them"); n = i->history_count; }
     TYPE8(214, 290, "2") if (f == 228) expect(LENSES(0.5, 0.8, 2, 2) && i->history_count == n + 1 && i->status.is_valid, "the slope ratio of several lenses, in one step of the history");
-    if (f == 229) io->AddMousePosEvent(142, 323); if (f == 231) DOWN; if (f == 233) UP; if (f == 236) expect(LENSES(0.5, 0.8, 4, 1.5625), "each one with the square of its own index");
+    if (f == 229) io->AddMousePosEvent(142, 356); if (f == 231) DOWN; if (f == 233) UP; if (f == 236) expect(LENSES(0.5, 0.8, 4, 1.5625), "each one with the square of its own index");
     if (f == 237) { s->shapes[0].wave_speed = 0.25 * s->wave_speed; s->shapes[1].wave_speed = s->wave_speed; } // the slider is in the middle, at an index of 2
     TYPE8(239, 257, "2") if (f == 253) expect(LENSES(0.5, 0.5, 4, 1.5625), "the index of several lenses, also the one that was in the middle");
     CHORD(254, ImGuiKey_Z, false) if (f == 258) expect(LENSES(0.25, 1, 4, 1.5625), "undo gives each one what it had");
     if (f == 259) { sceneAddCircle(s, SHAPE_OBSTACLE, 1, {0.5, 0}, 0.2); } CHORD(260, ImGuiKey_A, false)
-    TYPE8(265, 257, "0.7") if (f == 279) { expect(LENSES(0.7, 0.7, 4, 1.5625) && s->shapes[2].type == SHAPE_OBSTACLE && s->shapes[2].wave_speed == 0 && sceneValidate(s, error, sizeof(error)), "with an obstacle among them, that does not change"); printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
+    TYPE8(265, 257, "0.7") if (f == 279) { expect(LENSES(0.7, 0.7, 4, 1.5625) && s->shapes[2].type == SHAPE_OBSTACLE && s->shapes[2].wave_speed == 0 && sceneValidate(s, error, sizeof(error)), "with an obstacle among them, that does not change"); n = i->history_count; }
+    TYPE8(280, 356, "5") if (f == 300) { expect(s->shapes[0].conductivity == 5.0 && s->shapes[1].conductivity == 5.0 && s->shapes[2].conductivity == 0.0 && i->history_count == n + 1 && i->simulation->has_conductors && i->status.is_valid, "the lenses conduct"); printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
 }
 // T12: repeaters with several rows
 static void testInput12(Interface* i) {
@@ -676,7 +677,7 @@ static void testInput19(Interface* i) {
     if (f == 4012) { printf("       speed %.5f, time step %.5f\n", i->simulation_speed, step); expect(i->simulation_speed >= 0.01 && i->simulation_speed < 0.01 + step, "the slider of the steps changes the speed"); io->AddMousePosEvent(100, 168); } if (f == 4014) DOWN; if (f == 4016) io->AddMousePosEvent(230, 168); if (f == 4019) UP;
     if (f == 4021) { expect(fabs(i->simulation_speed - 3.0) < 1e-6, "and the one of the time too"); expect(step > 0.0 && i->status.time_step == step, "the time step stays the same"); }
     // the switch of their dots
-    if (f == 4022) { expect(i->charges_are_shown, "the charges are shown"); io->AddMousePosEvent(25, 582); } if (f == 4023) DOWN; if (f == 4024) UP;
+    if (f == 4022) { expect(i->charges_are_shown, "the charges are shown"); io->AddMousePosEvent(25, 605); } if (f == 4023) DOWN; if (f == 4024) UP;
     // the option of relativity
     if (f == 4025) { i->settings.field_lines_enabled = i->settings.equipotentials_enabled = true; i->quantity = QUANTITY_POTENTIAL; }
     if (f == 4028) expect(!i->charges_are_shown, "and they can be hidden");
@@ -704,7 +705,7 @@ static void testInput20(Interface* i) {
     #define BROWSER_IS_OPEN ImGui::IsPopupOpen("Open scene", ImGuiPopupFlags_AnyPopup)
     #define HIGHLIGHTED (i->highlighted_file < 0 ? "" : l->entries[i->highlighted_file].name)
     if (f == 5) i->is_editing = false; CHORD(6, ImGuiKey_O, false)
-    if (f == 12) { expect(BROWSER_IS_OPEN && l->count == 30 && !strcmp(HIGHLIGHTED, "obstacles"), "it opens at the current scene"); expect(!strcmp(l->entries[0].category, "basics") && i->preview->shape_count == i->scene->shape_count && l->entries[0].description[0], "with its preview"); }
+    if (f == 12) { expect(BROWSER_IS_OPEN && l->count == 34 && !strcmp(HIGHLIGHTED, "obstacles"), "it opens at the current scene"); expect(!strcmp(l->entries[0].category, "basics") && i->preview->shape_count == i->scene->shape_count && l->entries[0].description[0], "with its preview"); }
     TAP(14, ImGuiKey_DownArrow) if (f == 18) expect(!strcmp(HIGHLIGHTED, "parabola"), "the arrows choose another");
     TAP(19, ImGuiKey_UpArrow) TAP(23, ImGuiKey_UpArrow) if (f == 27) expect(!strcmp(HIGHLIGHTED, "heart") && i->preview->shapes[0].type == SHAPE_CONTAINER, "in both directions");
     if (f == 28) io->AddInputCharactersUTF8("SMITH pur"); if (f == 34) expect(!strcmp(HIGHLIGHTED, "smith_purcell") && i->preview->pulse_count == 1 && i->preview->pulses[0].is_charge, "it finds words of the name");

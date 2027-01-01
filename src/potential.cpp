@@ -10,6 +10,12 @@ static const int MAX_POTENTIAL_ITERATIONS = 40;
 static const double POTENTIAL_TOLERANCE = 1e-6; // energy of the error, against the squares of the charges
 static const int EDGE_SAMPLE_DISTANCE = 4;      // the values in between are interpolated
 
+// The charge in a square of the grid, from far away: its sum, in a place, and how it is spread around it
+struct ChargeBlock {
+    double x, y, charge, dipole_x, dipole_y;
+};
+static const int CHARGE_BLOCKS_PER_SIDE = 32;
+
 void potentialInitialize(Potential* potential, MemoryArena* arena) {
     *potential = {};
     const size_t stride = MAX_POTENTIAL_SIDE + 2, size = stride * stride;
@@ -26,6 +32,8 @@ void potentialInitialize(Potential* potential, MemoryArena* arena) {
     }
     potential->row_sums = memoryArenaPushArray<double>(arena, stride);
     potential->values = memoryArenaPushArray<float>(arena, size);
+    potential->conductor_charges = memoryArenaPushArray<Real>(arena, size);
+    potential->blocks = memoryArenaPushArray<ChargeBlock>(arena, CHARGE_BLOCKS_PER_SIDE * CHARGE_BLOCKS_PER_SIDE);
     potential->charges = memoryArenaPushArray<StillCharge>(arena, MAX_TOTAL_COPIES);
 }
 
@@ -53,7 +61,7 @@ void potentialStart(Potential* potential, MemoryArena* scratch, ThreadPool* pool
     const int n = simulation->cells_per_side, side = n < MAX_POTENTIAL_SIDE ? n : MAX_POTENTIAL_SIDE;
     const size_t stride = side + 2;
     potential->side = side;
-    potential->level_count = 0;
+    potential->level_count = potential->block_count = 0;
     for (int level_side = side;; level_side = (level_side + 1) / 2) {
         FieldLevel* level = &potential->levels[potential->level_count++];
         level->cells_per_side = level_side;
@@ -206,6 +214,24 @@ static void potentialTask(ThreadPool* pool, int thread_index, int thread_count, 
                 else square = (distance_x * distance_x + distance_y * distance_y) * 4.0 / ((double)side * side);
                 sum -= charges[j].charge / (4.0 * M_PI) * log(fmax(square, 1e-12));
             }
+            for (int j = 0; j < potential->block_count; j++) {
+                // The logarithm of the distance, or of the one to a row of charges, and its slope
+                const ChargeBlock* block = &potential->blocks[j];
+                const double distance_x = x - block->x, distance_y = y - block->y;
+                double square, slope_x, slope_y;
+                if (potential->is_periodic[0] || potential->is_periodic[1]) {
+                    const int axis = potential->is_periodic[0] ? 0 : 1;
+                    const double around = half_turn * (axis == 0 ? distance_x : distance_y), across = half_turn * (axis == 0 ? distance_y : distance_x);
+                    square = fmax(pow(sin(around), 2.0) + pow(sinh(across), 2.0), half_turn * half_turn);
+                    const double slope_around = half_turn * sin(2.0 * around) / square, slope_across = half_turn * sinh(2.0 * across) / square;
+                    slope_x = axis == 0 ? slope_around : slope_across, slope_y = axis == 0 ? slope_across : slope_around;
+                } else {
+                    const double own_square = fmax(distance_x * distance_x + distance_y * distance_y, 1.0);
+                    square = own_square * 4.0 / ((double)side * side);
+                    slope_x = 2.0 * distance_x / own_square, slope_y = 2.0 * distance_y / own_square;
+                }
+                sum -= (block->charge * log(square) - block->dipole_x * slope_x - block->dipole_y * slope_y) / (4.0 * M_PI);
+            }
             values[i + 1] = sum;
         }
     }
@@ -254,6 +280,9 @@ static void potentialTask(ThreadPool* pool, int thread_index, int thread_count, 
                 if (column >= 0 && column < side) row[column] += (Real)(charge->charge * part * parts[k]);
             }
         }
+    }
+    for (int row = first_row; row <= last_row && task->simulation->has_conductors; row++) {
+        for (int column = 1; column <= side; column++) residual[row * stride + column] += potential->conductor_charges[(size_t)(row - 1) * side + column - 1];
     }
     // Periodic domains have an opposite charge spread everywhere, and their potential can have any constant added
     const bool has_constant = (!potential->is_fixed[0] && !potential->is_fixed[1] && !potential->is_fixed[2] && !potential->is_fixed[3]);
@@ -362,8 +391,33 @@ static void potentialTask(ThreadPool* pool, int thread_index, int thread_count, 
 void potentialUpdate(Potential* potential, ThreadPool* pool, int thread_count, const Simulation* simulation) {
     PotentialTask task = {};
     task.potential = potential;
+    task.simulation = simulation;
     const double scale = 0.5 * potential->side;
     const int charge_count = simulationShownCharges(simulation, potential->charges);
+    if (simulation->has_conductors) {
+        simulationConductorCharges(simulation, pool, thread_count, potential->charges, charge_count, potential->side, potential->conductor_charges);
+        double sum = 0.0;
+        for (int i = 0; i < potential->side * potential->side; i++) sum += fabs((double)potential->conductor_charges[i]);
+        task.square_sum += 0.25 * sum * sum;
+        const int side = potential->side;
+        potential->block_count = 0;
+        for (int i = 0; i < CHARGE_BLOCKS_PER_SIDE * CHARGE_BLOCKS_PER_SIDE && !potential->is_grounded; i++) {
+            const int column = i % CHARGE_BLOCKS_PER_SIDE, row = i / CHARGE_BLOCKS_PER_SIDE;
+            const int first_column = side * column / CHARGE_BLOCKS_PER_SIDE, end_column = side * (column + 1) / CHARGE_BLOCKS_PER_SIDE, first_row = side * row / CHARGE_BLOCKS_PER_SIDE, end_row = side * (row + 1) / CHARGE_BLOCKS_PER_SIDE;
+            ChargeBlock block = {0.5 * (first_column + end_column - 1), 0.5 * (first_row + end_row - 1), 0.0, 0.0, 0.0};
+            bool is_empty = true;
+            for (int y = first_row; y < end_row; y++) {
+                for (int x = first_column; x < end_column; x++) {
+                    const double charge = (double)potential->conductor_charges[(size_t)y * side + x];
+                    block.charge += charge;
+                    block.dipole_x += charge * (x - block.x);
+                    block.dipole_y += charge * (y - block.y);
+                    is_empty = is_empty && charge == 0.0;
+                }
+            }
+            if (!is_empty) potential->blocks[potential->block_count++] = block;
+        }
+    }
     for (int i = 0; i < charge_count; i++) {
         const StillCharge charge = potential->charges[i];
         Vector2 position = charge.position;

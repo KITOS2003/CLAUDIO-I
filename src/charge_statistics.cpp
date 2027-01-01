@@ -21,6 +21,8 @@ void chargeStatisticsStart(ChargeStatistics* statistics, const Simulation* simul
     statistics->sample_count = 0;
     statistics->velocity_range = 0.0;
     statistics->has_energies = false;
+    statistics->energies[ENERGY_HEAT] = 0.0;
+    statistics->heat_time = NAN;
     for (int& species : statistics->pulse_species) species = -1;
 
     // The biggest power of two that the grid can be reduced to
@@ -131,10 +133,15 @@ void chargeStatisticsUpdate(ChargeStatistics* statistics, ThreadPool* pool, int 
     }
 
     statistics->energies[ENERGY_KINETIC] = kinetic_energy;
+    if (!has_field_energy || !continues) statistics->heat_time = NAN;
     if (has_field_energy) {
+        const double heat_power = simulationHeatPower(simulation, pool, thread_count);
+        if (!isnan(statistics->heat_time)) statistics->energies[ENERGY_HEAT] += 0.5 * (simulation->time - statistics->heat_time) * (statistics->heat_power + heat_power);
+        statistics->heat_power = heat_power;
+        statistics->heat_time = simulation->time;
         simulationFieldEnergy(simulation, pool, thread_count, &statistics->energies[ENERGY_ELECTRIC], &statistics->energies[ENERGY_MAGNETIC]);
         statistics->energies[ENERGY_ELECTRIC] += simulationCoreEnergy(simulation, pool, thread_count);
-        statistics->energies[ENERGY_TOTAL] = kinetic_energy + statistics->energies[ENERGY_ELECTRIC] + statistics->energies[ENERGY_MAGNETIC];
+        statistics->energies[ENERGY_TOTAL] = kinetic_energy + statistics->energies[ENERGY_ELECTRIC] + statistics->energies[ENERGY_MAGNETIC] + statistics->energies[ENERGY_HEAT];
         if (!statistics->has_energies) memcpy(statistics->first_energies, statistics->energies, sizeof(statistics->energies));
         statistics->has_energies = true;
     }

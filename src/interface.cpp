@@ -189,6 +189,11 @@ static ImU32 paletteColor(int palette, float position) {
 }
 
 static const ImU32 LENS_COLOR = IM_COL32(0, 150, 136, 255);
+static const ImU32 CONDUCTOR_COLOR = IM_COL32(190, 105, 30, 255); // of the lenses that conduct
+
+static ImU32 lensColor(const Shape* shape, uint32_t alpha = 255) {
+    return ((shape->conductivity > 0.0 ? CONDUCTOR_COLOR : LENS_COLOR) & ~IM_COL32_A_MASK) | alpha << IM_COL32_A_SHIFT;
+}
 static const int NEW_SLITS = 3; // of a new grating
 
 // Of the arrow that shows where a beam goes, from the center of any of its copies
@@ -321,10 +326,10 @@ static void drawLenses(ImDrawList* draw_list, MemoryArena* scratch, const Interf
                         // Much faster, for the ones with many copies
                         const ImDrawFlags flags = draw_list->Flags;
                         draw_list->Flags &= ~ImDrawFlags_AAFill;
-                        draw_list->PathFillConvex(IM_COL32(0, 150, 136, 45));
+                        draw_list->PathFillConvex(lensColor(shape, 45));
                         draw_list->Flags = flags;
-                    } else if (pass == 0) fillPath(draw_list, scratch, IM_COL32(0, 150, 136, 45));
-                    else draw_list->PathStroke(LENS_COLOR, 2.0f, ImDrawFlags_Closed);
+                    } else if (pass == 0) fillPath(draw_list, scratch, lensColor(shape, 45));
+                    else draw_list->PathStroke(lensColor(shape), 2.0f, ImDrawFlags_Closed);
                     is_visible = true;
                 }
             }
@@ -383,8 +388,8 @@ static void drawPreview(ImDrawList* draw_list, MemoryArena* scratch, const Scene
                     const size_t scratch_start = scratch->used;
                     ImVec2* points = memoryArenaPushArrayUncleared<ImVec2>(scratch, point_count);
                     memcpy(points, draw_list->_Path.Data, point_count * sizeof(ImVec2));
-                    fillPath(draw_list, scratch, type == SHAPE_CONTAINER ? medium : type == SHAPE_LENS ? IM_COL32(0, 150, 136, 70) : is_source ? source : solid);
-                    if (type == SHAPE_LENS || is_source) draw_list->AddPolyline(points, point_count, is_source ? source : LENS_COLOR, 1.5f, ImDrawFlags_Closed);
+                    fillPath(draw_list, scratch, type == SHAPE_CONTAINER ? medium : type == SHAPE_LENS ? lensColor(shape, 70) : is_source ? source : solid);
+                    if (type == SHAPE_LENS || is_source) draw_list->AddPolyline(points, point_count, is_source ? source : lensColor(shape), 1.5f, ImDrawFlags_Closed);
                     scratch->used = scratch_start;
                     is_source = false;
                 }
@@ -700,7 +705,7 @@ static void drawLensesOnSurface(ImDrawList* draw_list, const Interface* interfac
                     float clip[4];
                     for (int l = 0; l < 4; l++) clip[l] = view_projection->elements[0][l] * x + view_projection->elements[1][l] * y + view_projection->elements[2][l] * height + view_projection->elements[3][l];
                     if (clip[3] <= 0.01f || fabsf(x) > 1.0f || fabsf(y) > 1.0f) { // behind the camera, or out of the grid
-                        draw_list->PathStroke(was_hidden ? IM_COL32(0, 150, 136, 70) : LENS_COLOR, 2.0f);
+                        draw_list->PathStroke(lensColor(shape, was_hidden ? 70 : 255), 2.0f);
                         continue;
                     }
                     // Go towards the camera until nothing can be higher
@@ -715,13 +720,13 @@ static void drawLensesOnSurface(ImDrawList* draw_list, const Interface* interfac
                     const ImVec2 pixel = ImVec2(view_position.x + (0.5f + 0.5f * clip[0] / clip[3]) * view_size.x, view_position.y + (0.5f + 0.5f * clip[1] / clip[3]) * view_size.y);
                     draw_list->PathLineTo(pixel);
                     if (is_hidden != was_hidden) {
-                        draw_list->PathStroke(was_hidden ? IM_COL32(0, 150, 136, 70) : LENS_COLOR, 2.0f);
+                        draw_list->PathStroke(lensColor(shape, was_hidden ? 70 : 255), 2.0f);
                         draw_list->PathLineTo(pixel);
                         was_hidden = is_hidden;
                     }
                 }
             }
-            draw_list->PathStroke(was_hidden ? IM_COL32(0, 150, 136, 70) : LENS_COLOR, 2.0f);
+            draw_list->PathStroke(lensColor(shape, was_hidden ? 70 : 255), 2.0f);
         }
     }
     draw_list->PopClipRect();
@@ -904,19 +909,21 @@ static void motionSliders(Scene* scene, SceneItems items) {
 // sliders say it and changing one gives the same value to all of them.
 static void lensSliders(Scene* scene, uint64_t shapes) {
     const double outside = scene->wave_speed;
-    // Speed of light, index and permittivity, that is the slope ratio
-    double lowest[3] = {INFINITY, INFINITY, INFINITY}, highest[3] = {}, values[3];
+    // Speed of light, index, permittivity, that is the slope ratio, and conductivity
+    double lowest[4] = {INFINITY, INFINITY, INFINITY, INFINITY}, highest[4] = {}, values[4];
+    int last_lens = -1;
     for (int i = 0; i < scene->shape_count; i++) {
         const Shape* shape = &scene->shapes[i];
         if (!(shapes >> i & 1) || shape->type != SHAPE_LENS) continue;
-        const double own[3] = {shape->wave_speed, outside / shape->wave_speed, shape->slope_ratio};
-        for (int j = 0; j < 3; j++) {
+        const double own[4] = {shape->wave_speed, outside / shape->wave_speed, shape->slope_ratio, shape->conductivity};
+        last_lens = i;
+        for (int j = 0; j < 4; j++) {
             lowest[j] = fmin(lowest[j], own[j]);
             highest[j] = fmax(highest[j], own[j]);
         }
     }
-    const char* formats[3];
-    for (int j = 0; j < 3; j++) {
+    const char* formats[4];
+    for (int j = 0; j < 4; j++) {
         const bool is_common = highest[j] - lowest[j] <= 1e-12 * highest[j];
         formats[j] = is_common ? "%.4g" : "different";
         // Between them, but not a round number: typing the value it already has would change nothing
@@ -927,6 +934,23 @@ static void lensSliders(Scene* scene, uint64_t shapes) {
     ImGui::SetItemTooltip("Speed of light outside divided by the one inside");
     const bool changes_slope = numberSlider("Permittivity", &values[2], 0.1, 10.0, 0.01, 100.0, formats[2], ImGuiSliderFlags_Logarithmic, values[1] * values[1]);
     ImGui::SetItemTooltip("Relative to the one outside. The permeability is the square of the index divided by it");
+    const bool conducts = highest[3] > 0.0, is_common_conductivity = highest[3] - lowest[3] <= 1e-12 * highest[3];
+    const bool changes_conductivity = numberSlider("Conductivity", &values[3], 0.0, 1000.0, 0.0, MAX_CONDUCTIVITY, formats[3], ImGuiSliderFlags_Logarithmic, 0.0);
+    ImGui::SetItemTooltip("The current is the electric field multiplied by it. With 0 it is an insulator, and with a lot it is\nalmost like an obstacle that is a conductor, without resistance");
+    if (conducts && is_common_conductivity && last_lens >= 0) {
+        ImGui::TextDisabled("Its charge goes to the surface in %.3g", sceneRelaxationTime(scene, last_lens));
+        ImGui::SetItemTooltip("In that time the electric field inside is divided by 2.7, until it is 0");
+        double frequency = 0.0; // of the first source
+        for (int i = 0; i < 4 && frequency == 0.0; i++) {
+            const BoundaryCondition* condition = &scene->boundary_conditions[scene->edge_conditions[i]];
+            if (condition->amplitude != 0.0) frequency = fabs(condition->angular_frequency);
+        }
+        for (int i = 0; i < scene->pulse_count && frequency == 0.0; i++) frequency = scene->pulses[i].is_charge ? fabs(scene->pulses[i].motion.angular_frequency) : scene->pulses[i].angular_frequency;
+        if (frequency > 0.0) {
+            ImGui::TextDisabled("Skin depth of %.3g", sceneSkinDepth(scene, last_lens, frequency));
+            ImGui::SetItemTooltip("How far the waves of the source of the scene get into it until they are 2.7 times weaker. If it is less than\na cell, what they lose at the surface is not exact");
+        }
+    }
     // They use the current index of each lens, changing it later only changes the permittivity of the dielectric ones
     const bool is_only_magnetic = ImGui::Button("Magnetic");
     ImGui::SetItemTooltip("Permittivity of 1: only the permeability is different, the square of the index");
@@ -945,6 +969,7 @@ static void lensSliders(Scene* scene, uint64_t shapes) {
         const double index = outside / shape->wave_speed;
         if (was_dielectric) setDielectric(scene, shape);
         if (changes_slope) shape->slope_ratio = values[2];
+        if (changes_conductivity) shape->conductivity = values[3];
         if (is_only_magnetic) shape->slope_ratio = 1.0;
         if (is_dielectric) setDielectric(scene, shape);
         if (is_matched) shape->slope_ratio = fmin(fmax(index, 0.01), 100.0);
@@ -1407,24 +1432,26 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         {
             bool has_charges = false;
             for (int i = 0; i < interface->scene->pulse_count; i++) has_charges = has_charges || interface->scene->pulses[i].is_charge;
+            bool has_potential = has_charges; // also with the charge that waves move
+            for (int i = 0; i < interface->scene->shape_count; i++) has_potential = has_potential || interface->scene->shapes[i].conductivity > 0.0;
             if (has_charges && settings->view_mode == VIEW_MODE_2D) {
                 ImGui::Checkbox("Charges", &interface->charges_are_shown);
                 ImGui::SetItemTooltip("A dot where each one is: the positive ones red, and the negative ones blue and smaller");
             }
             ImGui::Checkbox("Electric field lines", &settings->field_lines_enabled);
             ImGui::SetItemTooltip("The ones of this moment. They are closer where the field is stronger,\nand only start and end in charges and conductors");
-            ImGui::BeginDisabled(!has_charges);
+            ImGui::BeginDisabled(!has_potential);
             ImGui::Checkbox("Equipotential lines", &settings->equipotentials_enabled);
             ImGui::SetItemTooltip("Of the electric potential of the charges, without the field of the waves");
             ImGui::EndDisabled();
-            if (settings->field_lines_enabled || (settings->equipotentials_enabled && has_charges)) {
+            if (settings->field_lines_enabled || (settings->equipotentials_enabled && has_potential)) {
                 const double min_lines = 1.0, max_lines = 64.0;
                 if (resetButton("Line density", interface->lines_per_charge == DEFAULT_LINES_PER_CHARGE)) interface->lines_per_charge = DEFAULT_LINES_PER_CHARGE;
                 ImGui::SliderScalar("Line density", ImGuiDataType_Double, &interface->lines_per_charge, &min_lines, &max_lines, "%.0f", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
                 ImGui::SetItemTooltip("Lines that come out of the strongest charge. There can be more for the others\nto have a whole number, and less if there are many charges");
                 if (interface->line_notice) ImGui::TextDisabled("%s", interface->line_notice);
             }
-            if (interface->quantity == QUANTITY_POTENTIAL && !has_charges) ImGui::TextDisabled("Without charges there is no potential");
+            if (interface->quantity == QUANTITY_POTENTIAL && !has_potential) ImGui::TextDisabled("Without charges there is no potential");
         }
         if (interface->has_flows || interface->quantity == QUANTITY_AVERAGE_AMPLITUDE || interface->quantity == QUANTITY_AVERAGE_ENERGY) {
             double min_time = 0.05, max_time = 20.0;
@@ -1991,6 +2018,16 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 double core = scene->collision_core == 0.0 ? 1.0 : scene->collision_core;
                 if (numberSlider("Collision core", &core, MIN_COLLISION_CORE, 1.0, MIN_COLLISION_CORE, 1.0, "x %.3g", ImGuiSliderFlags_Logarithmic, 1.0)) scene->collision_core = core == 1.0 ? 0.0 : core;
                 ImGui::SetItemTooltip("The dynamic charges are wide and collide softly. With less than 1 they attract and repel each other\nas if their radius was this part of it, and the collisions are harder. Their waves don't change.\nClose to the speed of light the force between them is not exact");
+            }
+        }
+
+        {
+            bool has_conductors = false, has_charges = false, starts_unscreened = scene->conductors_start_unscreened != 0;
+            for (int i = 0; i < scene->shape_count; i++) has_conductors = has_conductors || scene->shapes[i].conductivity > 0.0;
+            for (int i = 0; i < scene->pulse_count; i++) has_charges = has_charges || scene->pulses[i].is_charge;
+            if (has_conductors && has_charges) {
+                if (ImGui::Checkbox("Conductors start without charge", &starts_unscreened)) scene->conductors_start_unscreened = starts_unscreened;
+                ImGui::SetItemTooltip("The field of the charges is inside of the lenses that conduct at the start, and their own charge begins to move then.\nWithout it, it is already in the surface and nothing moves until the charges do");
             }
         }
 
@@ -3296,7 +3333,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                         }
                         if (is_selected) draw_list->AddPolyline(points, segment_count + 1, is_group || j == interface->selected_curve ? selected_color : white, 8.0f);
                         else if (is_hovered) draw_list->AddPolyline(points, segment_count + 1, IM_COL32(40, 120, 235, 130), 8.0f);
-                        draw_list->AddPolyline(points, segment_count + 1, shape->type == SHAPE_LENS ? LENS_COLOR : boundaryColor(curve->boundary_condition), 3.5f);
+                        draw_list->AddPolyline(points, segment_count + 1, shape->type == SHAPE_LENS ? lensColor(shape) : boundaryColor(curve->boundary_condition), 3.5f);
                     }
                 }
                 drawn_count += repeaterPlaceCount(&shape->repeater);
@@ -3944,18 +3981,22 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
 
             interface->energies_are_shown = ImGui::CollapsingHeader("Energy", ImGuiTreeNodeFlags_DefaultOpen);
             if (interface->energies_are_shown) {
-                static const char* const ENERGY_NAMES[ENERGY_COUNT] = {"Kinetic", "Electric", "Magnetic", "Total"};
-                const ImU32 colors[ENERGY_COUNT] = {PROBE_COLORS[0], PROBE_COLORS[3], PROBE_COLORS[2], white};
+                static const char* const ENERGY_NAMES[ENERGY_COUNT] = {"Kinetic", "Electric", "Magnetic", "Heat", "Total"};
+                const ImU32 colors[ENERGY_COUNT] = {PROBE_COLORS[0], PROBE_COLORS[3], PROBE_COLORS[2], PROBE_COLORS[1], white};
                 PlotLine lines[ENERGY_COUNT];
+                int line_count = 0;
                 for (int i = 0; i < ENERGY_COUNT; i++) {
+                    if (i == ENERGY_HEAT && !interface->simulation->has_conductors) continue;
                     float* changes = values + i * MAX_STATISTICS_SAMPLES;
                     for (int j = 0; j < sample_count; j++) changes[j] = statistics->energy_samples[i][(first_sample + j) % MAX_STATISTICS_SAMPLES];
-                    lines[i] = {times + first, changes + first, sample_count - first, colors[i], false, ENERGY_NAMES[i]};
+                    lines[line_count++] = {times + first, changes + first, sample_count - first, colors[i], false, ENERGY_NAMES[i]};
                 }
-                drawPlot("time", "energy change", lines, ENERGY_COUNT, first_time, first_time + interface->shown_statistics_time, true);
+                drawPlot("time", "energy change", lines, line_count, first_time, first_time + interface->shown_statistics_time, true);
                 ImGui::SetItemTooltip("How much each one has changed since it is measured. All the charges count, and everything that there is in the fields.\nThe total only changes with waves or charges that enter or leave, damping and other sources");
+                int shown_count = 0;
                 for (int i = 0; i < ENERGY_COUNT && statistics->has_energies; i++) {
-                    if (i % 2) ImGui::SameLine(190.0f);
+                    if (i == ENERGY_HEAT && !interface->simulation->has_conductors) continue;
+                    if (shown_count++ % 2) ImGui::SameLine(190.0f);
                     ImGui::TextColored(ImColor(colors[i]), "%s %.4g", ENERGY_NAMES[i], statistics->energies[i]);
                 }
             }

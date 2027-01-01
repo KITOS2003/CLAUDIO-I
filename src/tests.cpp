@@ -785,6 +785,33 @@ int main() {
             else check(!increases && changes[1] < 0.0, "the energy increases in a conductor");
         }
 
+        // A constant current through two conductors, one after the other: E is the current divided by each conductivity, and the charge between them is the jump of D
+        {
+            arena.used = conductors_start;
+            scratch.used = 0;
+            emptyScene(scene, {BOUNDARY_PERIODIC});
+            scene->edge_conditions[EDGE_BOTTOM] = sceneAddBoundaryCondition(scene, {BOUNDARY_DIRICHLET, -1.0, 0.0, 0.0, 0.0, "low"});
+            scene->edge_conditions[EDGE_TOP] = sceneAddBoundaryCondition(scene, {BOUNDARY_DIRICHLET, 1.0, 0.0, 0.0, 0.0, "high"});
+            const double conductivities[2] = {2.0, 6.0}, permittivities[2] = {1.0, 5.0};
+            const int n = 64;
+            sceneAddRectangle(scene, SHAPE_LENS, scene->edge_conditions[EDGE_TOP], {{0.0, 0.0}, 3.0, 3.0, 0.0});
+            sceneAddRectangle(scene, SHAPE_LENS, scene->edge_conditions[EDGE_TOP], {{0.01, 0.0}, 1.0, 3.0, 0.0});
+            for (int i = 0; i < 2; i++) scene->shapes[i].wave_speed = 1.0 / sqrt(permittivities[i]), scene->shapes[i].slope_ratio = permittivities[i], scene->shapes[i].conductivity = conductivities[i];
+            if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+            while (simulation->time < 60.0) simulationAdvance(simulation, pool, core_count, simulation->time_step, 1000, 0.0);
+            simulationElectricField(simulation, pool, core_count, strengths, n);
+            Real* charges = memoryArenaPushArray<Real>(&arena, (size_t)n * n);
+            simulationConductorCharges(simulation, pool, core_count, nullptr, 0, n, charges);
+            // H goes from -1 to 1 in 2
+            const int middle = n / 2 * n;
+            const double inside = fabs((double)strengths[2 * (middle + n / 2)]), outside = fabs((double)strengths[2 * (middle + 2)]), exact_charge = permittivities[1] / conductivities[1] - permittivities[0] / conductivities[0];
+            double charge = 0.0;
+            for (int column = n / 2; column < n; column++) charge += (double)charges[middle + column] / simulation->cell_size;
+            printf("a current through two conductors: E of %.4f and %.4f, exact %.4f and %.4f. The charge between them is %.4f, exact %.4f\n", outside, inside, 1.0 / conductivities[0], 1.0 / conductivities[1], charge, -exact_charge * (strengths[2 * middle] < 0.0f ? -1.0 : 1.0));
+            check(fabs(outside * conductivities[0] - 1.0) < 2e-3 && fabs(inside * conductivities[1] - 1.0) < 2e-3, "a constant current is not right");
+            check(fabs(fabs(charge / exact_charge) - 1.0) < 5e-3, "the charge between two conductors is not right");
+        }
+
         // With any shapes, conductivities and resolutions nothing grows
         {
             uint32_t random = 12345;
@@ -3557,6 +3584,100 @@ int main() {
                 if (i == 1) printf("potential %s: errors %.1e %.1e, %d iterations\n", test == 0 ? "of a charge" : test == 1 ? "next to a conductor" : test == 2 ? "next to a wall with a fixed value" : "in a box that conducts", errors[0], errors[1], iteration_count);
             }
             check(errors[1] < (DEBUG_BUILD ? 0.03 : 0.02), "the potential is not the exact one");
+        }
+        arena.used = arena_start;
+        scratch.used = 0;
+    }
+
+    // The potential, the lines and the heat of the lenses that conduct
+    {
+        arena.used = arena_start;
+        scratch.used = 0;
+        Potential* potential = memoryArenaPushArray<Potential>(&arena, 1);
+        potentialInitialize(potential, &arena);
+        ElectricLines* lines = memoryArenaPushArray<ElectricLines>(&arena, 1);
+        electricLinesInitialize(lines, &arena, max_cells, max_cells, MAX_THREADS);
+        uint16_t* phases[2];
+        for (uint16_t*& values : phases) values = memoryArenaPushArray<uint16_t>(&arena, 2 * (size_t)max_cells * max_cells + MAX_LINE_TILES * MAX_LINE_TILES * sizeof(LineTile) / sizeof(uint16_t));
+        float* field = memoryArenaPushArray<float>(&arena, 2 * (size_t)max_cells * max_cells);
+        const size_t start = arena.used;
+        // With edges that conduct, because the absorbing ones don't know the charge of what is inside. At the start with the charge in place, at the start without it, and some time later. At rest E is the slope of the potential, and the lines go along E
+        for (int test = 0; test < 3; test++) {
+            const int n = max_cells;
+            arena.used = start;
+            scratch.used = 0;
+            emptyScene(scene, {BOUNDARY_NEUMANN});
+            const int wall = sceneAddBoundaryCondition(scene, {BOUNDARY_NEUMANN, 0.0, 0.0, 0.0, 0.0, "wall"});
+            sceneAddCircle(scene, SHAPE_LENS, wall, {-0.1, 0.03}, 0.3);
+            scene->shapes[0].slope_ratio = 3.0;
+            scene->shapes[0].conductivity = 2.0;
+            sceneAddCharge(scene, {0.4, 0.1}, 0.06, 1.0, {});
+            scene->conductors_start_unscreened = test > 0;
+            if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+            while (test == 2 && simulation->time < 40.0) simulationAdvance(simulation, pool, core_count, simulation->time_step, 1000, 0.0);
+            potentialStart(potential, &scratch, pool, core_count, simulation, scene);
+            potentialUpdate(potential, pool, core_count, simulation);
+            electricLinesStart(lines, &scratch, simulation);
+            for (int i = 0; i < 2; i++) {
+                electricLinesUpdate(lines, pool, i == 0 ? core_count : 3, simulation, n);
+                electricLinesWritePhases(lines, pool, i == 0 ? core_count : 3, simulation, 0.1, phases[i], n);
+            }
+            simulationElectricField(simulation, pool, core_count, field, n);
+            const double size = simulation->cell_size;
+            double square_sums[2] = {}, exact_sums[2] = {}, line_errors[2] = {}, line_sums[2] = {}, lowest = INFINITY, highest = -INFINITY, max_change = 0.0;
+            for (int row = 2; row < n - 2; row++) {
+                for (int column = 2; column < n - 2; column++) {
+                    const double x = -1.0 + (column + 0.5) * size, y = -1.0 + (row + 0.5) * size, distance = hypot(x + 0.1, y - 0.03);
+                    const int cell = row * n + column, side = distance < 0.3;
+                    if (side) lowest = fmin(lowest, potentialAt(potential, x, y)), highest = fmax(highest, potentialAt(potential, x, y));
+                    const double change = (phases[0][2 * cell] - phases[1][2 * cell]) / 65535.0;
+                    max_change = fmax(max_change, fabs(change - round(change)));
+                    if (fabs(distance - 0.3) < 3.0 * size) continue;
+                    const Vector2 own = {field[2 * cell], field[2 * cell + 1]};
+                    const double slope_x = (potentialAt(potential, x - size, y) - potentialAt(potential, x + size, y)) / (2.0 * size), slope_y = (potentialAt(potential, x, y - size) - potentialAt(potential, x, y + size)) / (2.0 * size);
+                    square_sums[side] += pow(own.x - slope_x, 2.0) + pow(own.y - slope_y, 2.0);
+                    exact_sums[side] += own.x * own.x + own.y * own.y;
+                    // Inside of a charge the lines are of a point
+                    if (hypot(x - 0.4, y - 0.1) < 0.2 || phases[0][2 * cell] == INVALID_PHASE || phases[0][2 * cell + 2] == INVALID_PHASE || phases[0][2 * (cell + n)] == INVALID_PHASE) continue;
+                    double turn_x = (phases[0][2 * cell + 2] - phases[0][2 * cell]) / 65535.0, turn_y = (phases[0][2 * (cell + n)] - phases[0][2 * cell]) / 65535.0;
+                    turn_x = 0.1 * (turn_x - round(turn_x)) / size, turn_y = 0.1 * (turn_y - round(turn_y)) / size;
+                    // The stream function is D turned. At the middles of the faces
+                    const double permittivity = side ? 3.0 : 1.0, exact_x = -0.5 * permittivity * (own.y + field[2 * cell + 3]), exact_y = 0.5 * permittivity * (own.x + field[2 * (cell + n)]);
+                    line_errors[side] += pow(turn_x - exact_x, 2.0) + pow(turn_y - exact_y, 2.0);
+                    line_sums[side] += exact_x * exact_x + exact_y * exact_y;
+                }
+            }
+            const double errors[2] = {sqrt(square_sums[0] / exact_sums[0]), sqrt(square_sums[1] / exact_sums[0])}, lines_errors[2] = {sqrt(line_errors[0] / line_sums[0]), sqrt(line_errors[1] / line_sums[0])};
+            printf("conductor %s: E against the potential %.1e, and %.1e inside, where it changes %.3f. Against the lines %.1e and %.1e, %.1e with other threads\n", test == 0 ? "with its charge in place" : test == 1 ? "without charge" : "that had none, after some time",
+                errors[0], errors[1], highest - lowest, lines_errors[0], lines_errors[1], max_change);
+            check(errors[0] < 0.02 && errors[1] < 0.02 && (test == 1 || highest - lowest < 0.01), "the potential of a conductor is not right");
+            check(lines_errors[0] < 0.05 && lines_errors[1] < 0.05 && max_change < 2e-3, "the field lines of a conductor are not right");
+        }
+        // The heat is what the fields lose
+        {
+            arena.used = start;
+            scratch.used = 0;
+            emptyScene(scene, {BOUNDARY_PERIODIC});
+            const int wall = sceneAddBoundaryCondition(scene, {BOUNDARY_NEUMANN, 0.0, 0.0, 0.0, 0.0, "wall"});
+            sceneAddCircle(scene, SHAPE_LENS, wall, {-0.1, 0.03}, 0.3);
+            sceneAddRectangle(scene, SHAPE_LENS, wall, {{0.9, 0.3}, 0.5, 0.3, 20.0}); // through the edge
+            for (int i = 0; i < 2; i++) scene->shapes[i].slope_ratio = 2.0, scene->shapes[i].conductivity = i == 0 ? 3.0 : 20.0;
+            sceneAddPulse(scene, {0.3, -0.4}, 0.1, 1.0);
+            if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, max_cells / 2, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+            double heat = 0.0, first = 0.0, total = 0.0, power = 0.0;
+            for (int step = 0; step <= 400; step++) {
+                if (step > 0) simulationAdvance(simulation, pool, core_count, simulation->time_step, 1, INFINITY);
+                const double previous = power;
+                power = simulationHeatPower(simulation, pool, core_count);
+                check(power == simulationHeatPower(simulation, pool, 3), "the heat depends on the number of threads");
+                if (step > 0) heat += 0.5 * simulation->time_step * (previous + power);
+                double electric, magnetic;
+                simulationFieldEnergy(simulation, pool, core_count, &electric, &magnetic);
+                total = electric + magnetic;
+                if (step == 0) first = total;
+            }
+            printf("the fields lose %.5f of their energy of %.5f, and the heat is %.5f\n", first - total, first, heat);
+            check(first - total > 0.2 * first && fabs(heat / (first - total) - 1.0) < (DEBUG_BUILD ? 0.04 : 0.015), "the heat is not what the fields lose");
         }
         arena.used = arena_start;
         scratch.used = 0;

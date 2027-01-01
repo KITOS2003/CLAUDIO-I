@@ -1,0 +1,17 @@
+# A charge next to a conductor that has no charge in its surface yet. The field goes through it at the start, and moves the charge inside until it is
+# all in the surface and the field inside is 0. Show the electric field lines and the potential to see it.
+# It is slow because it conducts little: it takes some times permittivity / conductivity.
+wave_speed 1
+damping 0
+unscreened
+
+boundary absorbing absorbing
+
+edges absorbing absorbing absorbing absorbing
+
+charge 0.55 0 0.05 1
+
+shape lens circle
+    speed 1
+    conductivity 2
+    ellipse absorbing -0.1 0 0.35 0.35 0

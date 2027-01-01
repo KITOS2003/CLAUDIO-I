@@ -27,6 +27,8 @@ static inline int lineTilesPerSide(int vertices_per_side) {
 // The stream function is the sum of the slopes along any path that doesn't go through solids. Around a charge it doesn't come back to the same value, but
 // the difference is the charge: if that is a whole number of lines they are the same with any path. Inside of a charge, that is not a point, the
 // path matters. So what is shown there is the field that it would have with all of it in its center, where its lines end.
+//
+// The lines also start and end in the surface of the lenses that conduct, and each of them has a stream function of its own.
 struct ElectricLines {
     bool is_valid; // false if the solids divide the grid in too many parts
     int cells_per_side;

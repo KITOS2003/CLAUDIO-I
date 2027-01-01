@@ -1,0 +1,41 @@
+# Plane waves from the left edge reach four lenses that conduct, each one 5 times more than the one below. The more they conduct
+# the less the waves get into them, and the more they reflect.
+wave_speed 1
+damping 0
+
+boundary absorbing   absorbing
+boundary oscillating dirichlet 0 0.4 30 0
+
+edges oscillating absorbing absorbing absorbing
+
+shape lens rectangle
+    speed 1
+    conductivity 2
+    line absorbing 0.1 -0.95 0.9 -0.95
+    line absorbing 0.9 -0.95 0.9 -0.55
+    line absorbing 0.9 -0.55 0.1 -0.55
+    line absorbing 0.1 -0.55 0.1 -0.95
+
+shape lens rectangle
+    speed 1
+    conductivity 10
+    line absorbing 0.1 -0.45 0.9 -0.45
+    line absorbing 0.9 -0.45 0.9 -0.05
+    line absorbing 0.9 -0.05 0.1 -0.05
+    line absorbing 0.1 -0.05 0.1 -0.45
+
+shape lens rectangle
+    speed 1
+    conductivity 50
+    line absorbing 0.1 0.05 0.9 0.05
+    line absorbing 0.9 0.05 0.9 0.45
+    line absorbing 0.9 0.45 0.1 0.45
+    line absorbing 0.1 0.45 0.1 0.05
+
+shape lens rectangle
+    speed 1
+    conductivity 250
+    line absorbing 0.1 0.55 0.9 0.55
+    line absorbing 0.9 0.55 0.9 0.95
+    line absorbing 0.9 0.95 0.1 0.95
+    line absorbing 0.1 0.95 0.1 0.55

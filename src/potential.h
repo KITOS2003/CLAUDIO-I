@@ -9,10 +9,11 @@
 
 // The electric potential of the charges where they are now, without the time that their field takes to arrive (Coulomb gauge):
 //     div(permittivity * grad(potential)) = -density of charge
+// It also has the charge of the lenses that conduct, as it is now: until it has moved to where it cancels the field inside, they are not at a single potential.
 // With charges at rest E = -grad(potential). With waves the rest of E is not the slope of anything, and waves alone have no potential.
 //
-// Conductors are at the same potential everywhere and keep the charge that enters them, and nothing crosses a wall with a fixed field. An edge that conducts
-// is at 0. Out of the absorbing ones there is empty space, but what the charges induce in glass and conductors is not seen there.
+// Obstacles are perfect conductors. They are at the same potential everywhere and keep the charge that enters them, and nothing crosses a wall with a fixed field. An edge that conducts
+// is at 0. Out of the absorbing ones there is empty space, but what the charges induce in glass and obstacles is not seen there.
 //
 // It is in the corners of a grid that can have less cells than the simulation, and the last solution is the start of the next one.
 
@@ -30,6 +31,9 @@ struct Potential {
     double* edge_values[4];
     double* row_sums;
     float* values; // the result, side + 1 corners in each direction
+    Real* conductor_charges; // around each corner, see simulationConductorCharges
+    struct ChargeBlock* blocks; // the same ones seen from the edges
+    int block_count;
     StillCharge* charges; // in the distance between corners, from the first one
     int iteration_count; // of the last time
 };

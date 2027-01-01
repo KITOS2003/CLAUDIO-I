@@ -379,7 +379,8 @@ int main(int argument_count, char** arguments) {
         const bool needs_correction = interface->is_paused && simulation->uncorrected_charge_count > 0;
         if (status->is_valid && (outdated_frame_count > 0 || needs_correction) && !gpu->has_started) {
             const bool has_vectors = interface->settings.view_mode == VIEW_MODE_2D && !interface->is_editing && (interface->flow_arrows_enabled || interface->field_arrows_enabled || interface->has_profile);
-            if (has_vectors || has_energies || interface->settings.field_lines_enabled || interface->quantity == QUANTITY_ENERGY || interface->quantity == QUANTITY_AVERAGE_ENERGY || interface->quantity == QUANTITY_ENERGY_FLOW || interface->quantity == QUANTITY_ELECTRIC_FIELD) {
+            if (has_vectors || has_energies || interface->settings.field_lines_enabled || interface->quantity == QUANTITY_ENERGY || interface->quantity == QUANTITY_AVERAGE_ENERGY || interface->quantity == QUANTITY_ENERGY_FLOW || interface->quantity == QUANTITY_ELECTRIC_FIELD
+                || (simulation->has_conductors && (interface->settings.equipotentials_enabled || interface->quantity == QUANTITY_POTENTIAL))) {
                 simulationUpdateStaticField(simulation, pool, interface->thread_count, interface->is_paused);
                 if (needs_correction) outdated_frame_count = MAX_FRAMES_IN_FLIGHT;
             }

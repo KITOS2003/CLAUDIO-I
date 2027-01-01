@@ -63,6 +63,7 @@ void electricLinesStart(ElectricLines* lines, MemoryArena* scratch, const Simula
     float *left = memoryArenaPushArrayUncleared<float>(scratch, (size_t)n * n), *bottom = memoryArenaPushArrayUncleared<float>(scratch, (size_t)n * n);
     simulationFaceFluxes(simulation, left, bottom);
     int* cell_sections = memoryArenaPushArrayUncleared<int>(scratch, (size_t)n * n); // -1 in the solid
+    const uint8_t* conductors = simulation->conductor_cells;
     lines->is_valid = true;
     // First how many there are in each column, and then their places
     int* next_sections = memoryArenaPushArray<int>(scratch, n + 1);
@@ -73,7 +74,7 @@ void electricLinesStart(ElectricLines* lines, MemoryArena* scratch, const Simula
             for (int column = 0; column < n; column++) {
                 row_sections[column] = -1;
                 if (!has_fluid[column]) continue;
-                if (row > 0 && bottom[(size_t)row * n + column] > 0.0f && has_fluid[column - simulation->stride]) {
+                if (row > 0 && bottom[(size_t)row * n + column] > 0.0f && has_fluid[column - simulation->stride] && (!conductors || conductors[(size_t)row * n + column] == conductors[(size_t)(row - 1) * n + column])) {
                     row_sections[column] = row_sections[column - n];
                     continue;
                 }
@@ -107,7 +108,7 @@ void electricLinesStart(ElectricLines* lines, MemoryArena* scratch, const Simula
             const float *row_left = left + (size_t)row * n, *next_row_left = row_left + n;
             for (int column = 1; column < n; column++) {
                 const int before = row_sections[column - 1], after = row_sections[column];
-                if (before < 0 || after < 0 || row_left[column] <= 0.0f) continue;
+                if (before < 0 || after < 0 || row_left[column] <= 0.0f || (conductors && conductors[(size_t)row * n + column - 1] != conductors[(size_t)row * n + column])) continue;
                 const int length = ++lengths[column];
                 if (row + 1 < n && next_row_left[column] > 0.0f && next_row_sections[column - 1] == before && next_row_sections[column] == after) continue;
                 lengths[column] = 0;
@@ -312,13 +313,15 @@ void electricLinesUpdate(ElectricLines* lines, ThreadPool* pool, int thread_coun
             sum += own;
         }
     }
-    // At any point without charges the stream function changes like the integral of the magnetic field
+    // At any point without charges the stream function changes like the integral of the magnetic field, and where there are currents it also decays
     const double duration = simulation->time - lines->time;
     lines->time = simulation->time;
     for (int column = 0; column < n; column++) {
         for (int i = lines->column_first_section[column]; i < lines->column_first_section[column + 1]; i++) {
             LineSection* section = &lines->sections[i];
-            if (section->is_root) section->offset += duration * (double)simulationWave(simulation)[simulationCell(simulation, column, section->first_row)];
+            if (!section->is_root) continue;
+            const double exponent = simulation->has_conductors ? duration * simulation->conductor_rates[simulation->conductor_cells[(size_t)section->first_row * n + column]] : 0.0;
+            section->offset = exp(-exponent) * section->offset + (exponent > 1e-9 ? -expm1(-exponent) / exponent : 1.0) * duration * (double)simulationWave(simulation)[simulationCell(simulation, column, section->first_row)];
         }
     }
     for (int i = 0; i < lines->link_count; i++) {
@@ -402,7 +405,16 @@ static void writeLinePhasesTask(ThreadPool*, int thread_index, int thread_count,
         for (int i = 0; i < vertices_per_side; i++) {
             const int column = linePhaseCell(i, cells_per_vertex), end = lines->column_first_section[column + 1];
             while (current[i] + 1 < end && lines->sections[current[i] + 1].first_row <= cell_row) current[i]++;
-            phases[2 * i] = has_fluid[column] ? linePhase((double)sums[i] + column_sums[column] + lines->sections[current[i]].offset, lines_per_unit) : INVALID_PHASE;
+            const uint8_t* conductors = simulation->conductor_cells;
+            // Conductors start at 0 without any field inside, and that can't be a line
+            const double shift = conductors && conductors[(size_t)cell_row * n + column] != 0 ? 0.5 * task->spacing : 0.0;
+            phases[2 * i] = has_fluid[column] ? linePhase((double)sums[i] + column_sums[column] + lines->sections[current[i]].offset + shift, lines_per_unit) : INVALID_PHASE;
+            // At the surface of a conductor the last vertices inside separate the values of both sides
+            if (!conductors || conductors[(size_t)cell_row * n + column] == 0) continue;
+            for (int j = 0; j < 9; j++) {
+                const int x = column + (j % 3 - 1) * cells_per_vertex, y = cell_row + (j / 3 - 1) * cells_per_vertex;
+                if (x >= 0 && x < n && y >= 0 && y < n && conductors[(size_t)y * n + x] != conductors[(size_t)cell_row * n + column]) phases[2 * i] = INVALID_PHASE;
+            }
         }
     }
 }

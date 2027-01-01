@@ -52,6 +52,7 @@ struct IrregularCell {
     Real diagonal;                   // sum of all fluxes that leave the cell
     Real damping;
     Real wall_coefficient;           // the part of diagonal that goes to walls with a fixed value
+    Real wall_rate, wall_slope;      // in a lens that conducts, how fast what those walls push decays, and what it was in the last step
     bool has_squares; // it also gets the forces of some ConductingSquare
     Real wall_push; // acceleration for each unit of time since wall_time, only next to a moving Dirichlet boundary
 };
@@ -319,6 +320,8 @@ struct Simulation {
     ConductingRun* conducting_runs[2]; // of the left and of the lower faces, like the slopes
     ConductingRunStep* conducting_run_steps[CONDUCTOR_DURATION_COUNT][2];
     int* row_first_conducting_run[2];
+    uint8_t* conductor_cells; // of the domain: 0 if the center doesn't conduct, and for the rest different numbers in lenses that are not equal
+    double conductor_rates[MAX_SHAPES + 1];
     ConductingSquare* squares;
     SquareForces* square_forces;
     SquareStep* square_steps[CONDUCTOR_DURATION_COUNT];
@@ -441,6 +444,8 @@ double simulationCoreEnergy(const Simulation* simulation, ThreadPool* pool, int 
 // Energy of the fields in the domain at this moment, in the units of the one of the charges. The electric one has the field of each charge alone, that
 // is there although nothing pushes it
 void simulationFieldEnergy(const Simulation* simulation, ThreadPool* pool, int thread_count, double* electric, double* magnetic);
+// Energy per unit of time that the currents of the lenses that conduct turn into heat, at this moment
+double simulationHeatPower(const Simulation* simulation, ThreadPool* pool, int thread_count);
 // Electric field of every vertex at this moment, with its x and y components together. It is 0 in what the solid covers
 void simulationElectricField(const Simulation* simulation, ThreadPool* pool, int thread_count, float* electric_field, int vertices_per_side);
 // Energy flow of every vertex, with its x and y components together. The current one is added to
@@ -465,6 +470,9 @@ int simulationShownCharges(const Simulation* simulation, StillCharge* charges);
 // How open the left and the lower face of each cell of the domain are, by the stiffness: 1 outside of the lenses, and 0 next to solids. Where the
 // slope jumps, the diagonal fluxes are shared out between the faces
 void simulationFaceFluxes(const Simulation* simulation, float* left, float* bottom);
+// The charge of the lenses that conduct at the instant of the wave, almost all of it in their surface, without the one of the charges of simulationShownCharges, that are
+// charges. Each value is what there is closest to a corner of a grid with some side, from the lower left corner of the domain and without the last ones
+void simulationConductorCharges(const Simulation* simulation, ThreadPool* pool, int thread_count, const StillCharge* charges, int charge_count, int side, Real* result);
 
 // Fluxes between the cells of the domain, relative to the ones of a face outside of the lenses. Each level joins four cells of the
 // previous one. All the arrays have one more cell in each side
