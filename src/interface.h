@@ -136,6 +136,7 @@ struct Interface {
     const float* electric_field; // see simulationElectricField
     bool has_electric_field;     // like has_flows
     bool field_arrows_enabled;   // never together with the ones of the flow
+    bool charges_are_shown;      // in the simulation. The editor always does
     bool orbit_enabled;
     Quantity quantity; // what is shown
     double averaging_time; // simulated time that the averages remember

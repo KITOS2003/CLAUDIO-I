@@ -241,12 +241,11 @@ static Placement currentPlacement(const Interface* interface, int shape_index) {
     return placement;
 }
 
-static void drawCharge(ImDrawList* draw_list, ImVec2 position, double charge, ImU32 color) {
-    const ImU32 white = IM_COL32(255, 255, 255, 255);
-    draw_list->AddCircleFilled(position, 7.0f, white);
-    draw_list->AddCircleFilled(position, 6.0f, color);
-    draw_list->AddLine(ImVec2(position.x - 3.5f, position.y), ImVec2(position.x + 3.5f, position.y), white, 1.5f);
-    if (charge >= 0.0) draw_list->AddLine(ImVec2(position.x, position.y - 3.5f), ImVec2(position.x, position.y + 3.5f), white, 1.5f);
+// Red if it is positive and blue if not. With the border they can be seen over fields of the same color
+static void drawCharge(ImDrawList* draw_list, ImVec2 position, double charge) {
+    const float radius = charge >= 0.0 ? 3.5f : 2.5f;
+    draw_list->AddCircleFilled(position, radius + 1.0f, IM_COL32(255, 255, 255, 255));
+    draw_list->AddCircleFilled(position, radius, charge >= 0.0 ? IM_COL32(215, 30, 35, 255) : IM_COL32(25, 85, 215, 255));
 }
 
 static void drawLenses(ImDrawList* draw_list, MemoryArena* scratch, const Interface* interface, const Matrix4* view_projection, ImVec2 view_position, ImVec2 view_size, bool has_outline) {
@@ -383,7 +382,7 @@ static void drawPreview(ImDrawList* draw_list, MemoryArena* scratch, const Scene
                 draw_list->AddLine(position, tip, source, 2.0f);
                 draw_list->AddTriangleFilled(ImVec2(tip.x + 5.0f * x, tip.y + 5.0f * y), ImVec2(tip.x - 5.0f * x - 4.0f * y, tip.y - 5.0f * y + 4.0f * x), ImVec2(tip.x - 5.0f * x + 4.0f * y, tip.y - 5.0f * y - 4.0f * x), source);
             }
-            if (pulse && pulse->is_charge) drawCharge(draw_list, position, pulse->height, IM_COL32(20, 22, 28, 255));
+            if (pulse && pulse->is_charge) drawCharge(draw_list, position, pulse->height);
             else if (pulse && !is_beam) draw_list->AddCircleFilled(position, fmaxf((float)pulse->radius * scale, 2.0f), source);
         }
     }
@@ -857,7 +856,7 @@ void interfaceInitialize(Interface* interface, MemoryArena* arena, GLFWwindow* w
     interface->preview = memoryArenaPushArray<Scene>(arena, 1);
     interface->settings.top_down_view = {0.0f, 0.0f, 1.0f};
     interface->settings.camera = cameraOrbitAtTime(0.0);
-    interface->guides_enabled = interface->alignment_turns = interface->shape_drag_enabled = true;
+    interface->guides_enabled = interface->alignment_turns = interface->shape_drag_enabled = interface->charges_are_shown = true;
     startEmptyScene(interface);
 
     ImGui::SetAllocatorFunctions([](size_t size, void* allocator) { return blockAllocate((BlockAllocator*)allocator, size); },
@@ -1261,6 +1260,12 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             ImGui::SetItemTooltip("Where the energy goes, on average, over what is shown.\nTheir length grows like the amplitude of the waves that carry it");
             if (ImGui::Checkbox("Electric field arrows", &interface->field_arrows_enabled)) interface->flow_arrows_enabled = false;
             ImGui::SetItemTooltip("The one of this moment, over what is shown. Four times stronger is twice as long");
+            bool has_charges = false;
+            for (int i = 0; i < interface->scene->pulse_count; i++) has_charges = has_charges || interface->scene->pulses[i].is_charge;
+            if (has_charges) {
+                ImGui::Checkbox("Charges", &interface->charges_are_shown);
+                ImGui::SetItemTooltip("A dot where each one is: the positive ones red, and the negative ones blue and smaller");
+            }
         }
         if (interface->has_flows || interface->quantity == QUANTITY_AVERAGE_AMPLITUDE || interface->quantity == QUANTITY_AVERAGE_ENERGY) {
             double min_time = 0.05, max_time = 20.0;
@@ -3022,7 +3027,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         const Matrix4 view_projection = topDownViewProjection(top_down_view, view_size.x, view_size.y);
         drawLenses(draw_list, scratch, interface, &view_projection, view_position, view_size, !interface->is_editing);
         // In the simulation, where the charges are now
-        for (int i = 0; i < scene->pulse_count && !interface->is_editing && interface->status.is_valid; i++) {
+        for (int i = 0; i < scene->pulse_count && interface->charges_are_shown && !interface->is_editing && interface->status.is_valid; i++) {
             const Pulse* pulse = &scene->pulses[i];
             const Placement placement = motionPlacement(&pulse->motion, scenePulseCenter(pulse), interface->status.time);
             draw_list->PushClipRect(view_position, ImVec2(view_position.x + view_size.x, view_position.y + view_size.y), true);
@@ -3036,7 +3041,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 if (interface->simulation->is_periodic[0]) point.x -= 2.0 * floor(0.5 * (point.x + 1.0));
                 if (interface->simulation->is_periodic[1]) point.y -= 2.0 * floor(0.5 * (point.y + 1.0));
                 if (fabs(point.x) > 1.0 || fabs(point.y) > 1.0) continue;
-                drawCharge(draw_list, ImVec2(origin.x + (float)point.x * pixels_per_unit, origin.y - (float)point.y * pixels_per_unit), pulse->height, IM_COL32(20, 22, 28, 255));
+                drawCharge(draw_list, ImVec2(origin.x + (float)point.x * pixels_per_unit, origin.y - (float)point.y * pixels_per_unit), pulse->height);
             }
             draw_list->PopClipRect();
         }
@@ -3164,7 +3169,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                     } else {
                         draw_list->AddCircle(position, (float)pulse->radius * pixels_per_unit, color, 0, thickness);
                     }
-                    if (pulse->is_charge) drawCharge(draw_list, position, pulse->height, is_selected ? selected_color : black);
+                    if (pulse->is_charge) drawCharge(draw_list, position, pulse->height);
                     else draw_list->AddCircleFilled(position, 4.0f, is_selected ? selected_color : black);
                 }
             }

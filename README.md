@@ -6,6 +6,7 @@ run into: obstacles, mirrors, lenses, gratings, cavities, crystals.
 ![Waves around obstacles, in 3D](images/simulation.png)
 ![A lens in the scene editor](images/editor.png)
 ![Cherenkov radiation of a charge that is faster than light in glass](images/cherenkov.png)
+![Two streams of 3600 electrons and positrons, close to the speed of light, that separate in filaments](images/filaments.png)
 
 - Maxwell's equations, with the magnetic field out of the plane and the electric field in it, are solved with a leapfrog and the cut cell method, so curved
   boundaries are followed exactly instead of as a staircase of cells. It is second order accurate
@@ -14,13 +15,14 @@ run into: obstacles, mirrors, lenses, gratings, cavities, crystals.
 - Obstacles and lenses can move at a constant speed, back and forth or turning, and the waves are reflected with
   the Doppler effect. They can also be dragged with the mouse while the waves go on,
   or be pushed by the waves. **Disabled for now**, while the way to compute the waves changes
-- Electric charges that move and radiate
+- Electric charges that move and radiate, along a path or pushed by the fields with the Lorentz force, also their own. Up to
+  10000 of them, for plasmas and beams, and with relativity if the scene asks for it
 - Lenses with their own permittivity and permeability, pulses, laser-like beams, and shapes repeated in patterns
 - It can show the magnetic field, its average amplitude, the electric field, also with arrows, the energy, its average and
   where it flows, with several palettes
 - Probes and profiles plot the magnetic field, and the data, images and frames for videos can be saved
 - It uses all the cores, and AVX2 if the processor has it. With a Ryzen 7 5700U a grid of
-  1024 x 1024 runs at 60 fps
+  1024 x 1024 runs at 60 fps, and one of 512 x 512 with 3600 charges too
 
 ## Requirements
 
@@ -56,7 +58,6 @@ Together they take about a minute. `./build.sh release` makes only the fast vers
 useful for very big grids. To check that everything works:
 
     build/tests_release
-    build/gpu_tests_release     # the graphics card against the processor
 
 ## Use
 
@@ -105,6 +106,9 @@ in their names and descriptions, choose with the arrows and open with Enter, or 
 
 ### Measuring and saving
 
+The speed of the simulation can be chosen in units of time or in time steps for each second. Charges are dots, red the
+positive ones and blue the negative ones, and "Charges" hides them.
+
 In 2D, "Probe" plots the magnetic field at a point, and "Profile" what is shown along a line. Both can be
 dragged later. "Save data" writes them as text files. "Weak fields" makes the scale of the colors
 logarithmic for the strong ones, to see both at the same time.
@@ -127,7 +131,9 @@ To make a shape or a group move, use "Motion" at the end of its panel: at a cons
 turning, or pushed by the waves. Drag the red circle to change its speed and direction, or how far it goes, and
 the red square to change the point it turns around. "+ Charge" places an electric charge: drag towards where it
 goes. It moves in the same ways, or it can be "Dynamic": with a mass and an initial speed, the electric and magnetic
-fields push it with the Lorentz force.
+fields push it with the Lorentz force. With "Relativistic charges", in "Medium", the dynamic ones get heavier as they get
+close to the speed of light and never reach it. For precise results a charge needs a radius of some 4 cells, and 6 or more in
+dense beams close to the speed of light.
 
 Undo, copy, paste and save have the usual shortcuts. The Help menu has the complete list,
 including how to align things with each other.

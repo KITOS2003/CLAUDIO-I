@@ -1,4 +1,4 @@
-# Handoff, 2026-12-31
+# Handoff, 2027-01-01
 
 2D wave simulator (cut cells, leapfrog) with a Vulkan renderer, an ImGui
 interface, scene files and a scene editor. The rules of the code are in `bible`,
@@ -6,7 +6,7 @@ which only the user changes.
 
 ## State
 
-The main loop has just changed, see below. The tests passed in release, debug and release_double, without the ones of the graphics
+The main loop is new, see below. The tests passed in release, debug and release_double, without the ones of the graphics
 card. The rest of what was asked for is finished, except the TODOs. The git repository starts here: earlier versions are not in it.
 `vendor` and `build` are not in it either, `./vendor.sh` and `./build.sh` make them.
 
@@ -16,8 +16,7 @@ card. The rest of what was asked for is finished, except the TODOs. The git repo
     build/tests_release
     build/gpu_tests_release       # the graphics card against the processor
 
-`main` has everything until the graphics card. The branch `potential-prototype` has the right equation for moving conductors, light drag and the
-electric field. `maxwell-prototype` goes on from there with what the section below explains. The user pushes to GitHub (`origin`) when they want.
+`main` has everything, `maxwell-prototype` was merged on 2027-01-01. The images of the README are made with `tools/screenshot.sh`. The user decides when to push to GitHub (`origin`).
 
 ## The main loop, a leapfrog (2026-12-31)
 
@@ -163,6 +162,7 @@ the user: first everything with still shapes, then the graphics card, and shapes
 Asked by the user: "Dynamic" in the motion of a charge, with a mass and an initial velocity. `dynamic <mass>` in the files, `Motion.free_mass`.
 
 - Newton with the Lorentz force, m a = q (E + v x H / c), and without the option of relativity they can be faster than light. What limits them is that they radiate then
+- Each one is a dot, red and bigger if it is positive, blue and smaller if not (`drawCharge`). "Charges" in the 2D view hides them in the simulation, not in the editor
 - `relativistic` in the files, "Relativistic charges" in the editor, `Scene.charges_are_relativistic` (2027-01-01): the same push with the momentum, `Charge.proper_velocity`. c is the speed
   outside of the lenses, so in glass they can still be faster than light there. Only for dynamic charges, that have to start under 0.9999 c
   - The Gaussians don't contract, agreed with the user. Charge and energy are kept anyway (4e-5 when 0.41 are exchanged), only the field closer than gamma radii and the inertia of its own field
