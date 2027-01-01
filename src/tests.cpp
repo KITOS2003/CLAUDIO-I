@@ -2645,12 +2645,12 @@ int main() {
             check(last_force < 0.05 * first_force && simulation->charges[0].presence == 0.0 && simulation->faded_charge_count == 0, "a charge that has left goes on pushing");
         }
 
-        // When a charge goes away nothing stays where it was. What is inside of each square between four centers of cells, from the field in its sides
-        {
+        // When a charge goes away nothing stays where it was. What is inside of each square between four centers of cells, from the field in its sides. The second one has a path
+        for (int test = 0; test < 2; test++) {
             arena.used = charges_start;
             emptyScene(scene, {BOUNDARY_ABSORBING});
-            Motion motion = {{0.4, 0.0}};
-            motion.free_mass = 1e6;
+            Motion motion = {{0.4, 0.2}};
+            motion.free_mass = test == 0 ? 1e6 : 0.0;
             const double radius = 0.05, charge = 0.5;
             sceneAddCharge(scene, {-0.4, 0.1}, radius, charge, motion);
             if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, 128, core_count, error, sizeof(error))) fatalError("%s", error);
@@ -2663,7 +2663,7 @@ int main() {
                 const double flux = (double)simulation->slopes[1][i] - (double)simulation->slopes[1][i - 1] - (double)simulation->slopes[0][i] + (double)simulation->slopes[0][i - simulation->stride];
                 left_there += fabs(flux) * sqrt(simulation->regular_coefficient) * simulation->cell_size / charge;
             }
-            printf("a charge that goes away leaves %.1e of it\n", left_there);
+            printf("a charge that goes away %sleaves %.1e of it\n", test == 0 ? "" : "along a path ", left_there);
             check(left_there < 1e-3, "a charge leaves something where it starts");
         }
 

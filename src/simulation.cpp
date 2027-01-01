@@ -1913,7 +1913,6 @@ void simulationUpdateStaticField(Simulation* simulation, ThreadPool* pool, int t
 // one with the coefficients of its Taylor series in the distance, relative to the radius
 struct ChargeWeights {
     double radius;
-    bool is_free;
     int count, stride, place_count;
     Real* values; // for each place 4 rows of the centers and 4 of the faces
 };
@@ -1923,14 +1922,13 @@ static void prepareChargeWeights(Simulation* simulation, MemoryArena* arena) {
     int weights_count = 0;
     for (int c = 0; c < simulation->charge_count; c++) {
         Charge* charge = &simulation->charges[c];
-        const bool is_free = charge->motion.free_mass > 0.0;
-        for (int i = 0; i < weights_count && !charge->weights; i++) if (all_weights[i].radius == charge->radius && all_weights[i].is_free == is_free) charge->weights = &all_weights[i];
+        for (int i = 0; i < weights_count && !charge->weights; i++) if (all_weights[i].radius == charge->radius) charge->weights = &all_weights[i];
         if (charge->weights) continue;
         ChargeWeights* weights = &all_weights[weights_count++];
         charge->weights = weights;
         const double radius = charge->radius / simulation->cell_size;
         const int reach = (int)ceil(CHARGE_REACH * radius), count = 2 * reach + 3;
-        *weights = {charge->radius, is_free, count, (count + 7) & ~7, (int)fmin(ceil(256.0 / radius), MAX_WEIGHT_PLACES)};
+        *weights = {charge->radius, count, (count + 7) & ~7, (int)fmin(ceil(256.0 / radius), MAX_WEIGHT_PLACES)};
         weights->values = (Real*)memoryArenaPushUncleared(arena, (size_t)(weights->place_count + 1) * 8 * weights->stride * sizeof(Real), 64);
         for (int place = 0; place <= weights->place_count; place++) {
             Real* const centers = weights->values + (size_t)place * 8 * weights->stride;
@@ -1939,13 +1937,11 @@ static void prepareChargeWeights(Simulation* simulation, MemoryArena* arena) {
             for (int k = -1; k < count; k++) {
                 const double cells = k - reach - (double)place / weights->place_count, x = cells / radius, value = exp(-x * x);
                 const double series[4] = {value, -2.0 * x * value, (2.0 * x * x - 1.0) * value, x * (2.0 - 4.0 / 3.0 * x * x) * value};
-                // With the averages in the faces the electric field has exactly the charge that moves, and nothing stays behind. After
-                // many turns what the others leave could be seen in the path of the ones that the fields push
+                // With the averages in the faces the electric field has exactly the charge that moves, and nothing stays behind. With the values
+                // in their centers the trail grows with the distance
                 const double integral[4] = {0.5 * sqrt(M_PI) * radius * erf(x), radius * series[0], radius * series[1] / 2.0, radius * series[2] / 3.0};
-                const double y = (cells - 0.5) / radius, face_value = exp(-y * y);
-                const double face_series[4] = {face_value, -2.0 * y * face_value, (2.0 * y * y - 1.0) * face_value, y * (2.0 - 4.0 / 3.0 * y * y) * face_value};
                 for (int j = 0; j < 4; j++) {
-                    if (k >= 0) centers[j * weights->stride + k] = (Real)series[j], faces[j * weights->stride + k] = (Real)(is_free ? integral[j] - previous[j] : face_series[j]);
+                    if (k >= 0) centers[j * weights->stride + k] = (Real)series[j], faces[j * weights->stride + k] = (Real)(integral[j] - previous[j]);
                     previous[j] = integral[j];
                 }
             }

@@ -138,8 +138,8 @@ Asked by the user: "Dynamic" in the motion of a charge, with a mass and an initi
 - It feels its own field too: it loses what it radiates, and its field adds inertia. A charge that starts with some speed slows down a bit while its magnetic field appears
 - Boris push (`pushCharge`): the velocity at the times of H, the position at the ones of the slopes. The time step has into account the plasma frequency of the
   charges, q^2 / (2 pi radius^2 m), so tiny masses are stable but slower
-- Their current uses averages in the faces (`computeChargeMoments`), that keep the charge exactly. With the points that the other charges use, each turn left
-  0.1% of the charge around (radius of 7.7 cells). The others are as before, to the last bit
+- Their current uses averages in the faces (`computeChargeMoments`), that keep the charge exactly. With the values in the centers of the faces each turn left
+  0.1% of the charge around (radius of 7.7 cells)
 - They go through conductors and other charges, and out of the domain. Inside of a conductor there is no electric field
 - Absorbing edges: what fades there has to be taken away for the force too. `writeFadedCharges` adds it up and each 1/16 of a charge the static field is
   solved, at most some 16 times for each one that leaves, 0.1 s each at 1024. Always at the same steps, so nothing depends on the threads or the calls
@@ -189,8 +189,8 @@ Asked by the user: "Dynamic" in the motion of a charge, with a mass and an initi
   and a charge starts to leave something behind. It is the same for any number of charges, so that adding one doesn't change the others
 - The static field is the average in the sides of the squares between centers of cells (`side_points`), the same charge that the currents move. Before, each charge left 0.5% of it at 256 where it
   started, with a total of 0. What is left is of the time step, (v dt)^2: 0.01% for 0.36 c and 0.2% for 0.82 c, 4 times less with half the step. The start takes some 1.5 times longer
-- **The charges with a path leave a trail** that grows: at 0.82 c in diagonal, 41% of the charge in 10 units of time at 256, and 11% at 512. With the weights of the dynamic ones (`is_free` in
-  `prepareChargeWeights`) it is 0.2%. Measured and not done, it changes all those scenes: to decide with the user
+- The charges with a path had the values in the centers of the faces in their weights, and left a trail that grew: at 0.82 c in diagonal, 41% of the charge in 10 units of time at 256. Now all the charges
+  have the same weights, with averages, and it is 0.2% and doesn't grow
 - The start with periodic edges was slow, 24 s at 1024 with 256 charges: `stillChargeField` calculated 11 images in each cell. `addPeriodicField` has the functions of columns and rows
   apart, 1 s, the same field up to rounding. And 256 charges of radius 0.03 now also fit in small grids (`CHARGE_EXTRA_VALUES`)
 
