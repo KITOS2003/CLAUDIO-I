@@ -148,7 +148,7 @@ Asked by the user: "Dynamic" in the motion of a charge, with a mass and an initi
   - `CHARGES_SINGLE_STEPS`: the reference, for tests
   - `CHARGES_CONSTANT_VELOCITY`, the idea of the user: pushed each `push_interval` steps, in a straight line between them. A leapfrog of order 2 in the interval. The magnetic field has to
     be read where the charge was at the time of the wave, else there is an error that doesn't go away with shorter intervals. The interval is automatic: the light goes through
-    0.25 radii at most, and 0.5 / the plasma frequency. Then, at 512, the error in the positions is from 0.03 to 1.2 times the one of the grid (a quarter of the difference between 256 and 512), 3 times with many light charges and 7 at 0.9 c past a conductor and glass
+    0.25 radii at most, and 0.5 / the plasma frequency of the density where the charges are (`choosePushInterval`, see below). Then, at 512, the error in the positions is from 0.03 to 1.2 times the one of the grid (a quarter of the difference between 256 and 512), 3 times with many light charges and 7 at 0.9 c past a conductor and glass
   - ms per step at 1024 with 8 threads, radius 0.03. The last one every 8 steps:
 
     | Charges | Single steps | Patches | Constant velocity | That follow a path |
@@ -160,7 +160,7 @@ Asked by the user: "Dynamic" in the motion of a charge, with a mass and an initi
 
   - Patches, tried and deleted: each charge went 16 steps ahead in a copy of what is around it. The same result as single steps to the last bit, but from 32 charges they were slower
   - Many charges, 2026-12-31: each one signs up in the rows that it touches once per pass (`findRowCharges`), so the rows don't look for them; the Gaussians and
-    their integrals come from a table (`gaussianAndIntegral`, error under 1e-11); and the bands of the threads count the work of the charges. The table above is from before.
+    their integrals come from a table (now `ChargeWeights`, see below); and the bands of the threads count the work of the charges. The table above is from before.
     After it, 250 charges at 1024: from 10.4 to 5.4 ms per step with 1 thread, and from 2.4 to 1.4 with 8. With a path, from 5.6 to 2.9 and from 2.8 to 1.0
   - What is left there with 1 thread, in ms per step: currents 2.0, forces 1.7, tables 0.7, and about 1 of the grid. Not done, to decide with the user: `CHARGE_REACH` of 3.5
     radii in place of 4.5, 40% fewer cells. It changes the precision
@@ -172,12 +172,19 @@ Asked by the user: "Dynamic" in the motion of a charge, with a mass and an initi
   - `plasma_mirror`: 138 electrons, plasma frequency 34. A beam of 18 comes back, 4e-5 of its energy goes through; with 45 it is 58%, in the axis
   - `two_streams`: 256 electrons. The first mode grows as exp(1.1 t), and 1.09 in theory. With shorter bunches the collisions hide it: what matters is the wavelength and the density
   - `recombination`: 256 charges. The distance to the closest opposite one goes from 0.106 to 0.045, and to the closest equal one it stays in 0.09 to 0.1
-  - The step of most of them is limited by the plasma frequency, so `push_interval` is only 1 to 3 up to 1024
 - Forces, 2026-12-31: `sumOfProducts` with vectors of gcc, that doesn't find them by itself (SSE2 and AVX2 give the same bits), each side between two rows is added once,
   `static_slopes` is only read if there is something (`has_static_slopes`), and the magnetic field uses the tables of the last current (`last_slot`). ms per step with 8 threads
   at 1024: plasma from 2.24 to 1.32, plasma_mirror from 3.38 to 2.42, two_streams from 1.48 to 1.16, recombination from 1.96 to 1.48
-  - What is left at 1024 with 8 threads: the forces are still 33 to 50% of the step, and they take up to twice as long as with their cells in the cache. Computing them in the sweep, when
-    it leaves each row in its last step, would avoid reading the grid again. Not done. The tables are 7 to 15%, one value at a time
+- After that, the same day, in this order:
+  - `choosePushInterval`: the plasma frequency was the one of all the charges in the same place, 10 times too high in plasma_mirror. Now each charge only counts the ones that overlap it, a bound of
+    the eigenvalues too, and it is calculated again when something can have gone through a radius. plasma_mirror goes from 1 step to 7 at 1024. The time step still uses all of them, so
+    an interval of 1 is always stable; in coarse grids with many charges it is smaller than it needs to be. Error in the positions: 8 to 300 times less than between 256 and 512
+  - `ChargeWeights`: the weights of the cells for some places inside of a cell, and a Taylor series for the rest. 5 times faster than one by one
+  - `computeForcesOfRow`: the forces are added up in the sweep, when it leaves each row in the last step before a push. The same bits as `electricForce` and `magneticFieldOnCharge`, that
+    are still used when something changes the fields in between (`has_row_forces`) and with single steps
+  - ms per step with 8 threads, before the three and after them. At 512: plasma 0.63 and 0.23, plasma_mirror 0.36 and 0.17, two_streams 0.43 and 0.28, recombination 0.69 and 0.29. At 1024:
+    1.34 and 0.60, 2.36 and 0.45, 1.17 and 0.68, 1.38 and 0.66
+  - What is left at 1024: more than half is the sweep, with the currents of the charges. The forces are 10 to 19%, the weights 4 to 6%
 - The start with periodic edges was slow, 24 s at 1024 with 256 charges: `stillChargeField` calculated 11 images in each cell. `addPeriodicField` has the functions of columns and rows
   apart, 1 s, the same field up to rounding. And 256 charges of radius 0.03 now also fit in small grids (`CHARGE_EXTRA_VALUES`)
 

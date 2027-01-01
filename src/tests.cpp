@@ -2534,6 +2534,7 @@ int main() {
                 if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, 48 << i, core_count, error, sizeof(error))) fatalError("%s", error);
                 simulation->charge_method = (ChargeMethod)method;
                 simulation->push_interval = 1;
+                simulation->has_fixed_push_interval = true;
                 for (int cell = 0; cell < simulation->stride * (simulation->rows + 2); cell++) {
                     simulation->fields.velocity[cell] = (Real)field;
                     simulation->slopes[1][cell] += (Real)(electric_field * simulation->cell_size);
@@ -2644,6 +2645,43 @@ int main() {
             check(last_force < 0.05 * first_force && simulation->charges[0].presence == 0.0 && simulation->faded_charge_count == 0, "a charge that has left goes on pushing");
         }
 
+        // The time between two pushes depends on the density where they are, and not on how many there are far away. It follows them when they get closer
+        {
+            int intervals[3], last_interval = 0;
+            Vector2 positions[2][2];
+            for (int i = 0; i < 3; i++) {
+                arena.used = charges_start;
+                emptyScene(scene, {BOUNDARY_PERIODIC});
+                Motion motion = {};
+                motion.free_mass = 0.005;
+                sceneAddCharge(scene, {-0.9, -0.9}, 0.08, 0.1, motion);
+                scene->pulses[0].repeater = {{i == 0 ? 0.2 : 0.02, 0.0}, i == 2 ? 1 : 10, {0.0, i == 0 ? 0.2 : 0.02}, i == 2 ? 0 : 10};
+                if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, 256, core_count, error, sizeof(error))) fatalError("%s", error);
+                intervals[i] = simulation->push_interval;
+            }
+            for (int i = 0; i < 2; i++) {
+                arena.used = charges_start;
+                emptyScene(scene, {BOUNDARY_PERIODIC});
+                Motion motion = {};
+                motion.free_mass = 0.004;
+                sceneAddCharge(scene, {0.0, 0.0}, 0.08, 6.4, {});
+                sceneAddCharge(scene, {-0.7, -0.7}, 0.08, -0.1, motion);
+                scene->pulses[1].repeater = {{0.2, 0.0}, 8, {0.0, 0.2}, 8};
+                if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, 256, core_count, error, sizeof(error))) fatalError("%s", error);
+                const int first_interval = simulation->push_interval, total_steps = 200;
+                last_interval = first_interval;
+                for (int step = 0; step < total_steps;) {
+                    step += simulationAdvance(simulation, pool, i == 0 ? 1 : core_count, simulation->time_step, i == 0 || total_steps - step < 7 ? total_steps - step : 7, INFINITY);
+                    last_interval = simulation->push_interval < last_interval ? simulation->push_interval : last_interval;
+                }
+                for (int j = 0; j < 2; j++) positions[i][j] = simulation->charges[20 * j].position;
+                if (i == 1) printf("steps between two pushes: %d far away, %d together, %d alone. When they get closer from %d to %d\n", intervals[0], intervals[1], intervals[2], first_interval, last_interval);
+                check(i == 0 || last_interval < first_interval, "the pushes don't follow the density");
+            }
+            check(intervals[0] == intervals[2] && intervals[1] < intervals[0], "the pushes depend on the charges that are far away");
+            check(memcmp(positions[0], positions[1], sizeof(positions[0])) == 0, "pushes that change depend on the threads or the calls");
+        }
+
         // At constant velocity it doesn't depend on the threads nor on the calls, and against pushing them in all the steps the error is of
         // order 2 in the interval
         for (int test = 0; test < 3; test++) {
@@ -2666,6 +2704,7 @@ int main() {
                 if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, 160, core_count, error, sizeof(error))) fatalError("%s", error);
                 simulation->charge_method = i == 0 ? CHARGES_SINGLE_STEPS : CHARGES_CONSTANT_VELOCITY;
                 simulation->push_interval = i < 3 ? 12 : i == 3 ? 6 : 3;
+                simulation->has_fixed_push_interval = true;
                 for (int step = 0; step < total_steps;) step += simulationAdvance(simulation, pool, thread_count, simulation->time_step, call_steps[i] < total_steps - step ? call_steps[i] : total_steps - step, INFINITY);
                 uint64_t hash = 14695981039346656037u;
                 for (int cell = 0; cell < 160 * 160; cell++) {

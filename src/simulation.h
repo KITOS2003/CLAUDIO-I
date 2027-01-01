@@ -99,6 +99,7 @@ struct Charge {
     // In scenes that have some, how much of it an absorbing edge leaves, see chargePresence, and the one of faded_charges that is still open
     double previous_magnetic_field; // of the previous push. Only with CHARGES_CONSTANT_VELOCITY
     size_t first_value; // in charge_values, for each instant
+    const struct ChargeWeights* weights;
     double presence, static_presence; // the second one is what static_slopes has
     int faded_charge;
     Vector2 fade_start;
@@ -205,7 +206,9 @@ struct Simulation {
     int charge_count;
     int free_charge_count; // that the fields push, see advanceCharges
     ChargeMethod charge_method;
-    int push_interval, steps_since_push; // of CHARGES_CONSTANT_VELOCITY
+    int push_interval, previous_push_interval, steps_since_push; // of CHARGES_CONSTANT_VELOCITY
+    double max_plasma_stiffness, stiffness_reach; // how far they can go until it is calculated again, see choosePushInterval
+    bool has_fixed_push_interval; // for tests. If not, it changes with the charges
     bool has_pushed;
     double velocity_age; // from the time of the velocities to the one of the slopes at the next push
     struct StillCharge* faded_charges; // what has appeared or disappeared at the absorbing edges and is not yet in static_slopes. Only in scenes with some of them
@@ -215,6 +218,8 @@ struct Simulation {
     struct ChargeMoment* charge_moments; // of all the charges, for each step of a pass
     struct RowCharge* row_charges;       // the ones that touch each row of the grid, see findRowCharges
     int* row_first_charge;               // in row_charges. The last one is the end
+    struct ForceOfRow* row_forces;       // of each charge, for its next push. See computeForcesOfRow
+    bool has_row_forces;
     uint8_t* displacement_is_kept; // where it is right. Only with charges, like the next ones
     // The slopes have the static field of the charges since the start, and nothing moves it. What fades at absorbing edges leaves another one, that
     // does not push anything either: it is only here, until static_time, and it is only read to show it. static_displacement is the part of it that
