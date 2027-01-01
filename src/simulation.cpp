@@ -3501,6 +3501,58 @@ static inline __attribute__((always_inline)) void leapfrogLayerCells(const Leapf
     }
 }
 
+// The same for the left or the right layer, in a row of the domain. There is no absorption along the other axis, and then the formula has much less: the
+// result is the same to the last bit. There are two of these in each row, and with so few cells the general one takes twice as long
+static inline __attribute__((always_inline)) void leapfrogSideCells(const LeapfrogTask* task, int step, int row, bool is_left) {
+    const Simulation* simulation = task->simulation;
+    const int first_column = is_left ? 1 : simulation->first_column + simulation->cells_per_side + 1, domain_row = row - simulation->first_row - 1;
+    const size_t stride = simulation->stride, row_start = row * stride + first_column;
+    const size_t above = simulation->is_periodic[1] && row == simulation->rows ? stride + first_column : row_start + stride;
+    const size_t added_start = layerRowOffset(simulation, row) + first_column + (is_left ? 0 : rightLayerShift(simulation));
+    const AbsorbingLayer* layer = &simulation->layers[is_left ? EDGE_LEFT : EDGE_RIGHT];
+    const Real time_step = (Real)task->time_step, half_step = (Real)(0.5 * task->time_step);
+    const Real *__restrict u = simulation->fields.displacement + row_start, *__restrict slopes = simulation->slopes[0] + row_start;
+    const Real *__restrict bottom_slopes = simulation->slopes[1] + row_start, *__restrict top_slopes = simulation->slopes[1] + above;
+    Real* __restrict v = simulation->fields.velocity + row_start;
+    Real* const* fluxes = simulation->fields.layer_fluxes;
+    Real *__restrict left_added = fluxes[0] + added_start, *__restrict bottom_added = fluxes[1] + added_start, *__restrict wall_added = fluxes[2] + added_start, *__restrict top_added = fluxes[3] + added_start;
+
+    // Nothing comes from the end of the layer. The other end is the edge of the domain, that doesn't absorb, and the layers don't see the static field that there is there
+    Real left[LAYER_CELLS + 1];
+    {
+        const Real* __restrict face_absorptions = simulation->column_face_absorptions + first_column;
+        const Real across = layer->across[row];
+        const int first = is_left ? 0 : 1, end = is_left ? 0 : LAYER_CELLS, edge = is_left ? LAYER_CELLS : 0;
+#pragma GCC ivdep
+        for (int i = first; i < first + LAYER_CELLS; i++) {
+            const Real flux = across * slopes[i], previous = left_added[i], half_absorption = half_step * face_absorptions[i];
+            const Real next = ((1 - half_absorption) * previous - time_step * face_absorptions[i] * flux) / (1 + half_absorption);
+            left_added[i] = next;
+            left[i] = flux + (Real)0.5 * (previous + next);
+        }
+        left[end] = left_added[end] = 0;
+        left[edge] = across * (slopes[edge] - simulation->edge_slopes[is_left ? EDGE_LEFT : EDGE_RIGHT][domain_row]);
+    }
+    Real wall_source = 0;
+    for (int j = 0; j < layer->source_count; j++) {
+        const LayerSource* source = &layer->sources[j];
+        if (source->position == row) wall_source += (Real)(source->coefficient * task->boundary_values[step][source->boundary_condition]);
+    }
+    const Real* __restrict absorptions = simulation->column_absorptions + first_column;
+    const Real side_bottom = layer->along[row], side_top = layer->along[row + 1], side_walls = layer->walls[row], factor = layer->factors[row], side_damping = layer->dampings[row];
+#pragma GCC ivdep
+    for (int i = 0; i < LAYER_CELLS; i++) {
+        const Real bottom = side_bottom * bottom_slopes[i], top = side_top * top_slopes[i], wall = side_walls * u[i] - wall_source, absorption = absorptions[i], step_absorption = time_step * absorption;
+        const Real next_bottom = bottom_added[i] + step_absorption * bottom, next_top = top_added[i] + step_absorption * top, next_wall = wall_added[i] + step_absorption * wall;
+        const Real force = (left[i + 1] - left[i]) + (top - bottom) - wall + (Real)0.5 * ((top_added[i] + next_top) - (bottom_added[i] + next_bottom) - (wall_added[i] + next_wall));
+        const Real damping = half_step * (absorption + side_damping);
+        v[i] = ((1 - damping) * v[i] + time_step * (factor * force)) / (1 + damping);
+        bottom_added[i] = next_bottom;
+        top_added[i] = next_top;
+        wall_added[i] = next_wall;
+    }
+}
+
 static inline __attribute__((always_inline)) void leapfrogWaveRow(const LeapfrogTask* task, Real* thread_rows, int step, int row) {
     const Simulation* simulation = task->simulation;
     const int columns = simulation->columns, rows = simulation->rows, n = simulation->cells_per_side;
@@ -3544,8 +3596,9 @@ static inline __attribute__((always_inline)) void leapfrogWaveRow(const Leapfrog
     }
     if (simulation->has_layers) {
         const bool is_in_domain = row > simulation->first_row && row <= simulation->first_row + n;
-        leapfrogLayerCells(task, thread_rows, step, row, 1, is_in_domain ? simulation->first_column : columns);
-        if (is_in_domain) leapfrogLayerCells(task, thread_rows, step, row, simulation->first_column + n + 1, columns);
+        if (!is_in_domain) leapfrogLayerCells(task, thread_rows, step, row, 1, columns);
+        if (is_in_domain && simulation->first_column > 0) leapfrogSideCells(task, step, row, true);
+        if (is_in_domain && columns > simulation->first_column + n) leapfrogSideCells(task, step, row, false);
     }
     // Copies of the cells of the other side
     if (simulation->is_periodic[0]) v[0] = v[columns], v[columns + 1] = v[1];
