@@ -1,0 +1,39 @@
+# Two streams of electrons and positrons go through each other at 94% of the speed of light. Each one is neutral, but
+# currents in the same direction attract each other: soon they separate in filaments, with magnetic fields between them
+# that turn the charges until the streams are broken. With relativity they are 3 times heavier. For 512 cells.
+wave_speed 1
+damping 0
+relativistic
+
+boundary periodic periodic
+
+edges periodic periodic periodic periodic
+
+# the stream to the right: electrons
+charge -0.95 -0.983333 0.02 -0.005
+moves 0.942809 0
+dynamic 0.00015625
+repeat 30 0.066666667 0
+rows grid 30 0 0.066666667
+disorder 0.3 1
+# and positrons
+charge -0.983333 -0.95 0.02 0.005
+moves 0.942809 0
+dynamic 0.00015625
+repeat 30 0.066666667 0
+rows grid 30 0 0.066666667
+disorder 0.3 2
+# the one to the left: electrons
+charge -0.95 -0.95 0.02 -0.005
+moves -0.942809 0
+dynamic 0.00015625
+repeat 30 0.066666667 0
+rows grid 30 0 0.066666667
+disorder 0.3 3
+# and positrons
+charge -0.983333 -0.983333 0.02 0.005
+moves -0.942809 0
+dynamic 0.00015625
+repeat 30 0.066666667 0
+rows grid 30 0 0.066666667
+disorder 0.3 4

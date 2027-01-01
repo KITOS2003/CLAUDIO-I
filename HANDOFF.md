@@ -169,7 +169,9 @@ Asked by the user: "Dynamic" in the motion of a charge, with a mass and an initi
     are not the ones of relativity. That inertia is some q^2 / (4 pi m c^2) of the mass: 0.4 in `plasma_mirror`, 0.2 in `scattering`, 0.05 in `plasma`, under 0.02 in the rest
   - The grid makes the short waves slower, and a charge close to c radiates some that should not exist. Measured with a radius of 1/16 against 48 cells per radius: what it slows down of more, relative to the
     largest force of its own static field, doesn't grow over gamma = 7. 3% with 2 cells per radius, 1.3% with 3, 0.6% with 4, 0.1% with 8, along the grid, and half in diagonal. So there is no limit nor warning.
-    Not measured: if in a beam of many charges those waves grow
+  - In a dense beam those waves do grow (numerical Cherenkov instability). Measured in `fast_beam`, neutral, gamma = 10, plasma frequency 10 at rest, 3200 charges: the energy of the fields, that should stay close
+    to 0, relative to the one of the charges at t = 20 is 28% with 2 cells per radius, 1.3% with 4 (still growing) and 0.1% with 6. With gamma = 3 nothing grows from 3 cells on, with 2 a bit. So close to c a dense beam needs 6 or more
+  - Scenes: `filaments` (two neutral streams at gamma = 3, the same with 256 and 512 cells until t = 8), `laser_acceleration` (0.92 c, and 2 c without relativity) and `fast_beam`
   - Decided with the user: the solver is not rewritten for this. A higher c as input doesn't solve it, because the error depends on the frequency and the direction: along the axes waves of 20 cells are 0.22% slower,
     of 10 cells 0.9% and of 5 cells 3.7%, and in diagonal some 17 times less. Long waves are already right and would be too fast. It would need a wider stencil or a spectral solver
 - E and H are averages with the Gaussian of the charge. `electricForce` weighs each face as the current of the charge does, with the fluxes of the energy, so

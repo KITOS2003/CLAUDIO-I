@@ -1,0 +1,25 @@
+# A neutral beam of electrons and positrons at 99.5% of the speed of light, 10 times heavier than at rest. By itself it does
+# almost nothing, so this is a test of the grid: short waves are slower in it than the charges, that send some that should
+# not exist. With 128 cells they grow and in 20 units of time take a fifth of its energy. With 512 there is only a faint noise.
+wave_speed 1
+damping 0
+relativistic
+
+boundary periodic periodic
+
+edges periodic periodic periodic periodic
+
+# electrons
+charge -0.9625 -0.9875 0.03125 -0.005
+moves 0.994987 0
+dynamic 0.0002
+repeat 40 0.05 0
+rows grid 40 0 0.05
+disorder 0.3 1
+# positrons
+charge -0.9875 -0.9625 0.03125 0.005
+moves 0.994987 0
+dynamic 0.0002
+repeat 40 0.05 0
+rows grid 40 0 0.05
+disorder 0.3 2
