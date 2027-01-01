@@ -31,11 +31,11 @@ static const int BEAM_VALUES_PER_CELL = 4; // of the grid, for all the beams. On
 static const int CELLS_PER_BEAM_RUN = 4;
 
 static const double CHARGE_REACH = 3.5;     // in radii. There it is 5e-6 of the center. Measured: it changes the paths as much as the rounding of floats
-static const int CHARGE_VALUES_PER_SIDE = 160, CHARGE_EXTRA_VALUES = 32; // for each cell of a side, and for each charge, at each instant
+static const int CHARGE_VALUES_PER_SIDE = 2400, CHARGE_EXTRA_VALUES = 32; // for each cell of a side, and for each charge, at each instant
 static const double CHARGE_FADE_DISTANCE = 0.25; // from the absorbing edges, see chargePresence
 static const int MAX_WEIGHT_PLACES = 1024; // see ChargeWeights
-static const int MAX_CHARGES = 256;         // with their copies
-static const int MAX_FADED_CHARGES = 512;   // see writeFadedCharges
+static const int MAX_CHARGES = MAX_TOTAL_COPIES;
+static const int MIN_FADED_CHARGES = 512; // that fit, see writeFadedCharges
 static const double MAX_FADED_PART = 1.0 / 16.0; // of a charge, before the field that it leaves at an absorbing edge is taken away
 
 // Waves that arrive at an absorbing edge go on in a layer of hidden cells, a perfectly matched
@@ -96,9 +96,11 @@ static size_t threadRowStride(const Simulation* simulation) {
 size_t simulationArenaSize(int cells_per_side) {
     const size_t side = cells_per_side + 2 * LAYER_CELLS + 2, cells = side * side;
     // Of the layers, and of the charges at each step of a pass and when they are shown
+    const size_t charge_values = (size_t)CHARGE_VALUES_PER_SIDE * side + MAX_CHARGES * CHARGE_EXTRA_VALUES;
+    const size_t charge_buffers = charge_values * (MOMENT_SLOTS * sizeof(Real) + 3 * sizeof(double) / 4 + 2 * sizeof(int)) + (size_t)MAX_CHARGES * (MOMENT_SLOTS * 96 + MAX_THREADS * 32 + 1024)
+        + (MAX_PULSES * 20000 + 48 * side) * 8 * sizeof(Real);
     const size_t row_buffers = LAYER_FIELDS * (2 * LAYER_CELLS + PACKED_LAYER_COLUMNS) * side * sizeof(Real) + 4 * side * (6 * sizeof(Real) + 16 * sizeof(LayerSource))
-        + (size_t)MAX_THREADS * THREAD_ROWS * (side + 16) * sizeof(Real) + MOMENT_SLOTS * (((size_t)CHARGE_VALUES_PER_SIDE * side + MAX_CHARGES * CHARGE_EXTRA_VALUES) * sizeof(Real) + MAX_CHARGES * 96) + 9 * MAX_CHARGES * side * 4
-        + (MAX_PULSES * 20000 + 48 * side) * 8 * sizeof(Real) + ((size_t)CHARGE_VALUES_PER_SIDE * side + MAX_CHARGES * CHARGE_EXTRA_VALUES) / 4 * 3 * sizeof(double);
+        + (size_t)MAX_THREADS * THREAD_ROWS * (side + 16) * sizeof(Real) + charge_buffers;
     return row_buffers + cells * (2 * sizeof(Real) + sizeof(double) + 2 + sizeof(IrregularCell) + sizeof(RegularRun) + sizeof(CellRun) + sizeof(BoundarySource) + sizeof(BoundaryPoint) + sizeof(Vector2) + 12 * sizeof(Real) + 1
         + BEAM_VALUES_PER_CELL * sizeof(Real)) + cells / CELLS_PER_BEAM_RUN * sizeof(BeamRun) + 1024 * 1024;
 }
@@ -1294,6 +1296,12 @@ struct StaticWallCell {
     Real flux;
 };
 
+// What part of a charge is in each column of squares around it, and then in each row
+struct BoxParts {
+    int span, first_column, first_row;
+    double* values;
+};
+
 struct StaticFieldTask {
     Simulation* simulation;
     const StillCharge* charges;
@@ -1313,7 +1321,7 @@ struct StaticFieldTask {
     char* cleared_memory;
     size_t cleared_size;
     double* column_values; // 10 arrays for each thread, see addPeriodicField
-    double* box_parts;     // null if the field of each charge is added. See addBoxCharges
+    BoxParts* box_parts;   // null if the field of each charge is added. See addBoxCharges
     double tolerance;
     int iteration_count;
 };
@@ -1366,8 +1374,7 @@ static void addPeriodicField(const StillCharge* charge, const bool is_periodic[2
 
 // With many charges in a periodic domain their fields would take much longer than the rest. But the solver finds the field that has no forces from any one
 // with the right charge in each square between four centers of cells, that is what the slopes around it add up to, and with an average of 0. This is the
-// simplest: in each row the left slopes are all equal, and the lower ones add up the charge from the left. box_parts has, for each charge, what part of it
-// is in each column of squares, and then in each row
+// simplest: in each row the left slopes are all equal, and the lower ones add up the charge from the left
 static void addBoxCharges(StaticFieldTask* task, double* row_charges, int first_row, int last_row) {
     const Simulation* simulation = task->simulation;
     const int n = simulation->cells_per_side;
@@ -1375,9 +1382,13 @@ static void addBoxCharges(StaticFieldTask* task, double* row_charges, int first_
     for (int row = first_row; row < last_row; row++) {
         memset(row_charges, 0, n * sizeof(double));
         for (int i = 0; i < task->charge_count; i++) {
-            const double *__restrict parts = task->box_parts + (size_t)2 * n * i, charge = task->charges[i].charge * parts[n + row - 1];
-            if (charge == 0.0) continue;
-            for (int column = 0; column < n; column++) row_charges[column] += charge * parts[column];
+            const BoxParts* box = &task->box_parts[i];
+            const int row_index = row - 1 - box->first_row, wrapped_row = row_index < 0 ? row_index + n : row_index, span = box->span;
+            if (wrapped_row >= span) continue;
+            const double *__restrict parts = box->values, charge = task->charges[i].charge * parts[span + wrapped_row];
+            const int start = box->first_column, count = start + span > n ? n - start : span;
+            for (int j = 0; j < count; j++) row_charges[start + j] += charge * parts[j];
+            for (int j = count; j < span; j++) row_charges[start + j - n] += charge * parts[j];
         }
         double mean = 0.0, sum = 0.0, sum_mean = 0.0;
         for (int column = 0; column < n; column++) mean += row_charges[column] / n;
@@ -1442,16 +1453,18 @@ static void staticFieldTask(ThreadPool* pool, int thread_index, int thread_count
     if (task->box_parts) {
         while (threadPoolNextItems(&task->next_row, task->charge_count, 1, &first_row, &last_row)) {
             const StillCharge* charge = &task->charges[first_row];
-            double* parts = task->box_parts + (size_t)2 * n * first_row;
-            memset(parts, 0, 2 * n * sizeof(double));
-            for (int axis = 0; axis < 2; axis++, parts += n) {
+            BoxParts* box = &task->box_parts[first_row];
+            double* parts = box->values;
+            memset(parts, 0, 2 * box->span * sizeof(double));
+            for (int axis = 0; axis < 2; axis++, parts += box->span) {
                 // Square 0 ends in the center of the first cell
                 const double center = ((axis == 0 ? charge->position.x : charge->position.y) + 1.0) / simulation->cell_size + 0.5, radius = charge->radius / simulation->cell_size;
                 const int first = (int)floor(center - 6.5 * radius), last = (int)ceil(center + 6.5 * radius);
                 double before = -0.5;
+                (axis == 0 ? box->first_column : box->first_row) = first - n * (int)floor((double)first / n);
                 for (int i = first; i <= last; i++) {
                     const double after = i < last ? 0.5 * erf((i + 1 - center) / radius) : 0.5;
-                    parts[i - n * (int)floor((double)i / n)] += after - before;
+                    parts[(i - first) % n] += after - before; // a very wide one goes around
                     before = after;
                 }
             }
@@ -1461,7 +1474,11 @@ static void staticFieldTask(ThreadPool* pool, int thread_index, int thread_count
             double total = 0.0, sum = 0.0, mean = 0.0;
             for (int i = 0; i < task->charge_count; i++) total += task->charges[i].charge;
             for (int row = 1; row <= n; row++) {
-                for (int i = 0; i < task->charge_count; i++) sum -= task->charges[i].charge * task->box_parts[(size_t)2 * n * i + n + row - 1] / n;
+                for (int i = 0; i < task->charge_count; i++) {
+                    const BoxParts* box = &task->box_parts[i];
+                    const int row_index = row - 1 - box->first_row, wrapped_row = row_index < 0 ? row_index + n : row_index;
+                    if (wrapped_row < box->span) sum -= task->charges[i].charge * box->values[box->span + wrapped_row] / n;
+                }
                 sum += total / ((double)n * n); // the opposite charge that is spread everywhere
                 task->row_sums[row] = sum;
                 mean += sum / n;
@@ -1841,9 +1858,16 @@ static bool addStaticField(Simulation* simulation, ThreadPool* pool, int thread_
     const size_t needed_size = task.cleared_size + 2 * size * sizeof(int) + kept_count * sizeof(StaticWallCell) + 2 * stride * sizeof(double) + 5 * (kept_count + 1) * sizeof(double) + (has_periodic_edges ? 10 * stride * thread_count * sizeof(double) : 0) + 4096;
     if (memoryArenaAvailable(scratch) < needed_size) return false;
     // Each charge takes as long as an iteration, more or less, and without the field of each one some ten more are needed
-    const size_t box_part_count = (size_t)2 * n * charge_count;
-    if (simulation->is_periodic[0] && simulation->is_periodic[1] && charge_count > 16 && memoryArenaAvailable(scratch) >= needed_size + box_part_count * sizeof(double)) {
-        task.box_parts = memoryArenaPushArrayUncleared<double>(scratch, box_part_count);
+    size_t part_count = 0;
+    for (int i = 0; i < charge_count; i++) part_count += 2 * (size_t)fmin(2.0 * ceil(6.5 * charges[i].radius / simulation->cell_size) + 2.0, n);
+    if (simulation->is_periodic[0] && simulation->is_periodic[1] && charge_count > 16 && memoryArenaAvailable(scratch) >= needed_size + part_count * sizeof(double) + charge_count * sizeof(BoxParts) + 64) {
+        task.box_parts = memoryArenaPushArray<BoxParts>(scratch, charge_count);
+        double* next_parts = memoryArenaPushArrayUncleared<double>(scratch, part_count);
+        for (int i = 0; i < charge_count; i++) {
+            task.box_parts[i].span = (int)fmin(2.0 * ceil(6.5 * charges[i].radius / simulation->cell_size) + 2.0, n);
+            task.box_parts[i].values = next_parts;
+            next_parts += 2 * task.box_parts[i].span;
+        }
     }
     task.cleared_memory = (char*)memoryArenaPushUncleared(scratch, task.cleared_size, 64);
     Real* next_values = (Real*)task.cleared_memory;
@@ -1963,7 +1987,7 @@ static void updateStaticField(Simulation* simulation, ThreadPool* pool, int thre
     if (simulation->free_charge_count > 0) return; // the steps do it, see writeFadedCharges
     if (!simulation->static_slopes[0] || !simulation->has_layers || simulation->time <= simulation->static_time) return;
     const double start_time = simulation->static_time, end_time = simulation->time;
-    StillCharge charges[256];
+    static StillCharge charges[4096];
     int charge_count = 0;
     for (int i = 0; i < simulation->charge_count; i++) {
         const Charge* charge = &simulation->charges[i];
@@ -2050,35 +2074,65 @@ static void choosePushInterval(Simulation* simulation, double time_step) {
     simulation->stiffness_reach -= simulation->push_interval * time_step * max_speed;
     if (max_interval >= 2.0 && simulation->stiffness_reach <= 0.0) {
         simulation->stiffness_reach = min_radius;
-        double x[MAX_CHARGES], y[MAX_CHARGES], square_radii[MAX_CHARGES], strengths[MAX_CHARGES];
+        MemoryArena* scratch = simulation->scratch;
+        const size_t scratch_start = scratch->used;
         int count = 0;
+        double max_radius = 0.0;
         for (int i = 0; i < simulation->charge_count; i++) {
-            const Charge* charge = &simulation->charges[i];
-            if (charge->motion.free_mass == 0.0) continue;
-            x[count] = periodicDistance(charge->position.x, simulation->is_periodic[0]);
-            y[count] = periodicDistance(charge->position.y, simulation->is_periodic[1]);
-            square_radii[count] = charge->radius * charge->radius;
-            strengths[count++] = charge->charge * charge->charge / charge->motion.free_mass;
+            if (simulation->charges[i].motion.free_mass == 0.0) continue;
+            max_radius = fmax(max_radius, simulation->charges[i].radius);
+            count++;
         }
-        double stiffnesses[MAX_CHARGES] = {};
-        for (int i = 0; i < count; i++) {
-            double squares[MAX_CHARGES];
-            const double period_x = simulation->is_periodic[0] ? 2.0 : INFINITY, period_y = simulation->is_periodic[1] ? 2.0 : INFINITY;
-            for (int j = 0; j <= i; j++) {
-                const double distance_x = fabs(x[i] - x[j]), distance_y = fabs(y[i] - y[j]), other_x = period_x - distance_x, other_y = period_y - distance_y;
-                const double closest_x = distance_x < other_x ? distance_x : other_x, closest_y = distance_y < other_y ? distance_y : other_y;
-                squares[j] = closest_x * closest_x + closest_y * closest_y;
+        // In order of the square of the domain where they are, as wide as the distance where they still do something to each other. The ones outside
+        // of it are in the closest one
+        const double max_reach = sqrt(24.0) * max_radius;
+        const int side = 2.0 / max_reach < 3.0 ? 1 : (int)fmin(2.0 / max_reach, 64.0);
+        int* const first_charges = memoryArenaPushArray<int>(scratch, side * side + 2);
+        double* const values = memoryArenaPushArray<double>(scratch, 6 * (size_t)count);
+        double *const x = values, *const y = values + count, *const square_radii = values + 2 * count, *const strengths = values + 3 * count, *const stiffnesses = values + 4 * count, *const squares = values + 5 * count;
+        for (int pass = 0; pass < 2; pass++) {
+            for (int i = 0; i < simulation->charge_count; i++) {
+                const Charge* charge = &simulation->charges[i];
+                if (charge->motion.free_mass == 0.0) continue;
+                const double charge_x = periodicDistance(charge->position.x, simulation->is_periodic[0]), charge_y = periodicDistance(charge->position.y, simulation->is_periodic[1]);
+                const int square = (int)fmin(fmax(0.5 * (charge_y + 1.0) * side, 0.0), side - 1.0) * side + (int)fmin(fmax(0.5 * (charge_x + 1.0) * side, 0.0), side - 1.0);
+                if (pass == 0) {
+                    first_charges[square + 2]++;
+                    continue;
+                }
+                const int place = first_charges[square + 1]++;
+                x[place] = charge_x, y[place] = charge_y;
+                square_radii[place] = charge->radius * charge->radius;
+                strengths[place] = charge->charge * charge->charge / charge->motion.free_mass;
             }
-            for (int j = 0; j <= i; j++) {
-                const double square_radius = square_radii[i] + square_radii[j];
-                if (squares[j] > 12.0 * square_radius) continue;
-                const double overlap = exp(-squares[j] / square_radius) / (M_PI * square_radius);
-                stiffnesses[i] += strengths[j] * overlap;
-                if (j < i) stiffnesses[j] += strengths[i] * overlap;
+            for (int square = 2; square < side * side + 2 && pass == 0; square++) first_charges[square] += first_charges[square - 1];
+        }
+        const double period_x = simulation->is_periodic[0] ? 2.0 : INFINITY, period_y = simulation->is_periodic[1] ? 2.0 : INFINITY;
+        for (int square = 0; square < side * side; square++) for (int neighbor = 0; neighbor < (side == 1 ? 1 : 9); neighbor++) {
+            int column = square % side + (side == 1 ? 0 : neighbor % 3 - 1), row = square / side + (side == 1 ? 0 : neighbor / 3 - 1);
+            if (simulation->is_periodic[0]) column = (column + side) % side;
+            if (simulation->is_periodic[1]) row = (row + side) % side;
+            if (column < 0 || column >= side || row < 0 || row >= side || row * side + column > square) continue; // each pair once
+            const int first = first_charges[row * side + column], end = first_charges[row * side + column + 1];
+            for (int i = first_charges[square]; i < first_charges[square + 1]; i++) {
+                const int last = end - 1 < i ? end - 1 : i;
+                for (int j = first; j <= last; j++) {
+                    const double distance_x = fabs(x[i] - x[j]), distance_y = fabs(y[i] - y[j]), other_x = period_x - distance_x, other_y = period_y - distance_y;
+                    const double closest_x = distance_x < other_x ? distance_x : other_x, closest_y = distance_y < other_y ? distance_y : other_y;
+                    squares[j] = closest_x * closest_x + closest_y * closest_y;
+                }
+                for (int j = first; j <= last; j++) {
+                    const double square_radius = square_radii[i] + square_radii[j];
+                    if (squares[j] > 12.0 * square_radius) continue;
+                    const double overlap = exp(-squares[j] / square_radius) / (M_PI * square_radius);
+                    stiffnesses[i] += strengths[j] * overlap;
+                    if (j < i) stiffnesses[j] += strengths[i] * overlap;
+                }
             }
         }
         simulation->max_plasma_stiffness = 0.0;
         for (int i = 0; i < count; i++) simulation->max_plasma_stiffness = fmax(simulation->max_plasma_stiffness, stiffnesses[i]);
+        scratch->used = scratch_start;
     }
     // With some margin, it is also what makes it precise
     if (max_interval >= 2.0) max_interval = fmin(max_interval, 0.5 / (sqrt(simulation->max_plasma_stiffness) * time_step));
@@ -2359,7 +2413,8 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
     if (simulation->free_charge_count > 0) {
         // At most they add up to the eigenvalues of the waves
         simulation->time_step /= sqrt(1.0 + plasma_stiffness * simulation->time_step * simulation->time_step / (1.8 * 1.8));
-        simulation->faded_charges = memoryArenaPushArray<StillCharge>(arena, MAX_FADED_CHARGES);
+        simulation->max_faded_charges = 2 * simulation->charge_count > MIN_FADED_CHARGES ? 2 * simulation->charge_count : MIN_FADED_CHARGES;
+        simulation->faded_charges = memoryArenaPushArray<StillCharge>(arena, simulation->max_faded_charges);
         simulation->charge_method = CHARGES_CONSTANT_VELOCITY;
         choosePushInterval(simulation, simulation->time_step);
     }
@@ -2369,7 +2424,13 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
         simulation->charge_value_count = (simulation->charge_value_count + 15) & ~(size_t)15;
         simulation->charge_values = (Real*)memoryArenaPushUncleared(arena, simulation->charge_value_count * MOMENT_SLOTS * sizeof(Real), 64);
         simulation->charge_moments = memoryArenaPushArray<ChargeMoment>(arena, (size_t)simulation->charge_count * MOMENT_SLOTS);
-        simulation->row_charges = (RowCharge*)memoryArenaPushUncleared(arena, 9 * (size_t)simulation->charge_count * (simulation->rows + 1) * sizeof(RowCharge), 64);
+        // In a pass none goes farther than half of its radius in each step, and its columns can touch the domain from three places
+        for (int i = 0; i < simulation->charge_count; i++) {
+            const double radius = simulation->charges[i].radius / simulation->cell_size, rows_of_pass = 2.0 * ceil(CHARGE_REACH * radius) + 3.0 + 0.5 * MAX_STEPS_PER_PASS * radius + 8.0;
+            simulation->max_row_charges += 3 * (size_t)fmin(rows_of_pass, 3.0 * (simulation->rows + 1));
+        }
+        simulation->row_charges = (RowCharge*)memoryArenaPushUncleared(arena, simulation->max_row_charges * sizeof(RowCharge), 64);
+        simulation->upper_sides = (struct UpperSide*)memoryArenaPushUncleared(arena, (size_t)max_thread_count * (simulation->charge_count * 32 + 128), 64);
         simulation->row_first_charge = memoryArenaPushArray<int>(arena, simulation->rows + 3);
         simulation->row_forces = (struct ForceOfRow*)memoryArenaPushUncleared(arena, simulation->charge_value_count / 4 * 3 * sizeof(double), 64);
         prepareChargeWeights(simulation, arena);
@@ -2644,11 +2705,12 @@ void simulationSourceValues(const Simulation* simulation, double time, double bo
 
 // Each charge says which rows it touches in some instants, that are the ones in charge_moments from first_slot. Then the rows don't have to look for
 // them. In each row they are in their order, the sums are always the same
-static void findRowCharges(Simulation* simulation, int first_slot, int slot_count) {
+static void findRowCharges(ThreadPool* pool, int thread_index, int thread_count, Simulation* simulation, int first_slot, int slot_count) {
     if (simulation->charge_count == 0) return;
     const int n = simulation->cells_per_side, row_count = simulation->rows + 1;
     int* const row_first = simulation->row_first_charge;
-    memset(row_first, 0, (row_count + 2) * sizeof(int));
+    const int start_row = 1 + row_count * thread_index / thread_count, end_row = 1 + row_count * (thread_index + 1) / thread_count;
+    memset(row_first + (thread_index == 0 ? 0 : start_row + 1), 0, (end_row - start_row + (thread_index == 0 ? 2 : 0)) * sizeof(int));
     // First how many there are, then where they go
     for (int pass = 0; pass < 2; pass++) {
         for (int i = 0; i < simulation->charge_count; i++) {
@@ -2660,21 +2722,41 @@ static void findRowCharges(Simulation* simulation, int first_slot, int slot_coun
                 high_column = moment->first_column + moment->count - 1 > high_column ? moment->first_column + moment->count - 1 : high_column;
                 high_row = moment->first_row + moment->count - 1 > high_row ? moment->first_row + moment->count - 1 : high_row;
             }
+            // One that goes through a periodic edge is at both sides of the domain, and not in the rows between them
+            int gap_start = INT32_MAX, gap_end = INT32_MAX;
+            if (simulation->is_periodic[1] && high_row - low_row >= n) {
+                int low_end = INT32_MIN, high_start = INT32_MAX;
+                for (int slot = first_slot; slot < first_slot + slot_count; slot++) {
+                    const ChargeMoment* moment = &simulation->charge_moments[(size_t)slot * simulation->charge_count + i];
+                    if (moment->first_row - low_row < n / 2) low_end = moment->first_row + moment->count > low_end ? moment->first_row + moment->count : low_end;
+                    else high_start = moment->first_row < high_start ? moment->first_row : high_start;
+                }
+                if (low_end < high_start && high_start < INT32_MAX) gap_start = low_end, gap_end = high_start;
+            }
             for (int image = 0; image < 9; image++) {
                 const int columns_away = image % 3 - 1, rows_away = image / 3 - 1;
                 if ((columns_away != 0 && !simulation->is_periodic[0]) || (rows_away != 0 && !simulation->is_periodic[1])) continue;
                 if (low_column + columns_away * n > simulation->columns + 1 || high_column + columns_away * n < 0) continue;
                 const int first = low_row + rows_away * n, last = high_row + rows_away * n;
-                for (int row = first < 1 ? 1 : first; row <= last && row <= row_count; row++) {
-                    if (pass == 0) row_first[row + 1]++;
+                for (int row = first < start_row ? start_row : first; row <= last && row < end_row; row++) {
+                    if (row - rows_away * n >= gap_start && row - rows_away * n < gap_end) continue;
+                    if (pass == 0) row_first[row + 1]++; // only this thread has it
                     else simulation->row_charges[row_first[row]++] = {(int16_t)i, (int8_t)columns_away, (int8_t)rows_away};
                 }
             }
         }
-        if (pass == 0) for (int row = 1; row <= row_count + 1; row++) row_first[row] += row_first[row - 1];
+        if (pass == 1) break;
+        if (thread_count > 1) threadPoolBarrier(pool);
+        if (thread_index == 0) {
+            for (int row = 1; row <= row_count + 1; row++) row_first[row] += row_first[row - 1];
+            if ((size_t)row_first[row_count + 1] > simulation->max_row_charges) fatalError("the charges go too far in %d steps", slot_count);
+        }
+        if (thread_count > 1) threadPoolBarrier(pool);
     }
     // Filling them moved each start to the next one
-    for (int row = row_count + 1; row > 0; row--) row_first[row] = row_first[row - 1];
+    if (thread_count > 1) threadPoolBarrier(pool);
+    for (int row = row_count + 1; row > 0 && thread_index == 0; row--) row_first[row] = row_first[row - 1];
+    if (thread_count > 1) threadPoolBarrier(pool);
 }
 
 // Adds the currents of the charges in one instant, multiplied by a time, to the left and the lower faces of a row of cells
@@ -3193,13 +3275,18 @@ static Vector2 chargePosition(const Simulation* simulation, const Charge* charge
 }
 
 bool simulationFreeCharge(const Simulation* simulation, int pulse, int copy, Vector2* position, Vector2* velocity) {
-    for (int i = 0; i < simulation->charge_count; i++) {
-        const Charge* charge = &simulation->charges[i];
-        if (charge->pulse != pulse || charge->copy != copy || charge->motion.free_mass == 0.0) continue;
-        *position = chargePosition(simulation, charge, simulation->time, velocity);
-        return true;
+    // They are in the order of the scene
+    int first = 0, end = simulation->charge_count;
+    while (first < end) {
+        const int middle = (first + end) / 2;
+        const Charge* charge = &simulation->charges[middle];
+        if (charge->pulse < pulse || (charge->pulse == pulse && charge->copy < copy)) first = middle + 1;
+        else end = middle;
     }
-    return false;
+    const Charge* charge = &simulation->charges[first];
+    if (first == simulation->charge_count || charge->pulse != pulse || charge->copy != copy || charge->motion.free_mass == 0.0) return false;
+    *position = chargePosition(simulation, charge, simulation->time, velocity);
+    return true;
 }
 
 // The weights of a charge in the cells around it only depend on its place inside of a cell: from the closest place of ChargeWeights and three derivatives,
@@ -3287,6 +3374,7 @@ struct UpperSide {
     int row, start, first, last;
     double part;
 };
+static_assert(sizeof(UpperSide) <= 32);
 
 template <bool HAS_STATIC_SLOPES> static inline __attribute__((always_inline)) void addElectricForceOfRow(const Simulation* simulation, const ChargeMoment* charge, int row, int j, int columns_away, UpperSide* top, double* force_x, double* force_y) {
     const int rows = simulation->rows, columns = simulation->columns, last_index = charge->count - 2;
@@ -3467,7 +3555,7 @@ static void writeFadedCharges(Simulation* simulation) {
         charge->presence = presence;
         if (charge->faded_charge < 0 || hypot(position.x - charge->fade_start.x, position.y - charge->fade_start.y) > 0.5 * charge->radius) {
             // With all of them full the last one gets the rest
-            if (simulation->faded_charge_count < MAX_FADED_CHARGES) simulation->faded_charges[simulation->faded_charge_count++] = {position, charge->radius, 0.0};
+            if (simulation->faded_charge_count < simulation->max_faded_charges) simulation->faded_charges[simulation->faded_charge_count++] = {position, charge->radius, 0.0};
             charge->faded_charge = simulation->faded_charge_count - 1;
             charge->fade_start = position;
         }
@@ -3483,7 +3571,7 @@ static void writeFadedCharges(Simulation* simulation) {
 // Each time takes as long as many steps
 static bool fadedChargesAreDue(const Simulation* simulation) {
     if (simulation->faded_charge_count == 0) return false;
-    if (simulation->faded_charge_count > MAX_FADED_CHARGES / 2) return true;
+    if (simulation->faded_charge_count > simulation->max_faded_charges / 2) return true;
     for (int i = 0; i < simulation->charge_count; i++) {
         const Charge* charge = &simulation->charges[i];
         const double change = fabs(charge->presence - charge->static_presence);
@@ -3750,7 +3838,7 @@ __attribute__((target("avx2"))) static void leapfrogRowAvx2(const LeapfrogTask* 
 
 // Computes the currents of the next steps. The charges that the fields push do it with the time step of a whole interval, and between two pushes they go in a straight line. It is a leapfrog too: the forces
 // where they are, at the time of the slopes, and the velocities in the middle of the intervals. The steps are up to the next push
-static int advanceCharges(ThreadPool* pool, int thread_index, LeapfrogTask* task, int max_steps) {
+static int advanceCharges(ThreadPool* pool, int thread_index, int thread_count, LeapfrogTask* task, int max_steps) {
     Simulation* simulation = task->simulation;
     const double wave_speed = sqrt(simulation->regular_coefficient) * simulation->cell_size;
     const int interval = simulation->push_interval, steps_since_push = simulation->steps_since_push;
@@ -3806,12 +3894,12 @@ static int advanceCharges(ThreadPool* pool, int thread_index, LeapfrogTask* task
         } else if (computes_forces) simulation->charge_moments[(size_t)steps * simulation->charge_count + first] = simulation->charge_moments[(size_t)(steps - 1) * simulation->charge_count + first];
     }
     threadPoolBarrier(pool);
+    findRowCharges(pool, thread_index, thread_count, simulation, 0, computes_forces ? steps + 1 : steps);
     if (thread_index == 0) {
         for (int step = 0; step < steps; step++) {
             simulationSourceValues(simulation, simulation->time + 0.5 * task->time_step, task->boundary_values[step], task->beam_factors[step]);
             simulation->time += task->time_step;
         }
-        findRowCharges(simulation, 0, computes_forces ? steps + 1 : steps);
         task->computes_forces = computes_forces;
         simulation->has_row_forces = computes_forces; // when the pass ends
         task->last_slot = steps - 1;
@@ -3848,15 +3936,15 @@ static void leapfrogTask(ThreadPool* pool, int thread_index, int thread_count, v
     for (int step_count = 0, pass = 0;; pass++) {
         const int steps_left = task->max_step_count - step_count;
         int steps = steps_left < task->steps_per_pass ? steps_left : task->steps_per_pass;
-        if (has_charges) steps = advanceCharges(pool, thread_index, task, steps);
+        if (has_charges) steps = advanceCharges(pool, thread_index, thread_count, task, steps);
         step_count += steps;
         for (int step = 0; step < steps && !has_charges; step++) {
             simulationSourceValues(simulation, time + 0.5 * task->time_step, row_task->boundary_values[step], row_task->beam_factors[step]);
             time += task->time_step;
         }
         const bool computes_forces = has_charges && task->computes_forces;
-        UpperSide tops[MAX_CHARGES];
-        memset(tops, 0, computes_forces ? simulation->charge_count * sizeof(UpperSide) : 0);
+        UpperSide* const tops = has_charges ? simulation->upper_sides + (size_t)thread_index * ((simulation->charge_count * 32 + 127) / 128 * 128 / sizeof(UpperSide)) : nullptr;
+        if (computes_forces) memset(tops, 0, simulation->charge_count * sizeof(UpperSide));
         if (has_neighbor_above) waitForPasses(&above->edge_count, pass);
         for (int front = start; front < end + 2 * steps + 2; front++) {
             for (int step = 0; step < steps; step++) {
@@ -3958,7 +4046,7 @@ static void advanceChargesTask(ThreadPool* pool, int thread_index, int thread_co
         threadPoolBarrier(pool);
         if (thread_index == 0) {
             simulation->time += task->time_step;
-            findRowCharges(simulation, 0, 1);
+            findRowCharges(nullptr, 0, 1, simulation, 0, 1);
             writeFadedCharges(simulation);
             struct timespec now;
             clock_gettime(CLOCK_MONOTONIC, &now);
@@ -3999,7 +4087,7 @@ static void setSlopeLead(Simulation* simulation, ThreadPool* pool, int thread_co
     task.simulation = simulation;
     task.time_step = lead - simulation->slope_lead;
     computeChargeMoments(simulation, simulation->time + 0.5 * (lead + simulation->slope_lead), 0);
-    findRowCharges(simulation, 0, 1);
+    findRowCharges(nullptr, 0, 1, simulation, 0, 1);
     for (int row = 0; row <= simulation->rows + 1 && simulation->is_periodic[0]; row++) {
         Real* v = simulation->fields.velocity + (size_t)row * simulation->stride;
         v[0] = v[simulation->columns], v[simulation->columns + 1] = v[1];
@@ -4038,18 +4126,23 @@ int simulationAdvance(Simulation* simulation, ThreadPool* pool, int thread_count
         const bool computes_forces = simulation->free_charge_count > 0 && simulation->charge_method == CHARGES_CONSTANT_VELOCITY;
         const double charge_cell_cost = 0.35 + (computes_forces ? 0.35 / simulation->push_interval : 0.0), charge_row_cost = 15.0 + (computes_forces ? 30.0 / simulation->push_interval : 0.0);
         static double charge_work[MAX_CELLS_PER_SIDE + 2 * LAYER_CELLS + 2];
-        memset(charge_work, 0, (rows + 1) * sizeof(double));
+        memset(charge_work, 0, (rows + 2) * sizeof(double));
         for (int i = 0; i < simulation->charge_count; i++) {
             const Charge* charge = &simulation->charges[i];
             Vector2 velocity;
             const double y = chargePosition(simulation, charge, simulation->time + simulation->slope_lead, &velocity).y, reach = CHARGE_REACH * charge->radius / simulation->cell_size;
             const double center = fmin(fmax((y + 1.0) / simulation->cell_size + 0.5, -1e8), 1e8) + simulation->first_row;
-            const int first = (int)floor(center - reach), count = 2 * (int)ceil(reach) + 3;
-            for (int row = first; row < first + count; row++) {
-                const int grid_row = simulation->is_periodic[1] ? row - rows * (int)floor((row - 1.0) / rows) : row;
-                if (grid_row >= 1 && grid_row <= rows) charge_work[grid_row] += charge_row_cost + charge_cell_cost * count;
+            const int first_place = (int)floor(center - reach), count = 2 * (int)ceil(reach) + 3;
+            const int first = simulation->is_periodic[1] ? first_place - rows * (int)floor((double)first_place / rows) : first_place;
+            // Only where it starts and ends, and then they are added up
+            for (int away = simulation->is_periodic[1] ? -2 : 0; away <= 0; away++) {
+                const int start = first + away * rows, end = start + count, first_row = start > 1 ? start : 1, end_row = end < rows + 1 ? end : rows + 1;
+                if (first_row >= end_row) continue;
+                charge_work[first_row] += charge_row_cost + charge_cell_cost * count;
+                charge_work[end_row] -= charge_row_cost + charge_cell_cost * count;
             }
         }
+        for (int row = 1; row <= rows; row++) charge_work[row] += charge_work[row - 1];
         const double irregular_cost = 12.0, layer_cost = 4.0, side_layer_cost = 8.0, beam_cost = 1.0, row_cost = 150.0;
         // In each step a band loses two rows at every side that it shares, and the edges between bands are done later. The first and the last one
         // only share one side, so with the same rows they would have more to do before the others can go on
@@ -4112,7 +4205,7 @@ int simulationAdvance(Simulation* simulation, ThreadPool* pool, int thread_count
         task.step_count = step_count;
     }
     computeChargeMoments(simulation, simulation->time + 0.5 * simulation->slope_lead, SHOWN_MOMENTS);
-    findRowCharges(simulation, SHOWN_MOMENTS, 1);
+    findRowCharges(nullptr, 0, 1, simulation, SHOWN_MOMENTS, 1);
     return task.step_count;
 }
 

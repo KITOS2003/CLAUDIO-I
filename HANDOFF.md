@@ -66,6 +66,19 @@ the user: first everything with still shapes, then the graphics card, and shapes
   band counts the beams and the real cost of the layers at the sides. 3 to 9% less at 512 and 1024, 7% in `lens` and 13% in `crystal` at 2048, nothing clear in `crystal` at 1024. Now they work 85 to 90% of the time. Of the rest, some
   2 or 3% can't be avoided: the first thread has no edge below. The remainder is mostly some thread that is late in a pass, a different one each time
 - To compare versions, with 9 rounds there are still differences of 5% between equal programs
+- **Up to 10000 charges** (`MAX_CHARGES`, the same as the copies of all the repeaters; it was 256). Also limited by their width, `CHARGE_VALUES_PER_SIDE`. 8 threads, periodic, ms per step:
+
+  | Charges (radius) | 512 | 1024 | 2048 |
+  |---|---|---|---|
+  | 256 (0.03) | 0.24 | 0.55 | 1.7 |
+  | 968 (0.02) | 0.93 | 1.3 | 3.4 |
+  | 5000 (0.015) | 5.4 | 7.1 | 16 |
+  | 9604 (0.012) | 10 | 15 | 28 |
+
+  - Almost all of it is the currents and forces in the cells of each charge: charges x (7 radii in cells)^2. The start takes the same as with few, 1.3 s at 2048
+  - `choosePushInterval` only compares the ones that are close, `findRowCharges` is shared by the threads, `simulationFreeCharge` searches in order, and what each thread has for each charge is in the arena, its
+    stack is small
+  - `many_electrons` is `two_streams` with 5000: the same instability with less noise, the energy stays within 4e-5. At 512 the program has 60 fps and 72% of the speed
 - The start with many charges in periodic domains took 9 s at 2048 in `plasma` and `two_streams`, and now 1.1 (`addBoxCharges`). Adding the field of each charge in each cell was almost all of it. With more than 16, the
   solver starts from a very simple field with the right charge in each square, first in empty space and then with what there is in the scene. Against the one in `double` the result has the same errors as before, also
   with glass and walls. With edges that are not periodic it is still the field of each charge, 0.7 s for 276 at 2048 in `plasma_mirror`: there the field is not 0 at the edges
@@ -369,8 +382,9 @@ is for later, and the version for the processor stays. See Speed.
    - Already tried without gain: a shader only for tiles with beams (4% in `crystal`), and also reading the values once per pass
    - Not tried: values with 16 bits and a scale for each block (half of the memory), a smaller source when the fields have 16 bits
      (`max_exponent` in `src/simulation.cpp` goes down to 1.5e-8 of the center), or computing the values in the shader instead of reading them
-6. **More than 256 dynamic charges. The user left it for any other time.** `MAX_CHARGES` is a fixed number from when they were slower. More need memory for their weights and row lists
-   (`CHARGE_VALUES_PER_SIDE`), and `choosePushInterval` compares all the pairs, so it needs to find the close ones in another way
+6. **Many charges with absorbing edges. The user left it for later: most simulations with really many charges will be periodic.** Each time that some charge has faded 1/16 at an edge the static field is solved again (`takeFadedChargesAway`), and with many of them that is almost at every push.
+   In streams of 968 charges at 512 it is some 85% of the time (54 ms each solve, 8.9 ms per step), and with 5000 at 1024 each one takes 1 s, more than a frame. Not tried: a limit that looks at all the charge
+   that has faded together, or the exact field only at the edges and the rest as with periodic ones (`addBoxCharges`)
 
 ## Now: polishing the editor and the usability at 1024
 

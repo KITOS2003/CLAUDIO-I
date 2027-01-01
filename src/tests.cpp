@@ -2667,6 +2667,51 @@ int main() {
             check(left_there < 1e-3, "a charge leaves something where it starts");
         }
 
+        // Thousands of them, that go through the edges. What decides the time between two pushes only looks for the close ones: here are all the pairs.
+        // And the lists of the rows have the same with any number of threads
+        for (int is_periodic = 0; is_periodic < 2; is_periodic++) {
+            arena.used = charges_start;
+            emptyScene(scene, {is_periodic ? BOUNDARY_PERIODIC : BOUNDARY_ABSORBING});
+            for (int i = 0; i < 2; i++) {
+                sceneAddCharge(scene, {0.9 + 0.002 * i, -0.98}, i == 0 ? 0.1 : 0.09, 0.0005, {});
+                scene->pulses[i].motion.velocity = {i == 0 ? 0.7 : -0.5, 0.3};
+                scene->pulses[i].motion.free_mass = 0.0005;
+                scene->pulses[i].repeater = {{0.004, 0.0}, 50, {0.0, 0.08}, 25, PATTERN_GRID, 0.5, i + 1};
+            }
+            static Real slopes[2][130 * 130];
+            const size_t many_start = arena.used;
+            for (int run = 0; run < 2; run++) {
+                arena.used = many_start;
+                if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, 128, core_count, error, sizeof(error))) fatalError("%s", error);
+                check(simulation->charge_count == 2500, "there are not as many charges as in the scene");
+                double largest = 0.0;
+                for (int i = 0; i < simulation->charge_count && run == 0; i++) {
+                    const Charge* charge = &simulation->charges[i];
+                    double sum = 0.0;
+                    for (int j = 0; j < simulation->charge_count; j++) {
+                        const Charge* other = &simulation->charges[j];
+                        double x = fabs(charge->position.x - other->position.x), y = fabs(charge->position.y - other->position.y);
+                        if (is_periodic) x = fabs(x - 2.0 * floor(0.5 * x + 0.5)), y = fabs(y - 2.0 * floor(0.5 * y + 0.5));
+                        const double square_radius = charge->radius * charge->radius + other->radius * other->radius;
+                        if (x * x + y * y < 12.0 * square_radius) sum += other->charge * other->charge / other->motion.free_mass * exp(-(x * x + y * y) / square_radius) / (M_PI * square_radius);
+                    }
+                    largest = fmax(largest, sum);
+                }
+                if (run == 0) check(largest > 0.0 && fabs(simulation->max_plasma_stiffness / largest - 1.0) < 1e-4, "the density of many charges is not right");
+                if (run == 0) printf("2500 charges, %s: stiffness %.6f, from all the pairs %.6f\n", is_periodic ? "periodic" : "absorbing", simulation->max_plasma_stiffness, largest);
+                for (int steps = 0; steps < 48;) steps += simulationAdvance(simulation, pool, run == 0 ? 1 : core_count, simulation->time_step, 48 - steps, INFINITY);
+                bool is_equal = true;
+                for (int i = 0; i < 128 * 128; i++) for (int k = 0; k < 2; k++) {
+                    const Real value = simulation->slopes[k][simulationCell(simulation, i % 128, i / 128)];
+                    if (run == 0) slopes[k][i] = value;
+                    else is_equal = is_equal && slopes[k][i] == value && isfinite(value);
+                }
+                check(is_equal, "many charges are not the same with other threads");
+                Vector2 position, velocity;
+                check(simulationFreeCharge(simulation, 1, 1249, &position, &velocity) && !simulationFreeCharge(simulation, 1, 1250, &position, &velocity) && !simulationFreeCharge(simulation, 2, 0, &position, &velocity), "the last charge is not found");
+            }
+        }
+
         // With many charges in a periodic domain the start does not add the field of each one. It has to have their charge in each square between four
         // centers of cells, no forces and no average
         {

@@ -1,0 +1,28 @@
+# The two streams of two_streams with 5000 electrons in place of 256. Each one has less charge and less mass, and all of them
+# together the same: they also are in bunches after some 5 units of time, but with much less noise before. It is for 512 cells,
+# with more it is slow.
+wave_speed 1
+damping 0
+
+boundary periodic periodic
+
+edges periodic periodic periodic periodic
+
+# the ions
+charge -0.9375 -0.875 0.15 0.2
+repeat 16 0.125 0
+rows grid 8 0 0.25
+# a stream to the right
+charge -0.990000 -0.980000 0.015 -0.00512
+moves 0.6 0
+dynamic 0.003456
+repeat 50 0.04 0
+rows grid 50 0 0.04
+disorder 0.3 1
+# and the other one to the left
+charge -0.970000 -0.980000 0.015 -0.00512
+moves -0.6 0
+dynamic 0.003456
+repeat 50 0.04 0
+rows grid 50 0 0.04
+disorder 0.3 2

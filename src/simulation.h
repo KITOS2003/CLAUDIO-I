@@ -212,11 +212,13 @@ struct Simulation {
     bool has_pushed;
     double velocity_age; // from the time of the velocities to the one of the slopes at the next push
     struct StillCharge* faded_charges; // what has appeared or disappeared at the absorbing edges and is not yet in static_slopes. Only in scenes with some of them
-    int faded_charge_count;
+    int faded_charge_count, max_faded_charges;
     size_t charge_value_count; // numbers in charge_values for each instant
     Real* charge_values;       // see computeChargeMoments
     struct ChargeMoment* charge_moments; // of all the charges, for each step of a pass
     struct RowCharge* row_charges;       // the ones that touch each row of the grid, see findRowCharges
+    size_t max_row_charges;
+    struct UpperSide* upper_sides;       // for each thread, of all the charges. See computeForcesOfRow
     int* row_first_charge;               // in row_charges. The last one is the end
     struct ForceOfRow* row_forces;       // of each charge, for its next push. See computeForcesOfRow
     bool has_row_forces;
