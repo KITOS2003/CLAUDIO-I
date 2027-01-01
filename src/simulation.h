@@ -106,6 +106,11 @@ struct Charge {
     Vector2 fade_start;
 };
 
+struct StillCharge {
+    Vector2 position;
+    double radius, charge;
+};
+
 // Of the layers behind the absorbing edges, see simulation.cpp. What they add to the flux
 // from the left, to the one from below, to the one that goes to walls and to the one to above.
 const int LAYER_FIELDS = 4;
@@ -205,6 +210,8 @@ struct Simulation {
     int* row_first_beam_run; // null without beams
     Charge* charges;
     int charge_count;
+    StillCharge* still_charges; // the ones that never move, apart from charges. With what an absorbing edge leaves of them
+    int still_charge_count;
     int free_charge_count; // that the fields push, see advanceCharges
     ChargeMethod charge_method;
     int push_interval, previous_push_interval, steps_since_push; // of CHARGES_CONSTANT_VELOCITY
@@ -212,7 +219,7 @@ struct Simulation {
     bool has_fixed_push_interval; // for tests. If not, it changes with the charges
     bool has_pushed;
     double velocity_age; // from the time of the velocities to the one of the slopes at the next push
-    struct StillCharge* faded_charges; // what has appeared or disappeared at the absorbing edges and is not yet in static_slopes. Only in scenes with some of them
+    StillCharge* faded_charges; // what has appeared or disappeared at the absorbing edges and is not yet in static_slopes. Only in scenes with some of them
     int faded_charge_count, max_faded_charges;
     bool has_relativistic_charges;
     size_t charge_value_count; // numbers in charge_values for each instant
@@ -233,6 +240,10 @@ struct Simulation {
     Real* static_displacement;
     double static_time;
     int static_iteration_count; // of the last time
+    bool is_uniform; // without obstacles or lenses, that change the static field
+    struct StillCharge* uncorrected_charges; // see updateStaticField
+    int uncorrected_charge_count;
+    double last_correction_end, last_correction_seconds; // of the clock
     MemoryArena* scratch; // the one of simulationInitialize
     Real* edge_slopes[4]; // of the ones in slopes, what the layers must not see: across each edge of the domain
     BoundarySource* sources;
@@ -273,6 +284,7 @@ enum Quantity {
     QUANTITY_AVERAGE_ENERGY,
     QUANTITY_ENERGY_FLOW,       // energy that crosses each unit of length per unit of time, on average
     QUANTITY_ELECTRIC_FIELD,    // how strong it is. The wave is the magnetic field out of the plane
+    QUANTITY_POTENTIAL,         // electric, see potential.h. The functions of the simulation don't have it
     QUANTITY_COUNT,
 };
 
@@ -361,7 +373,7 @@ float simulationWriteQuantity(const Simulation* simulation, ThreadPool* pool, in
                               float* vertices, int vertices_per_side, float solid_value);
 // Before anything that uses the energy or the electric field: with charges that go through absorbing edges, part of it is only
 // computed when it is needed. Without them it does nothing. It uses what is free in the scratch arena of simulationInitialize
-void simulationUpdateStaticField(Simulation* simulation, ThreadPool* pool, int thread_count);
+void simulationUpdateStaticField(Simulation* simulation, ThreadPool* pool, int thread_count, bool is_exact);
 // Electric field of every vertex at this moment, with its x and y components together. It is 0 in what the solid covers
 void simulationElectricField(const Simulation* simulation, ThreadPool* pool, int thread_count, float* electric_field, int vertices_per_side);
 // Energy flow of every vertex, with its x and y components together. The current one is added to
@@ -370,3 +382,34 @@ void simulationElectricField(const Simulation* simulation, ThreadPool* pool, int
 // also writes there how strong the flow is, and returns the maximum.
 float simulationAverageFlow(const Simulation* simulation, ThreadPool* pool, int thread_count, float* flows, float average_weight,
                             float* vertices, int vertices_per_side, float solid_value);
+
+// ---- For other ways to show the fields, see potential.h and electric_lines.h ----
+
+// All the slopes of a row of the grid, multiplied by the size of a cell, at the instant of the wave, with the static field that is only
+// shown. The columns of the domain start at 1, like its rows after first_row, and left has one more
+void simulationReadSlopes(const Simulation* simulation, int row, float* left, float* bottom);
+// Position and velocity of a charge at some time. For the ones that the fields push it has to be near the one of the simulation
+Vector2 simulationChargePosition(const Simulation* simulation, const Charge* charge, double time, Vector2* velocity);
+// Where a charge leaves through an absorbing edge its field can't follow it, and that is like a sudden stop. It
+// disappears little by little before, and what this sends is much weaker and longer
+double simulationChargePresence(const Simulation* simulation, Vector2 position);
+// All the charges at the instant of the wave, with what the absorbing edges leave of each one, that can be 0. Returns how many, at most MAX_TOTAL_COPIES
+int simulationShownCharges(const Simulation* simulation, StillCharge* charges);
+// How open the left and the lower face of each cell of the domain are, by the stiffness: 1 outside of the lenses, and 0 next to solids. Where the
+// slope jumps, the diagonal fluxes are shared out between the faces
+void simulationFaceFluxes(const Simulation* simulation, float* left, float* bottom);
+
+// Fluxes between the cells of the domain, relative to the ones of a face outside of the lenses. Each level joins four cells of the
+// previous one. All the arrays have one more cell in each side
+struct FieldLevel {
+    int cells_per_side;
+    Real *left, *bottom, *diagonal, *inverse_diagonal; // the diagonal also has what goes to walls with a fixed value
+    Real *solution, *source, *residual;
+};
+
+// The cells around the domain have the ones of the other side if it is periodic. Each thread does it with its rows
+void fieldWrapRows(const bool is_periodic[2], Real* values, int n, int first_row, int last_row);
+// All the threads of a task call them. The first level has its fluxes, and in the diagonal only what goes to walls. This adds the rest and makes the other levels
+void fieldLevelsPrepare(ThreadPool* pool, int thread_index, int thread_count, FieldLevel* levels, int level_count);
+// A cycle, from the finest level to the coarsest one and back: an approximate solution of the first level for its source
+void fieldLevelsCycle(ThreadPool* pool, int thread_index, int thread_count, const bool is_periodic[2], const FieldLevel* levels, int level_count);

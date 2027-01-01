@@ -30,6 +30,9 @@ struct RenderSettings {
     // weak waves and logarithmic for strong ones. With 0 everything is linear.
     float color_curvature;
     float max_amplitude;              // of all the vertices, without sign
+    // Lines drawn over the colors, see FrameResources
+    bool field_lines_enabled, equipotentials_enabled;
+    float line_shift; // from the center of a vertex to where its phases are, in vertices
 };
 
 // Amplitude of the vertices that are not in the fluid. The ones at the boundary are moved to
@@ -52,6 +55,9 @@ struct FrameResources {
     VkFence finished;
     VkBuffer amplitude_buffer;
     float* amplitudes; // persistently mapped
+    // Two numbers for each vertex, of the field lines and of the equipotential ones, see linePhase. Only read if they are enabled
+    VkBuffer phase_buffer;
+    uint16_t* phases;
     VkDescriptorSet descriptor_set;
 };
 
@@ -93,7 +99,7 @@ struct Renderer {
     VkImageView color_view, depth_view;
 
     VkDeviceMemory attachment_memory;
-    VkDeviceMemory amplitude_memory;
+    VkDeviceMemory amplitude_memory; // also of the phases
 
     // Ambient occlusion, computed by the graphics device before drawing. The
     // frames share it because they are drawn one after the other.

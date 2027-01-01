@@ -18,8 +18,8 @@ run into: obstacles, mirrors, lenses, gratings, cavities, crystals.
 - Electric charges that move and radiate, along a path or pushed by the fields with the Lorentz force, also their own. Up to
   10000 of them, for plasmas and beams, and with relativity if the scene asks for it
 - Lenses with their own permittivity and permeability, pulses, laser-like beams, and shapes repeated in patterns
-- It can show the magnetic field, its average amplitude, the electric field, also with arrows, the energy, its average and
-  where it flows, with several palettes
+- It can show the magnetic field, its average amplitude, the electric field, also with arrows, the electric potential, the energy, its average and
+  where it flows, with several palettes. Over any of them, also in 3D, the electric field lines and the equipotential ones
 - Probes and profiles plot the magnetic field, and the data, images and frames for videos can be saved
 - It uses all the cores, and AVX2 if the processor has it. With a Ryzen 7 5700U a grid of
   1024 x 1024 runs at 60 fps, and one of 512 x 512 with 3600 charges too

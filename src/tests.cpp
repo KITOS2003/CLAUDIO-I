@@ -19,7 +19,9 @@
 #include "alignment.cpp"
 #include "base.cpp"
 #include "cut_cells.cpp"
+#include "electric_lines.cpp"
 #include "memory_arena.cpp"
+#include "potential.cpp"
 #include "scene.cpp"
 #include "scene_file.cpp"
 #include "simulation.cpp"
@@ -227,7 +229,7 @@ int main() {
     const int max_cells = DEBUG_BUILD ? 128 : 256;
     const int doubling_count = DEBUG_BUILD ? 2 : 3;
     const int stability_step_count = DEBUG_BUILD ? 2000 : 20000;
-    MemoryArena arena = memoryArenaCreateFromSystem(simulationArenaSize(max_cells) + simulationArenaSize(max_cells / 2) + simulationScratchSize(max_cells) + 64 * 1024 * 1024);
+    MemoryArena arena = memoryArenaCreateFromSystem(simulationArenaSize(max_cells) + simulationArenaSize(max_cells / 2) + simulationScratchSize(max_cells) + 320 * 1024 * 1024);
     MemoryArena scratch = memoryArenaSplit(&arena, simulationScratchSize(max_cells));
     Scene* scene = memoryArenaPushArray<Scene>(&arena, 1);
     Simulation* simulation = memoryArenaPushArray<Simulation>(&arena, 1);
@@ -2330,7 +2332,7 @@ int main() {
                 const double end_time = part == 0 ? 2.8 : 8.0, position = -1.2 + speed * end_time;
                 const int step_count = (int)ceil((end_time - simulation->time) / simulation->time_step);
                 simulationAdvance(simulation, pool, core_count, (end_time - simulation->time) / step_count, step_count, INFINITY);
-                simulationUpdateStaticField(simulation, pool, core_count);
+                simulationUpdateStaticField(simulation, pool, core_count, true);
                 simulationElectricField(simulation, pool, core_count, vectors, n);
                 double left = 0.0;
                 for (int cell = 0; cell < n * n; cell++) {
@@ -2348,6 +2350,35 @@ int main() {
                 printf("electric field of a charge that crosses the domain: error %.3f, and %.4f after it leaves\n", sqrt(error_inside / sum), left);
                 check(sqrt(error_inside / sum) < 0.1 && left < 0.02, "a charge that goes through absorbing edges leaves its field there");
             }
+        }
+
+        // To show it while it leaves, what an obstacle changes is solved only from time to time. At the end it has to be the same field
+        {
+            const int n = 128, update_count = 40;
+            float* fields[2] = {vectors, memoryArenaPushArray<float>(&scratch, 2 * n * n)};
+            const size_t scratch_start = scratch.used;
+            double highest = 0.0, max_error = 0.0, max_change = 0.0;
+            for (int test = 0; test < 3; test++) {
+                // Each time, only at the end, and never
+                arena.used = charges_start;
+                scratch.used = scratch_start;
+                emptyScene(scene, {BOUNDARY_ABSORBING});
+                sceneAddCircle(scene, SHAPE_OBSTACLE, sceneAddBoundaryCondition(scene, {BOUNDARY_NEUMANN, 0.0, 0.0, 0.0, 0.0, "metal"}), {0.5, -0.4}, 0.2);
+                sceneAddCharge(scene, {0.6, 0.1}, 0.06, 1.0, {{0.5, 0.0}, 0.0, 0.0, {}, 0.0});
+                if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+                for (int i = 0; i < update_count; i++) {
+                    simulationAdvance(simulation, pool, core_count, simulation->time_step, (int)ceil(1.2 / simulation->time_step / update_count), INFINITY);
+                    if (test == 2) simulation->last_correction_end = INFINITY;
+                    simulationUpdateStaticField(simulation, pool, core_count, test == 0 || (test == 1 && i == update_count - 1));
+                }
+                simulationElectricField(simulation, pool, core_count, fields[test > 0], n);
+                for (int i = 0; i < 2 * n * n && test > 0; i++) {
+                    highest = fmax(highest, fabs((double)fields[0][i]));
+                    (test == 1 ? max_error : max_change) = fmax(test == 1 ? max_error : max_change, fabs((double)(fields[1][i] - fields[0][i])));
+                }
+            }
+            printf("electric field left next to an obstacle, corrected at the end: difference %.1e of %.1e, and %.1e without it\n", max_error, highest, max_change);
+            check(max_error < 0.05 * max_change, "the field of a charge that leaves is not corrected");
         }
 
         // It attracts what has no charge, like the images that it makes: the one of glass is (epsilon - 1) / (epsilon + 1) times the one of a conductor.
@@ -3066,6 +3097,163 @@ int main() {
         printf("boundary drawn after moving: %d, %d and %d vertices, rms distance %.1e\n", start_count, counts[0], counts[1], sqrt(square_sum / common_count));
         check(start_count > 100 && abs(counts[0] - counts[1]) <= 2 && common_count >= counts[1] - 2 && sqrt(square_sum / common_count) < 0.01, "the boundary that is drawn is not where the shape is");
         }
+        scratch.used = 0;
+    }
+
+    // The lines of the electric field and the potential, against exact solutions
+    {
+        Potential* potential = memoryArenaPushArray<Potential>(&arena, 1);
+        potentialInitialize(potential, &arena);
+        ElectricLines* lines = memoryArenaPushArray<ElectricLines>(&arena, 1);
+        electricLinesInitialize(lines, &arena, max_cells, max_cells, MAX_THREADS);
+        uint16_t* phases[2];
+        for (uint16_t*& values : phases) values = memoryArenaPushArray<uint16_t>(&arena, 2 * (size_t)max_cells * max_cells + MAX_LINE_TILES * MAX_LINE_TILES * sizeof(LineTile) / sizeof(uint16_t));
+        const size_t lines_start = arena.used;
+        // Two charges of different sign, one moving. The stream function of each one at rest is the angle around it. With an obstacle only the values around both are checked
+        for (int test = 0; test < 3; test++) {
+            const int n = max_cells, vertices_per_side = test == 1 ? n / 2 : n;
+            arena.used = lines_start;
+            scratch.used = 0;
+            emptyScene(scene, {BOUNDARY_ABSORBING});
+            scene->wave_speed = 1.7;
+            const Vector2 places[2] = {{-0.313, 0.021}, {0.287, -0.154}};
+            const double charges[2] = {0.6, -0.3}, radius = 0.06;
+            for (int i = 0; i < 2; i++) sceneAddCharge(scene, places[i], radius, charges[i], {});
+            if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+            if (test == 2) simulationAdvance(simulation, pool, core_count, simulation->time_step, 40, INFINITY); // nothing should change
+            electricLinesStart(lines, &scratch, simulation);
+            electricLinesUpdate(lines, pool, core_count, simulation, vertices_per_side);
+            const double spacing = electricLinesSpacing(lines, simulation, 10.0);
+            check(fabs(spacing - 0.06) < 1e-12, "the charges don't have a whole number of lines");
+            electricLinesWritePhases(lines, pool, core_count, simulation, spacing, phases[0], vertices_per_side);
+            electricLinesUpdate(lines, pool, 1, simulation, vertices_per_side);
+            electricLinesWritePhases(lines, pool, 1, simulation, spacing, phases[1], vertices_per_side);
+            double sine = 0.0, cosine = 0.0, max_error = 0.0, square_sum = 0.0, max_change = 0.0;
+            int count = 0;
+            for (int pass = 0; pass < 2; pass++) {
+                for (int vertex = 0; vertex < vertices_per_side * vertices_per_side; vertex++) {
+                    const double x = (linePhaseCell(vertex % vertices_per_side, n / vertices_per_side) + 0.5) * 2.0 / n - 1.0, y = (linePhaseCell(vertex / vertices_per_side, n / vertices_per_side) + 0.5) * 2.0 / n - 1.0;
+                    double exact = 0.0, closest = INFINITY;
+                    for (int i = 0; i < 2; i++) {
+                        exact += charges[i] / spacing * atan2(y - places[i].y, x - places[i].x) / (2.0 * M_PI);
+                        closest = fmin(closest, hypot(x - places[i].x, y - places[i].y));
+                    }
+                    if (closest < 6.0 / n) continue;
+                    const double difference = phases[0][2 * vertex] / 65535.0 - exact;
+                    if (pass == 0) { // the average, as an angle
+                        sine += sin(2.0 * M_PI * difference);
+                        cosine += cos(2.0 * M_PI * difference);
+                        continue;
+                    }
+                    const double left = difference - atan2(sine, cosine) / (2.0 * M_PI), error = fabs(left - round(left)), change = (phases[0][2 * vertex] - phases[1][2 * vertex]) / 65535.0;
+                    max_error = fmax(max_error, error);
+                    square_sum += error * error;
+                    max_change = fmax(max_change, fabs(change - round(change)));
+                    count++;
+                }
+            }
+            printf("electric field lines of two charges, %d cells per vertex%s: errors %.1e of their distance, rms %.1e, %.1e with other threads\n", n / vertices_per_side, test == 2 ? ", after some steps" : "", max_error, sqrt(square_sum / count), max_change);
+            check(max_error < 0.05 && sqrt(square_sum / count) < 0.01 && max_change < 2e-3, "the lines of the electric field are not where they should");
+        }
+        // Without charges, the integral of the magnetic field
+        {
+            arena.used = lines_start;
+            scratch.used = 0;
+            emptyScene(scene, {BOUNDARY_NEUMANN});
+            sceneAddCircle(scene, SHAPE_OBSTACLE, scene->edge_conditions[0], {0.1, 0.05}, 0.3);
+            sceneAddPulse(scene, {-0.5, -0.2}, 0.12, 1.0);
+            const int n = max_cells;
+            if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+            electricLinesStart(lines, &scratch, simulation);
+            double* integrals = memoryArenaPushArray<double>(&arena, (size_t)n * n);
+            electricLinesUpdate(lines, pool, core_count, simulation, n);
+            for (int step = 0; step < 200; step++) {
+                for (int side = 0; side < 2; side++) { // trapezoids
+                    for (int cell = 0; cell < n * n; cell++) integrals[cell] += 0.5 * simulation->time_step * (double)simulationWave(simulation)[simulationCell(simulation, cell % n, cell / n)];
+                    if (side == 0) simulationAdvance(simulation, pool, core_count, simulation->time_step, 1, INFINITY);
+                }
+                electricLinesUpdate(lines, pool, core_count, simulation, n);
+            }
+            const double spacing = electricLinesSpacing(lines, simulation, 16.0);
+            electricLinesWritePhases(lines, pool, core_count, simulation, spacing, phases[0], n);
+            const double scale = sqrt(simulation->regular_coefficient) * simulation->cell_size / spacing;
+            double first = NAN, max_error = 0.0, lowest = INFINITY, highest = -INFINITY;
+            for (int cell = 0; cell < n * n; cell++) {
+                if (phases[0][2 * cell] == INVALID_PHASE) continue;
+                const double value = scale * integrals[cell], difference = phases[0][2 * cell] / 65535.0 - value;
+                if (isnan(first)) first = difference;
+                max_error = fmax(max_error, fabs(difference - first - round(difference - first)));
+                lowest = fmin(lowest, value);
+                highest = fmax(highest, value);
+            }
+            printf("electric field lines of a wave around an obstacle: %.1f lines, error %.1e of their distance\n", highest - lowest, max_error);
+            check(max_error < 0.05 && highest - lowest > 3.0, "the lines of a wave are not the integral of the magnetic field");
+        }
+        // The potential of a charge alone, next to a round conductor, next to a round wall with a fixed value, and next to an edge that conducts
+        for (int test = 0; test < 4; test++) {
+            double errors[2];
+            for (int i = 0; i < 2; i++) {
+                const int n = max_cells / 2 << i;
+                arena.used = lines_start;
+                scratch.used = 0;
+                emptyScene(scene, {test == 3 ? BOUNDARY_NEUMANN : BOUNDARY_ABSORBING});
+                const double wall_radius = 0.1, distance = 0.25, radius = 0.05;
+                const int wall = sceneAddBoundaryCondition(scene, {test == 1 ? BOUNDARY_NEUMANN : BOUNDARY_DIRICHLET, 0.0, 0.0, 0.0, 0.0, "wall"});
+                if (test == 1 || test == 2) sceneAddCircle(scene, SHAPE_OBSTACLE, wall, {0.0, 0.0}, wall_radius);
+                const Vector2 position = {distance, test == 3 ? -0.8 : 0.0};
+                sceneAddCharge(scene, position, radius, 1.0, {});
+                if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+                potentialStart(potential, &scratch, pool, core_count, simulation, scene);
+                potentialUpdate(potential, pool, core_count, simulation);
+                const int iteration_count = potential->iteration_count;
+                double sum = 0.0, exact_sum = 0.0, mean = 0.0;
+                int count = 0;
+                for (int pass = 0; pass < 2; pass++) {
+                    for (int sample = 0; sample < 64 * 64; sample++) {
+                        const double x = (sample % 64 + 0.5) / 64.0 - 0.5, y = (sample / 64 + 0.5) / 64.0 - 0.5 + (test == 3 ? -0.5 : 0.0);
+                        const double from_wall = hypot(x, y), from_charge = hypot(x - position.x, y - position.y);
+                        if (from_charge < 3.5 * radius || (test > 0 && test < 3 && from_wall < 1.15 * wall_radius)) continue;
+                        double exact = -log(from_charge) / (2.0 * M_PI);
+                        const double sign = test == 1 ? 1.0 : -1.0; // of the image in the inverse point, the one in the center is the opposite
+                        if (test == 1 || test == 2) exact += sign * (log(hypot(x - wall_radius * wall_radius / distance, y)) - log(from_wall)) / (2.0 * M_PI);
+                        if (test == 3) { // rows of images, close to enough
+                            exact = 0.0;
+                            for (int k = -60; k <= 60; k++) {
+                                const double image_x = 4.0 * floor((k + 1) / 2.0) + (k % 2 ? 2.0 - 4.0 : 0.0) + (k % 2 ? 2.0 - position.x - 2.0 : position.x);
+                                const double low = 0.25 * M_PI * (y - position.y), high = 0.25 * M_PI * (y + position.y - 2.0);
+                                const double square = pow(sinh(0.25 * M_PI * (x - image_x)), 2.0);
+                                exact += (k % 2 ? 1.0 : -1.0) * (log((square + pow(sin(low), 2.0)) / (square + pow(sin(high), 2.0)))) / (4.0 * M_PI);
+                            }
+                        }
+                        const double value = potentialAt(potential, x, y);
+                        if (pass == 0) {
+                            mean += value - exact;
+                            count++;
+                        } else {
+                            // A constant added changes nothing where no edge conducts
+                            const double difference = value - exact - (test == 3 ? 0.0 : mean / count);
+                            sum += difference * difference;
+                            exact_sum += exact * exact;
+                        }
+                    }
+                }
+                errors[i] = sqrt(sum / exact_sum);
+                // The same with other threads, and when nothing has changed it is already solved
+                const size_t value_count = (size_t)(potential->side + 1) * (potential->side + 1);
+                float* previous = memoryArenaPushArray<float>(&arena, value_count);
+                potentialStart(potential, &scratch, pool, core_count, simulation, scene);
+                potentialUpdate(potential, pool, core_count, simulation);
+                memcpy(previous, potential->values, value_count * sizeof(float));
+                potentialStart(potential, &scratch, pool, 3, simulation, scene);
+                potentialUpdate(potential, pool, 3, simulation);
+                check(memcmp(previous, potential->values, value_count * sizeof(float)) == 0, "the potential depends on the number of threads");
+                potentialUpdate(potential, pool, core_count, simulation);
+                check(iteration_count < 30 && potential->iteration_count <= 2, "the potential takes too many iterations");
+                if (i == 1) printf("potential %s: errors %.1e %.1e, %d iterations\n", test == 0 ? "of a charge" : test == 1 ? "next to a conductor" : test == 2 ? "next to a wall with a fixed value" : "in a box that conducts", errors[0], errors[1], iteration_count);
+            }
+            check(errors[1] < (DEBUG_BUILD ? 0.03 : 0.02), "the potential is not the exact one");
+        }
+        arena.used = arena_start;
         scratch.used = 0;
     }
 

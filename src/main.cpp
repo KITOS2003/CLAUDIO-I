@@ -1,8 +1,10 @@
 #include "base.h"
+#include "electric_lines.h"
 #include "gpu_simulation.h"
 #include "image_file.h"
 #include "interface.h"
 #include "memory_arena.h"
+#include "potential.h"
 #include "renderer.h"
 #include "scene_file.h"
 #include "simulation.h"
@@ -23,12 +25,14 @@
 #include "block_allocator.cpp"
 #include "camera.cpp"
 #include "cut_cells.cpp"
+#include "electric_lines.cpp"
 #include "gpu_simulation.cpp"
 #include "gpu_tables.cpp"
 #include "image_file.cpp"
 #include "interface.cpp"
 #include "linear_algebra.cpp"
 #include "memory_arena.cpp"
+#include "potential.cpp"
 #include "renderer.cpp"
 #include "scene.cpp"
 #include "scene_file.cpp"
@@ -112,7 +116,7 @@ int main(int argument_count, char** arguments) {
     int max_vertices_per_side = max_cells_per_side < 2048 ? max_cells_per_side : 2048;
     if (grid_size > max_vertices_per_side) max_vertices_per_side = grid_size;
     const size_t scratch_size = simulationScratchSize(max_cells_per_side);
-    MemoryArena arena = memoryArenaCreateFromSystem(simulationArenaSize(max_cells_per_side) + scratch_size + 7 * (size_t)max_vertices_per_side * max_vertices_per_side * sizeof(float) + 300 * 1024 * 1024);
+    MemoryArena arena = memoryArenaCreateFromSystem(simulationArenaSize(max_cells_per_side) + scratch_size + 7 * (size_t)max_vertices_per_side * max_vertices_per_side * sizeof(float) + 450 * 1024 * 1024);
     MemoryArena scratch = memoryArenaSplit(&arena, scratch_size);
     ThreadPool* pool = memoryArenaPushArray<ThreadPool>(&arena, 1);
     threadPoolInitialize(pool, &arena, max_thread_count);
@@ -144,6 +148,7 @@ int main(int argument_count, char** arguments) {
     interface->solid_height = 0.05f;
     interface->light_enabled = true;
     interface->averaging_time = 1.0;
+    interface->lines_per_charge = 16.0;
     for (bool& is_automatic : interface->other_automatic_ranges) is_automatic = true;
     interface->color_bar_enabled = true;
     interface->is_editing = starts_editing;
@@ -183,6 +188,12 @@ int main(int argument_count, char** arguments) {
     interface->averages = averages;
     interface->flows = flows;
     interface->electric_field = electric_field;
+    Potential* potential = memoryArenaPushArray<Potential>(&arena, 1);
+    potentialInitialize(potential, &arena);
+    ElectricLines* electric_lines = memoryArenaPushArray<ElectricLines>(&arena, 1);
+    electricLinesInitialize(electric_lines, &arena, max_cells_per_side, max_vertices_per_side, max_thread_count);
+    bool had_field_lines = false, had_equipotentials = false;
+    double last_lines_per_charge = interface->lines_per_charge;
     const size_t simulation_arena_start = arena.used;
     const size_t simulation_scratch_start = scratch.used;
     SimulationStatus* status = &interface->status;
@@ -215,7 +226,8 @@ int main(int argument_count, char** arguments) {
 
         // The graphics device only has the waves. What is asked for later moves the simulation to the processor
         {
-            const bool needs_processor = interface->dragged_shape >= 0 || interface->quantity != QUANTITY_WAVE || interface->probe_count > 0 || interface->has_profile || interface->flow_arrows_enabled || interface->field_arrows_enabled;
+            const bool needs_processor = interface->dragged_shape >= 0 || interface->quantity != QUANTITY_WAVE || interface->probe_count > 0 || interface->has_profile || interface->flow_arrows_enabled || interface->field_arrows_enabled
+                || interface->settings.field_lines_enabled || interface->settings.equipotentials_enabled;
             const bool is_slow = interface->simulation_device == SIMULATION_DEVICE_AUTOMATIC && gpuSimulationIsSlow(gpu);
             if (interface->simulation_device != last_simulation_device) {
                 last_simulation_device = interface->simulation_device;
@@ -280,6 +292,10 @@ int main(int argument_count, char** arguments) {
                 status->cells_per_side = (int)interface->settings.grid_size * interface->cells_per_vertex;
                 gpuSimulationStop(gpu); // it reads the simulation
                 status->is_valid = simulationInitialize(simulation, &arena, &scratch, pool, interface->thread_count, scene, status->cells_per_side, max_thread_count, status->error, sizeof(status->error));
+                if (status->is_valid) {
+                    potentialStart(potential, &scratch, pool, interface->thread_count, simulation, scene);
+                    electricLinesStart(electric_lines, &scratch, simulation);
+                }
                 status->time_step = simulation->time_step;
                 status->speed_ratio = 1.0;
                 status->notice = nullptr;
@@ -331,6 +347,13 @@ int main(int argument_count, char** arguments) {
             last_quantity = interface->quantity;
             outdated_frame_count = MAX_FRAMES_IN_FLIGHT;
         }
+        {
+            const RenderSettings* settings = &interface->settings;
+            if (settings->field_lines_enabled != had_field_lines || settings->equipotentials_enabled != had_equipotentials || interface->lines_per_charge != last_lines_per_charge) outdated_frame_count = MAX_FRAMES_IN_FLIGHT;
+            had_field_lines = settings->field_lines_enabled;
+            had_equipotentials = settings->equipotentials_enabled;
+            last_lines_per_charge = interface->lines_per_charge;
+        }
         if (interface->should_restart_average) outdated_frame_count = MAX_FRAMES_IN_FLIGHT;
         const bool restarts_flow = interface->should_restart_average || !interface->has_flows;
 
@@ -339,16 +362,37 @@ int main(int argument_count, char** arguments) {
             glfwWaitEventsTimeout(0.1);
             continue;
         }
-        if (status->is_valid && outdated_frame_count > 0 && !gpu->has_started) {
+        // Paused there is time for the exact static field
+        const bool needs_correction = interface->is_paused && simulation->uncorrected_charge_count > 0;
+        if (status->is_valid && (outdated_frame_count > 0 || needs_correction) && !gpu->has_started) {
             const bool has_vectors = interface->settings.view_mode == VIEW_MODE_2D && !interface->is_editing && (interface->flow_arrows_enabled || interface->field_arrows_enabled || interface->has_profile);
-            if (has_vectors || interface->quantity == QUANTITY_ENERGY || interface->quantity == QUANTITY_AVERAGE_ENERGY || interface->quantity == QUANTITY_ENERGY_FLOW || interface->quantity == QUANTITY_ELECTRIC_FIELD) {
-                simulationUpdateStaticField(simulation, pool, interface->thread_count);
+            if (has_vectors || interface->settings.field_lines_enabled || interface->quantity == QUANTITY_ENERGY || interface->quantity == QUANTITY_AVERAGE_ENERGY || interface->quantity == QUANTITY_ENERGY_FLOW || interface->quantity == QUANTITY_ELECTRIC_FIELD) {
+                simulationUpdateStaticField(simulation, pool, interface->thread_count, interface->is_paused);
+                if (needs_correction) outdated_frame_count = MAX_FRAMES_IN_FLIGHT;
             }
+        }
+        // The lines, and the potential that they or the colors need
+        if (status->is_valid && outdated_frame_count > 0 && !gpu->has_started) {
+            RenderSettings* settings = &interface->settings;
+            const int vertices_per_side = (int)settings->grid_size, cells_per_vertex = simulation->cells_per_side / vertices_per_side;
+            uint16_t* phases = renderer->frames[renderer->frame_index].phases;
+            settings->line_shift = cells_per_vertex % 2 ? 0.0f : 0.5f / (float)cells_per_vertex;
+            if (settings->equipotentials_enabled || interface->quantity == QUANTITY_POTENTIAL) potentialUpdate(potential, pool, interface->thread_count, simulation);
+            if (settings->field_lines_enabled) electricLinesUpdate(electric_lines, pool, interface->thread_count, simulation, vertices_per_side);
+            if (settings->field_lines_enabled || settings->equipotentials_enabled) {
+                const double spacing = electricLinesSpacing(electric_lines, simulation, interface->lines_per_charge);
+                if (settings->field_lines_enabled) electricLinesWritePhases(electric_lines, pool, interface->thread_count, simulation, spacing, phases, vertices_per_side);
+                if (settings->equipotentials_enabled) potentialWritePhases(potential, pool, interface->thread_count, simulation, spacing, phases, vertices_per_side);
+            }
+            interface->line_notice = settings->field_lines_enabled && !electric_lines->is_valid ? "Too many obstacles for field lines" : nullptr;
         }
         if (outdated_frame_count == 0) {
             // This frame already has them
         } else if (status->is_valid && interface->quantity == QUANTITY_ENERGY_FLOW) {
             interface->should_restart_average = false; // see below
+        } else if (status->is_valid && interface->quantity == QUANTITY_POTENTIAL) {
+            interface->should_restart_average = false;
+            interface->settings.max_amplitude = potentialWriteVertices(potential, pool, interface->thread_count, simulation, averages, amplitudes, (int)interface->settings.grid_size, SOLID_AMPLITUDE);
         } else if (status->is_valid && interface->quantity != QUANTITY_WAVE) {
             // All the time counts the same until the averages have as much as they remember
             float weight = 1.0f;

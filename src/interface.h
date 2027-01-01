@@ -136,6 +136,8 @@ struct Interface {
     const float* electric_field; // see simulationElectricField
     bool has_electric_field;     // like has_flows
     bool field_arrows_enabled;   // never together with the ones of the flow
+    double lines_per_charge;     // of the field lines and the equipotential ones, see electricLinesSpacing
+    const char* line_notice;     // written by the main program, why there are no lines. Null if there are
     bool charges_are_shown;      // in the simulation. The editor always does
     bool orbit_enabled;
     Quantity quantity; // what is shown

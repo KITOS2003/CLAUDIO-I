@@ -498,7 +498,7 @@ static void testInput13(Interface* i) {
     // quantities
     PRESS(70, ImGuiKey_V) if (f == 90) { expect(i->quantity == QUANTITY_AVERAGE_AMPLITUDE && i->automatic_range, "V changes what is shown"); float highest = 0; for (int k = 0; k < 128 * 128; k++) highest = fmaxf(highest, isnan(shownValue(i, i->quantity, (k % 128 + 0.5) / 64 - 1, (k / 128 + 0.5) / 64 - 1)) ? 0 : shownValue(i, i->quantity, (k % 128 + 0.5) / 64 - 1, (k / 128 + 0.5) / 64 - 1));
         expect(highest == i->settings.max_amplitude && highest > 0 && i->settings.amplitude_range >= highest, "the automatic range follows the maximum"); }
-    PRESS(91, ImGuiKey_V) PRESS(95, ImGuiKey_V) PRESS(99, ImGuiKey_V) if (f == 102) expect(i->quantity == QUANTITY_ENERGY_FLOW && i->has_flows, "V arrives at the energy flow"); PRESS(103, ImGuiKey_V) if (f == 106) expect(i->quantity == QUANTITY_ELECTRIC_FIELD && i->settings.max_amplitude > 0, "then the electric field"); PRESS(107, ImGuiKey_V) if (f == 110) expect(i->quantity == QUANTITY_WAVE && i->settings.amplitude_range == 0.6f && !i->automatic_range, "each quantity keeps its range");
+    PRESS(91, ImGuiKey_V) PRESS(95, ImGuiKey_V) PRESS(99, ImGuiKey_V) if (f == 102) expect(i->quantity == QUANTITY_ENERGY_FLOW && i->has_flows, "V arrives at the energy flow"); PRESS(103, ImGuiKey_V) if (f == 106) expect(i->quantity == QUANTITY_ELECTRIC_FIELD && i->settings.max_amplitude > 0, "then the electric field"); PRESS(107, ImGuiKey_V) if (f == 109) { expect(i->quantity == QUANTITY_POTENTIAL && i->settings.max_amplitude == 0.0f, "then the potential, that is 0 without charges"); io->AddKeyEvent(ImGuiKey_V, true); } if (f == 110) io->AddKeyEvent(ImGuiKey_V, false); if (f == 112) expect(i->quantity == QUANTITY_WAVE && i->settings.amplitude_range == 0.6f && !i->automatic_range, "each quantity keeps its range");
     // images
     PRESS(106, ImGuiKey_P) if (f == 116) { expect(saved(i, ".png"), "P saves an image"); rename(i->saved_message + 6, "build/tools/checks.png"); }
     if (f == 118) { ImVec2 b = ImVec2(20, 10); io->AddMousePosEvent(b.x, b.y); } if (f == 120) DOWN; if (f == 122) UP;
@@ -678,7 +678,9 @@ static void testInput19(Interface* i) {
     // the switch of their dots
     if (f == 4022) { expect(i->charges_are_shown, "the charges are shown"); io->AddMousePosEvent(25, 582); } if (f == 4023) DOWN; if (f == 4024) UP;
     // the option of relativity
+    if (f == 4025) { i->settings.field_lines_enabled = i->settings.equipotentials_enabled = true; i->quantity = QUANTITY_POTENTIAL; }
     if (f == 4028) expect(!i->charges_are_shown, "and they can be hidden");
+    if (f == 4028) { expect(!i->line_notice && i->settings.max_amplitude > 0.0f, "the lines and the potential of the charges are shown"); i->settings.field_lines_enabled = i->settings.equipotentials_enabled = false; i->quantity = QUANTITY_WAVE; }
     if (f == 4029) { i->is_editing = true; selectItems(i, {}); } if (f == 4030) io->AddMousePosEvent(25, 235); if (f == 4032) DOWN; if (f == 4034) UP;
     if (f == 4045) { expect(s->charges_are_relativistic == 1 && ok && i->simulation->has_relativistic_charges, "the charges can be relativistic"); c->motion.velocity = {1.5, 0.0}; }
     if (f == 4050) { expect(strstr(i->status.error, "relativistic") != nullptr, "then they can't start faster than light"); printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }

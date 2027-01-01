@@ -128,7 +128,7 @@ static void setCondition(Scene* scene, uint64_t shapes, int condition) {
     }
 }
 
-static const char* const QUANTITY_NAMES[] = {"Magnetic field", "Magnetic amplitude", "Energy", "Average energy", "Energy flow", "Electric field"};
+static const char* const QUANTITY_NAMES[] = {"Magnetic field", "Magnetic amplitude", "Energy", "Average energy", "Energy flow", "Electric field", "Electric potential"};
 static const char* const PALETTE_NAMES[] = {"Blue and red", "Ice and fire", "Purple and green", "Gray"};
 #define PALETTE_COLOR(red, green, blue) {red, green, blue}
 static const float PALETTE_COLORS[][3] = {
@@ -1260,12 +1260,27 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             ImGui::SetItemTooltip("Where the energy goes, on average, over what is shown.\nTheir length grows like the amplitude of the waves that carry it");
             if (ImGui::Checkbox("Electric field arrows", &interface->field_arrows_enabled)) interface->flow_arrows_enabled = false;
             ImGui::SetItemTooltip("The one of this moment, over what is shown. Four times stronger is twice as long");
+        }
+        {
             bool has_charges = false;
             for (int i = 0; i < interface->scene->pulse_count; i++) has_charges = has_charges || interface->scene->pulses[i].is_charge;
-            if (has_charges) {
+            if (has_charges && settings->view_mode == VIEW_MODE_2D) {
                 ImGui::Checkbox("Charges", &interface->charges_are_shown);
                 ImGui::SetItemTooltip("A dot where each one is: the positive ones red, and the negative ones blue and smaller");
             }
+            ImGui::Checkbox("Electric field lines", &settings->field_lines_enabled);
+            ImGui::SetItemTooltip("The ones of this moment. They are closer where the field is stronger,\nand only start and end in charges and conductors");
+            ImGui::BeginDisabled(!has_charges);
+            ImGui::Checkbox("Equipotential lines", &settings->equipotentials_enabled);
+            ImGui::SetItemTooltip("Of the electric potential of the charges, without the field of the waves");
+            ImGui::EndDisabled();
+            if (settings->field_lines_enabled || (settings->equipotentials_enabled && has_charges)) {
+                const double min_lines = 1.0, max_lines = 64.0;
+                ImGui::SliderScalar("Line density", ImGuiDataType_Double, &interface->lines_per_charge, &min_lines, &max_lines, "%.0f", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
+                ImGui::SetItemTooltip("Lines that come out of the strongest charge. There can be more for the others\nto have a whole number, and less if there are many charges");
+                if (interface->line_notice) ImGui::TextDisabled("%s", interface->line_notice);
+            }
+            if (interface->quantity == QUANTITY_POTENTIAL && !has_charges) ImGui::TextDisabled("Without charges there is no potential");
         }
         if (interface->has_flows || interface->quantity == QUANTITY_AVERAGE_AMPLITUDE || interface->quantity == QUANTITY_AVERAGE_ENERGY) {
             double min_time = 0.05, max_time = 20.0;
@@ -1296,7 +1311,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
 
         ImGui::SeparatorText("Colors");
         ImGui::Combo("Palette", &settings->palette, PALETTE_NAMES, ARRAY_COUNT(PALETTE_NAMES));
-        if (ImGui::SliderFloat("Color range", &settings->amplitude_range, 0.001f, interface->quantity == QUANTITY_ENERGY || interface->quantity == QUANTITY_AVERAGE_ENERGY || interface->quantity == QUANTITY_ENERGY_FLOW || interface->quantity == QUANTITY_ELECTRIC_FIELD ? 1e5f : 5.0f, "%.3g", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp)) interface->automatic_range = false;
+        if (ImGui::SliderFloat("Color range", &settings->amplitude_range, 0.001f, interface->quantity == QUANTITY_ENERGY || interface->quantity == QUANTITY_AVERAGE_ENERGY || interface->quantity == QUANTITY_ENERGY_FLOW || interface->quantity == QUANTITY_ELECTRIC_FIELD || interface->quantity == QUANTITY_POTENTIAL ? 1e5f : 5.0f, "%.3g", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp)) interface->automatic_range = false;
         ImGui::SetItemTooltip("Amplitude with the most intense color");
         ImGui::SliderFloat("Weak fields", &interface->weak_wave_boost, 1.0f, 100.0f, "x %.3g", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
         ImGui::SetItemTooltip("How much stronger they look, to see them next to strong ones.\nx 1 is a linear scale");
@@ -3503,8 +3518,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
 
     if (interface->color_bar_enabled) {
         const float curvature = settings->color_curvature, range = settings->amplitude_range;
-        // Only the waves have negative values
-        const bool has_negatives = interface->quantity == QUANTITY_WAVE;
+        const bool has_negatives = interface->quantity == QUANTITY_WAVE || interface->quantity == QUANTITY_POTENTIAL;
         const float half_height = has_negatives ? 90.0f : 180.0f, text_height = ImGui::GetTextLineHeight();
         const ImVec2 high = ImVec2(view_position.x + view_size.x - 14.0f, view_position.y + view_size.y - 56.0f);
         const ImVec2 low = ImVec2(high.x - 14.0f, high.y - 180.0f);
@@ -3586,7 +3600,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             if (interface->has_profile) {
                 ImGui::TextDisabled("%s along the line, from its white end", QUANTITY_NAMES[interface->quantity]);
                 const PlotLine line = {distances, profile, profile_count, IM_COL32(230, 232, 238, 255)};
-                drawPlot("distance", &line, 1, 0.0f, (float)length, interface->quantity == QUANTITY_WAVE);
+                drawPlot("distance", &line, 1, 0.0f, (float)length, interface->quantity == QUANTITY_WAVE || interface->quantity == QUANTITY_POTENTIAL);
                 if (interface->has_flows) ImGui::Text("Power across the line, on average: %.4g", fabs(powerAcrossProfile(interface)));
                 else ImGui::TextDisabled("Power across the line, only in 2D");
                 ImGui::SetItemTooltip("Energy that crosses it per unit of time, towards the side of the arrow");

@@ -1,5 +1,6 @@
 #include "renderer.h"
 #include "base.h"
+#include "electric_lines.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -29,6 +30,8 @@ struct GridPushConstants {
     Vector3 camera_position;
     float solid_height;
     float light_strength;
+    uint32_t shown_lines; // the first bit for the field lines and the second one for the equipotential ones
+    float line_shift;
 };
 
 // The grid is drawn in blocks of this size, see shaders/grid.vert
@@ -367,15 +370,18 @@ void rendererInitialize(Renderer* renderer, MemoryArena* scratch, GLFWwindow* wi
     // Amplitude buffers, one per frame in flight, all in the same allocation
     {
         VkBufferCreateInfo buffer_info = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        buffer_info.size = (VkDeviceSize)max_grid_size * max_grid_size * sizeof(float);
+        const VkDeviceSize amplitude_size = (VkDeviceSize)max_grid_size * max_grid_size * sizeof(float);
         buffer_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
         for (FrameResources& frame : renderer->frames) {
+            buffer_info.size = amplitude_size;
             vulkanCheck(vkCreateBuffer(renderer->device, &buffer_info, nullptr, &frame.amplitude_buffer), "vkCreateBuffer");
+            buffer_info.size = amplitude_size + MAX_LINE_TILES * MAX_LINE_TILES * sizeof(LineTile); // two numbers of 16 bits, and the tiles
+            vulkanCheck(vkCreateBuffer(renderer->device, &buffer_info, nullptr, &frame.phase_buffer), "vkCreateBuffer");
         }
         VkMemoryRequirements requirements;
-        vkGetBufferMemoryRequirements(renderer->device, renderer->frames[0].amplitude_buffer, &requirements);
+        vkGetBufferMemoryRequirements(renderer->device, renderer->frames[0].phase_buffer, &requirements); // the biggest ones
         VkDeviceSize stride = (requirements.size + requirements.alignment - 1) & ~(requirements.alignment - 1);
-        renderer->amplitude_memory = allocateGpuMemory(renderer, stride * MAX_FRAMES_IN_FLIGHT, requirements.memoryTypeBits,
+        renderer->amplitude_memory = allocateGpuMemory(renderer, 2 * stride * MAX_FRAMES_IN_FLIGHT, requirements.memoryTypeBits,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         void* mapped;
         vulkanCheck(vkMapMemory(renderer->device, renderer->amplitude_memory, 0, VK_WHOLE_SIZE, 0, &mapped), "vkMapMemory");
@@ -383,6 +389,9 @@ void rendererInitialize(Renderer* renderer, MemoryArena* scratch, GLFWwindow* wi
             vulkanCheck(vkBindBufferMemory(renderer->device, renderer->frames[i].amplitude_buffer, renderer->amplitude_memory, stride * i),
                         "vkBindBufferMemory");
             renderer->frames[i].amplitudes = (float*)((uint8_t*)mapped + stride * i);
+            const VkDeviceSize phase_offset = stride * (MAX_FRAMES_IN_FLIGHT + i);
+            vulkanCheck(vkBindBufferMemory(renderer->device, renderer->frames[i].phase_buffer, renderer->amplitude_memory, phase_offset), "vkBindBufferMemory");
+            renderer->frames[i].phases = (uint16_t*)((uint8_t*)mapped + phase_offset);
         }
     }
 
@@ -402,14 +411,14 @@ void rendererInitialize(Renderer* renderer, MemoryArena* scratch, GLFWwindow* wi
         vulkanCheck(vkBindBufferMemory(renderer->device, renderer->occlusion_buffer, renderer->occlusion_memory, stride), "vkBindBufferMemory");
     }
 
-    // Descriptors: the amplitudes, the ambient occlusion and its heights
+    // Descriptors: the amplitudes, the ambient occlusion, its heights, and the phases of the lines
     {
-        VkDescriptorSetLayoutBinding bindings[3] = {};
+        VkDescriptorSetLayoutBinding bindings[4] = {};
         for (uint32_t i = 0; i < ARRAY_COUNT(bindings); i++) {
             bindings[i].binding = i;
             bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             bindings[i].descriptorCount = 1;
-            bindings[i].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
+            bindings[i].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT; // all have to be the same, one write fills them
         }
         VkDescriptorSetLayoutCreateInfo layout_info = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         layout_info.bindingCount = ARRAY_COUNT(bindings);
@@ -431,10 +440,11 @@ void rendererInitialize(Renderer* renderer, MemoryArena* scratch, GLFWwindow* wi
             allocate_info.pSetLayouts = &renderer->descriptor_set_layout;
             vulkanCheck(vkAllocateDescriptorSets(renderer->device, &allocate_info, &frame.descriptor_set), "vkAllocateDescriptorSets");
 
-            VkDescriptorBufferInfo buffer_infos[3] = {
+            VkDescriptorBufferInfo buffer_infos[4] = {
                 {frame.amplitude_buffer, 0, VK_WHOLE_SIZE},
                 {renderer->occlusion_buffer, 0, VK_WHOLE_SIZE},
                 {renderer->occlusion_heights_buffer, 0, VK_WHOLE_SIZE},
+                {frame.phase_buffer, 0, VK_WHOLE_SIZE},
             };
             VkWriteDescriptorSet write = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
             write.dstSet = frame.descriptor_set;
@@ -656,6 +666,8 @@ void rendererEndFrame(Renderer* renderer, const RenderSettings* settings, Captur
     push_constants.amplitude_range = settings->amplitude_range;
     push_constants.palette = (uint32_t)settings->palette;
     push_constants.color_curvature = settings->color_curvature;
+    push_constants.shown_lines = (uint32_t)settings->field_lines_enabled | (uint32_t)settings->equipotentials_enabled << 1;
+    push_constants.line_shift = settings->line_shift;
     if (settings->view_mode == VIEW_MODE_3D) {
         push_constants.view_projection = cameraViewProjection(&settings->camera, width / height);
         push_constants.height_scale = settings->height_scale;
@@ -930,6 +942,7 @@ void rendererShutdown(Renderer* renderer) {
         vkDestroySemaphore(device, frame.image_available, nullptr);
         vkDestroyFence(device, frame.finished, nullptr);
         vkDestroyBuffer(device, frame.amplitude_buffer, nullptr);
+        vkDestroyBuffer(device, frame.phase_buffer, nullptr);
     }
     vkDestroyBuffer(device, renderer->capture_buffer, nullptr);
     vkFreeMemory(device, renderer->capture_memory, nullptr);

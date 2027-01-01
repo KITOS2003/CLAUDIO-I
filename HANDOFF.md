@@ -120,6 +120,34 @@ the user: first everything with still shapes, then the graphics card, and shapes
 - Computing it takes longer the start of scenes with charges: at 1024 from 0.07 to 0.3 seconds in total, the most in `smith_purcell` (0.03 before)
 - Sources are integrated too. In a closed box w grows like the average of H by the time, the same everywhere: it changes nothing
 
+## Electric field lines and potential (2027-01-01)
+
+Asked by the user as the first visual improvements. Chosen without asking, open to their review: everything under "Choices".
+
+- `src/electric_lines.*`: the field lines are where the stream function of D has a constant value, the sum of the slopes along any path through the fluid.
+  Without charges it is the integral of H. Each column is added up in parallel, and `SectionLink` joins the columns and what obstacles
+  separate. It is the exact field, also with waves: the kinks that charges send when they accelerate are there
+- Around a charge the sum changes by its charge, and the lines only match if that is a whole number of them: `electricLinesSpacing` looks for a number of lines
+  that is good for all the charges. Inside of the Gaussian it depends on the path, so there it is replaced by the field of a point (`pointChargeDifference`).
+  In plasmas with wide ions the lines are the ones of point charges in the same places. Errors against the exact ones: 2e-4 of the distance between lines at 256 cells
+- `src/potential.*`: div(epsilon grad phi) = -rho with the charges where they are now (Coulomb gauge), in up to 512 x 512 points. Conjugate gradients with the multigrid
+  cycle of the static field, now `fieldLevelsPrepare` and `fieldLevelsCycle`, and the previous solution as the start: 3 to 12 iterations per frame. It doesn't read the fields
+- Both go to the graphics card as phases of 16 bits for each vertex (`linePhase`), and `shaders/grid.frag` draws the lines, in 2D and 3D. Where they are too close they fade away
+- `simulation->charges` only has the ones that move, `simulationShownCharges` gives all of them
+- Near a charge the phase turns too fast to be interpolated, and the lines were broken there. After the phases go the charges that are close to each tile (`LineTile`, up to 4,
+  128 x 128 tiles): the shader adds their exact turns and only interpolates the rest, so the lines arrive at the center. If one is missing in a tile only the interpolation is worse
+- A charge that fades at an absorbing edge leaves a static field that has to be taken away, and with the lines on it was solved in every frame: 24 ms at 1024 and 90 at 2048.
+  Now `updateStaticField` only adds the field of empty space (`STATIC_FIELD_EMPTY_SPACE`, 1 to 3 ms at 1024, 5 to 11 at 2048), that is exact if there are no obstacles or lenses (`is_uniform`).
+  With them `STATIC_FIELD_CORRECTION` solves the rest when nothing is fading, or if it takes little of the time: a stop of 0.1 s at 1024 and 0.5 s at 2048 for each charge that leaves.
+  To remove it, it would have to be solved in several frames, with its own memory. Paused, it is exact. With free charges the steps do it, as before, but without solving if it is uniform
+- Choices: Coulomb gauge, so waves alone have no potential and the equipotential lines are only perpendicular to the field lines without waves. The same flux between lines of both
+  kinds, so they make squares. 16 lines for the strongest charge, and less if all of them have more than 1500
+- Not exact: what charges induce in glass and conductors is not seen by the potential at absorbing edges (1% next to a round conductor of radius 0.1). While a charge fades at an absorbing edge, or
+  enters a conductor, its lines are not a whole number and there is a seam up or down from it. In periodic domains that are not neutral, what is spread everywhere also leaves seams
+- Shapes that move: both are prepared when the simulation starts (`electricLinesStart`, `potentialStart`), with them it would have to be done as they move
+- ms per frame, 8 threads, with both: 1024, 8 with few charges, 11 in `smith_purcell`, 18 to 28 with thousands; 2048, 18 and up to 53. In the program `bound_pair` has 60 fps at 1024 and 26 at 2048.
+  To gain time at 2048: half of the vertices for the lines, that is more than the pixels of most screens
+
 ## Scene browser
 
 - "Scenes" in the menu bar, Ctrl+O. The directories in `scenes` are its categories, and the comments at the start of each file its
