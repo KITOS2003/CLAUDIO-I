@@ -336,6 +336,7 @@ void electricLinesUpdate(ElectricLines* lines, ThreadPool* pool, int thread_coun
 
 double electricLinesSpacing(ElectricLines* lines, const Simulation* simulation, double lines_per_charge) {
     if (simulation->charge_count + simulation->still_charge_count == 0) {
+        if (!lines->is_valid) return 1.0;
         // From the highest value to the lowest one there are less than around a charge, because in a wave they are in half of its length
         const int vertices_per_side = lines->vertices_per_side, step = (vertices_per_side + 255) / 256;
         double lowest = INFINITY, highest = -INFINITY;

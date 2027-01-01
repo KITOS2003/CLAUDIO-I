@@ -750,6 +750,9 @@ Visualization update, 2026-12-30
   Use `simulationCell` to find a cell of the domain. `CutCells` only has the domain, with its own stride
 - The layers repeat the last cells of the domain, so lenses and walls that cross an edge go on in them. The
   absorption of each edge follows its fastest medium
+- After the waves leave, a static electric field stays and enters slowly from the edges. Seen by the user in `shield` on 2027-01-01, it is the same with an empty scene, with any resolution and in `double`: after a pulse of 2 it
+  is 1e-4 at the edges from t = 15 to 40 and goes down after it, where the exact one would be 1e-7. H is right. The automatic range of the colors goes down to 1e-4, so it fills all the colors. To solve it the layers need the
+  frequency shift, see "The analogy with electromagnetism"
 - Absorbing boundaries of shapes are still the simple condition, and reflect as before
 - Rejected: gradual damping, it needs layers longer than the wave (80 cells still reflect 25% at 75 degrees), and
   stretching the coordinates too, that doesn't help

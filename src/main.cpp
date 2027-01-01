@@ -400,7 +400,9 @@ int main(int argument_count, char** arguments) {
             uint16_t* phases = renderer->frames[renderer->frame_index].phases;
             settings->line_shift = cells_per_vertex % 2 ? 0.0f : 0.5f / (float)cells_per_vertex;
             if (settings->equipotentials_enabled || interface->quantity == QUANTITY_POTENTIAL) potentialUpdate(potential, pool, interface->thread_count, simulation);
-            if (settings->field_lines_enabled) electricLinesUpdate(electric_lines, pool, interface->thread_count, simulation, vertices_per_side);
+            // Without charges the distance between lines comes from the values of the field lines, also for the equipotential ones
+            const bool has_charges = simulation->charge_count + simulation->still_charge_count > 0;
+            if (settings->field_lines_enabled || (settings->equipotentials_enabled && !has_charges)) electricLinesUpdate(electric_lines, pool, interface->thread_count, simulation, vertices_per_side);
             if (settings->field_lines_enabled || settings->equipotentials_enabled) {
                 const double spacing = electricLinesSpacing(electric_lines, simulation, interface->lines_per_charge);
                 if (settings->field_lines_enabled) electricLinesWritePhases(electric_lines, pool, interface->thread_count, simulation, spacing, phases, vertices_per_side);
