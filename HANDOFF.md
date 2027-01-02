@@ -488,7 +488,7 @@ ms per step with 8 threads and closed edges. The time step is also a bit smaller
 | 2048 | a long bar that turns and a circle | 1.67 | 4.86 | 9.01 |
 | 2048 | eight bars | 1.97 | 7.53 | 14.43 |
 
-## Circuits (branch `circuits`, 2027-01-02)
+## Circuits (branch `circuits`, merged into main on 2027-01-02)
 
 Agreed with the user. Steps: 1. batteries, 2. scenes, 3. AC (`E0 cos wt`) and a smooth start as an option, and meters of voltage and of current. All done. And then, also
 asked for by the user: switches, the power of each element, readings of AC, and meters of charge and of magnetic flux. All done too, in the same branch.
@@ -622,6 +622,8 @@ is for later, and the version for the processor stays. See Speed.
 13. **Make the electric field lines and the equipotential lines faster. Asked by the user on 2027-01-02.** They drop the frames per second massively, even when the simulation has time left. With both, on
     2027-01-01: from 8 to 28 ms per frame at 1024 and from 18 to 53 at 2048, see "Electric field lines and potential". Scenes with conductors came later and weren't measured. First find which part it is. Where to look: in `main.cpp`, each frame with a change does `simulationUpdateStaticField`, `electricLinesUpdate`, `electricLinesWritePhases`, `potentialUpdate` and `potentialWritePhases`, and then the
     shader draws the lines from the phases. Without charges the equipotential lines also need `electricLinesUpdate`, only for the distance between them
+14. **Investigate the charge noise that appears in between the plates of a capacitor. Asked by the user on 2027-01-02.** There is only vacuum there, so there should be no charge. Not looked at yet, the cause is not known. To
+    see it: the scenes with a capacitor in `scenes/circuits` (`capacitor`, `oscillator`, `resonance`, `switches`) with "Charge" in "Show"
 
 The user has more minor fixes, for a new session.
 
