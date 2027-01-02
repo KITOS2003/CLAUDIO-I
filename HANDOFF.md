@@ -552,6 +552,11 @@ is for later, and the version for the processor stays. See Speed.
    - Check it as now, against charges that are really small in a finer grid (the test of the collisions in `src/tests.cpp`, with higher speeds), and the cost in `filaments`
 9. Try `two_streams` with relativity, proposed and not answered yet. First check that its instability still grows like in theory (1.1, and 1.09 in theory, without it)
 10. `tools/screenshot.sh` crashes with scenes of moving shapes (`scan`), that are disabled. The program doesn't
+11. **Make the map of "Work and heat" faster. Asked by the user on 2027-01-01.** With 5000 charges it takes 19 ms per frame at 1024 and 58 at 2048, and the electric field 2.3 and 9.6. It is done in `writeQuantityTask`, `computeOwnFields`
+   and `computeChargeMoments`. Ideas, none of them measured:
+   - Each row looks at all the charges, and the current has it too (8 and 21 ms). A list by rows, like `findRowCharges`, that can't be used as it is: its table is the one of `SHOWN_MOMENTS`, and is empty before the first step
+   - `computeChargeMoments` and `computeOwnFields` use a single thread
+   - The own field takes more than half. Its exponentials are computed again in each row, the cells in the corners of its square don't matter, and slow charges could share a table of the field of Coulomb for each radius
 
 The user has more minor fixes, for a new session.
 
