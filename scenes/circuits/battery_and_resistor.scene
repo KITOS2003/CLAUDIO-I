@@ -10,21 +10,6 @@ edges absorbing absorbing absorbing absorbing
 
 shape lens rectangle
     speed 1
-    conductivity 1000
-    line absorbing -0.65 -0.55 0.65 -0.55
-    line absorbing 0.65 -0.55 0.65 0.55
-    line absorbing 0.65 0.55 -0.65 0.55
-    line absorbing -0.65 0.55 -0.65 -0.55
-
-shape lens rectangle
-    speed 1
-    line absorbing -0.55 -0.45 0.55 -0.45
-    line absorbing 0.55 -0.45 0.55 0.45
-    line absorbing 0.55 0.45 -0.55 0.45
-    line absorbing -0.55 0.45 -0.55 -0.45
-
-shape lens rectangle
-    speed 1
     conductivity 200
     electromotive 1.6 90
     line absorbing -0.65 -0.15 -0.55 -0.15
@@ -39,3 +24,51 @@ shape lens rectangle
     line absorbing 0.65 -0.2 0.65 0.2
     line absorbing 0.65 0.2 0.55 0.2
     line absorbing 0.55 0.2 0.55 -0.2
+
+shape lens rectangle
+    speed 1
+    conductivity 1000
+    line absorbing -0.65 0.45 0.65 0.45
+    line absorbing 0.65 0.45 0.65 0.55
+    line absorbing 0.65 0.55 -0.65 0.55
+    line absorbing -0.65 0.55 -0.65 0.45
+
+shape lens rectangle
+    speed 1
+    conductivity 1000
+    line absorbing -0.65 -0.55 0.65 -0.55
+    line absorbing 0.65 -0.55 0.65 -0.45
+    line absorbing 0.65 -0.45 -0.65 -0.45
+    line absorbing -0.65 -0.45 -0.65 -0.55
+
+shape lens rectangle
+    speed 1
+    conductivity 1000
+    line absorbing -0.65 -0.45 -0.55 -0.45
+    line absorbing -0.55 -0.45 -0.55 -0.15
+    line absorbing -0.55 -0.15 -0.65 -0.15
+    line absorbing -0.65 -0.15 -0.65 -0.45
+
+shape lens rectangle
+    speed 1
+    conductivity 1000
+    line absorbing -0.65 0.15 -0.55 0.15
+    line absorbing -0.55 0.15 -0.55 0.45
+    line absorbing -0.55 0.45 -0.65 0.45
+    line absorbing -0.65 0.45 -0.65 0.15
+
+shape lens rectangle
+    speed 1
+    conductivity 1000
+    line absorbing 0.55 -0.45 0.65 -0.45
+    line absorbing 0.65 -0.45 0.65 -0.2
+    line absorbing 0.65 -0.2 0.55 -0.2
+    line absorbing 0.55 -0.2 0.55 -0.45
+
+shape lens rectangle
+    speed 1
+    conductivity 1000
+    line absorbing 0.55 0.2 0.65 0.2
+    line absorbing 0.65 0.2 0.65 0.45
+    line absorbing 0.65 0.45 0.55 0.45
+    line absorbing 0.55 0.45 0.55 0.2

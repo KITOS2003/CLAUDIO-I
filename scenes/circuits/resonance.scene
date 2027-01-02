@@ -10,21 +10,6 @@ edges absorbing absorbing absorbing absorbing
 shape lens rectangle
     speed 1
     conductivity 3000
-    line absorbing -0.65 -0.55 0.65 -0.55
-    line absorbing 0.65 -0.55 0.65 0.55
-    line absorbing 0.65 0.55 -0.65 0.55
-    line absorbing -0.65 0.55 -0.65 -0.55
-
-shape lens rectangle
-    speed 1
-    line absorbing -0.55 -0.45 0.55 -0.45
-    line absorbing 0.55 -0.45 0.55 0.45
-    line absorbing 0.55 0.45 -0.55 0.45
-    line absorbing -0.55 0.45 -0.55 -0.45
-
-shape lens rectangle
-    speed 1
-    conductivity 3000
     electromotive 1 90 0.39 -90 10
     line absorbing -0.65 -0.15 -0.55 -0.15
     line absorbing -0.55 -0.15 -0.55 0.15
@@ -49,7 +34,48 @@ shape lens rectangle
 
 shape lens rectangle
     speed 1
-    line absorbing 0.4 -0.05 0.8 -0.05
-    line absorbing 0.8 -0.05 0.8 0.05
-    line absorbing 0.8 0.05 0.4 0.05
-    line absorbing 0.4 0.05 0.4 -0.05
+    conductivity 3000
+    line absorbing -0.65 0.45 0.65 0.45
+    line absorbing 0.65 0.45 0.65 0.55
+    line absorbing 0.65 0.55 -0.65 0.55
+    line absorbing -0.65 0.55 -0.65 0.45
+
+shape lens rectangle
+    speed 1
+    conductivity 3000
+    line absorbing -0.65 -0.55 0.65 -0.55
+    line absorbing 0.65 -0.55 0.65 -0.45
+    line absorbing 0.65 -0.45 -0.65 -0.45
+    line absorbing -0.65 -0.45 -0.65 -0.55
+
+shape lens rectangle
+    speed 1
+    conductivity 3000
+    line absorbing -0.65 -0.45 -0.55 -0.45
+    line absorbing -0.55 -0.45 -0.55 -0.15
+    line absorbing -0.55 -0.15 -0.65 -0.15
+    line absorbing -0.65 -0.15 -0.65 -0.45
+
+shape lens rectangle
+    speed 1
+    conductivity 3000
+    line absorbing -0.65 0.15 -0.55 0.15
+    line absorbing -0.55 0.15 -0.55 0.45
+    line absorbing -0.55 0.45 -0.65 0.45
+    line absorbing -0.65 0.45 -0.65 0.15
+
+shape lens rectangle
+    speed 1
+    conductivity 3000
+    line absorbing 0.55 -0.45 0.65 -0.45
+    line absorbing 0.65 -0.45 0.65 -0.11
+    line absorbing 0.65 -0.11 0.55 -0.11
+    line absorbing 0.55 -0.11 0.55 -0.45
+
+shape lens rectangle
+    speed 1
+    conductivity 3000
+    line absorbing 0.55 0.11 0.65 0.11
+    line absorbing 0.65 0.11 0.65 0.45
+    line absorbing 0.65 0.45 0.55 0.45
+    line absorbing 0.55 0.45 0.55 0.11

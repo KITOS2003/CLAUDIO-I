@@ -218,6 +218,8 @@ struct Interface {
     Meter meters[MAX_METERS];
     int meter_count;
     MeterSamples* meter_samples;
+    // A new meter or profile, until it has its two ends: with a drag, or with a click for each one. Between both clicks the second end follows the mouse
+    bool is_placing_measure, end_follows_mouse;
     int compared_meters[2]; // -1 for the ones that are chosen without asking
     float measures_height; // of its window in the last frame
     bool powers_are_shown;

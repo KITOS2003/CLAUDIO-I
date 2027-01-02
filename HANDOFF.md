@@ -515,6 +515,8 @@ asked for by the user: switches, the power of each element, readings of AC, and 
   to half of a cell. In a ring: 59.9996 (exact 60) and 1.80001 (exact 1.8). The voltage depends on the path while the magnetic field changes. The current is positive towards the left of who goes from the first end to
   the second one. "total" has the displacement current and is the difference of the magnetic field between the ends, wrong if the line crosses an obstacle. Up to 6 meters, they aren't saved in the scene
 - "Batteries" in the energy of the statistics can't be seen in circuits: that window is only for scenes with charges that the fields push. "Power of each element" is the one for circuits
+- The scenes of circuits are made in vacuum with conductors that touch each other, without any lens on top of another: asked for by the user. New ones too
+- Meters and profiles are placed with a drag or with a click for each end (`is_placing_measure`, `end_follows_mouse`). With only clicks they used to disappear. Esc takes away one that is not finished
 - Switches: `switch closed|open [time]` in the files. Each one is a medium of its own (`Medium.switch_shape`), and open it conducts `OPEN_SWITCH_SHARE`, 1e-20, so that nothing is divided by 0. `simulationSetSwitch` only asks
   for it: `applySwitches` changes the rates of the runs and the squares before the next step, and the steps are calculated again. The ones with a time change between the two closest steps. No energy is lost when one opens.
   An open one still has some capacitance, so while the voltage across it changes a small current goes on. The field lines have a cut in its sides, as if it was still a conductor

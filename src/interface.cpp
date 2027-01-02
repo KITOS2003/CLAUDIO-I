@@ -1540,7 +1540,12 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         if (ImGui::IsKeyPressed(ImGuiKey_Backspace) && interface->drawn_point_count > 0) interface->drawn_point_count--;
         if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
             const DragType drag = interface->drag;
-            if (interface->measure_tool != MEASURE_NONE) interface->measure_tool = MEASURE_NONE;
+            if (interface->end_follows_mouse) {
+                // The new one is the last one
+                if (drag == DRAG_PROFILE) interface->has_profile = false;
+                else if (drag == DRAG_METER && interface->meter_count > 0) interface->meter_count--;
+                interface->drag = DRAG_NONE;
+            } else if (interface->measure_tool != MEASURE_NONE) interface->measure_tool = MEASURE_NONE;
             else if (drag == DRAG_SELECTION || drag == DRAG_HANDLE || drag == DRAG_ROTATION || drag == DRAG_SCALE || drag == DRAG_SPACING || drag == DRAG_COPY_ROTATION || drag == DRAG_MOTION) {
                 memcpy(scene, &interface->history[interface->history_position], sizeof(Scene));
                 interface->drag = DRAG_NONE;
@@ -1914,16 +1919,16 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 ImGui::BeginDisabled(i == MEASURE_PROBE && interface->probe_count == MAX_PROBES);
                 if (ImGui::Button(i == MEASURE_PROBE ? "Probe" : "Profile")) interface->measure_tool = is_active ? MEASURE_NONE : (MeasureTool)i;
                 ImGui::EndDisabled();
-                ImGui::SetItemTooltip(i == MEASURE_PROBE ? "Click a point of the view to plot its magnetic field" : "Drag a line in the view to plot what is shown along it,\nand measure the energy that crosses it");
+                ImGui::SetItemTooltip(i == MEASURE_PROBE ? "Click a point of the view to plot its magnetic field" : "Click the two ends of a line in the view, or drag it, to plot what is shown along it,\nand measure the energy that crosses it");
                 if (is_active) ImGui::PopStyleColor();
             }
             for (int type = 0; type < METER_TYPE_COUNT; type++) {
                 static const char* const NAMES[METER_TYPE_COUNT] = {"Voltage", "Current", "Charge", "Flux"};
                 static const char* const TOOLTIPS[METER_TYPE_COUNT] = {
-                    "Drag a line in the view from a point to another, to measure the voltage between them: the integral of\nthe electric field. While the magnetic field changes it also depends on where the line goes",
-                    "Drag a line in the view to measure all the current that crosses it, like across a wire.\nIt is the one of conductors and of moving charges",
-                    "Drag a rectangle in the view to measure all the charge that it has inside, like a plate of a capacitor.\nIts sides can't cross obstacles",
-                    "Drag a rectangle in the view to measure the magnetic flux through it, like the inside of a circuit.\nWhen it changes there is a voltage around it",
+                    "Click two points of the view, or drag from one to the other, to measure the voltage between them: the integral of\nthe electric field. While the magnetic field changes it also depends on where the line goes",
+                    "Click the two ends of a line in the view, or drag it, to measure all the current that crosses it, like across a wire.\nIt is the one of conductors and of moving charges",
+                    "Click two corners in the view, or drag a rectangle, to measure all the charge inside, like a plate of a capacitor.\nIts sides can't cross obstacles",
+                    "Click two corners in the view, or drag a rectangle, to measure the magnetic flux through it, like the inside of a circuit.\nWhen it changes there is a voltage around it",
                 };
                 const int i = MEASURE_METER + type;
                 const bool is_active = interface->measure_tool == i;
@@ -1947,6 +1952,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 interface->meter_count = 0;
                 interface->meter_samples->count = 0;
                 interface->compared_meters[0] = interface->compared_meters[1] = -1;
+                interface->drag = DRAG_NONE;
             }
             ImGui::EndDisabled();
             if (interface->status.is_valid && interface->simulation->has_conductors) {
@@ -3025,7 +3031,13 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
 
         // Start dragging something
         const bool can_place = interface->tool >= TOOL_CIRCLE && (interface->tool >= TOOL_PULSE ? can_add_pulse : interface->tool == TOOL_GRATING ? can_add_grating : can_add_shape);
-        if (view_was_clicked) {
+        if ((interface->drag != DRAG_METER && interface->drag != DRAG_PROFILE) || interface->is_editing) {
+            if (interface->end_follows_mouse) interface->drag = DRAG_NONE;
+            interface->is_placing_measure = interface->end_follows_mouse = false;
+        }
+        if (view_was_clicked && interface->end_follows_mouse) {
+            interface->is_placing_measure = interface->end_follows_mouse = false; // the second click. Until the button goes up it is a drag like any other
+        } else if (view_was_clicked) {
             interface->drag_start = mouse;
             interface->drag = DRAG_VIEW;
             interface->drag_aligns = false;
@@ -3038,11 +3050,13 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                     interface->probes[interface->probe_count++] = mouse;
                 } else if (interface->measure_tool == MEASURE_PROFILE) {
                     interface->drag = DRAG_PROFILE;
+                    interface->is_placing_measure = true;
                     interface->drag_point = 1;
                     interface->has_profile = true;
                     interface->profile_ends[0] = interface->profile_ends[1] = mouse;
                 } else if (interface->measure_tool >= MEASURE_METER && interface->meter_count < MAX_METERS) {
                     interface->drag = DRAG_METER;
+                    interface->is_placing_measure = true;
                     interface->drag_point = 2 * interface->meter_count + 1;
                     interface->meters[interface->meter_count++] = {(MeterType)(interface->measure_tool - MEASURE_METER), {mouse, mouse}};
                 } else {
@@ -3167,18 +3181,25 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 interface->selected_curve = interface->pressed_curve;
             }
         }
-        if (interface->drag == DRAG_PROFILE && !view_is_active && hypot(interface->profile_ends[1].x - interface->profile_ends[0].x, interface->profile_ends[1].y - interface->profile_ends[0].y) < 0.5 * pick_distance) {
+        if (interface->is_placing_measure && !interface->end_follows_mouse && !view_is_active && interface->drag != DRAG_NONE) {
+            // The button goes up. In the same place as where it went down the first time it was a click, and the other end is still missing
+            const Vector2* ends = interface->drag == DRAG_PROFILE ? interface->profile_ends : interface->meters[interface->drag_point / 2].ends;
+            interface->end_follows_mouse = hypot(ends[1].x - ends[0].x, ends[1].y - ends[0].y) < 0.5 * pick_distance;
+            interface->is_placing_measure = interface->end_follows_mouse;
+        }
+        const bool is_held = view_is_active || interface->end_follows_mouse;
+        if (interface->drag == DRAG_PROFILE && !is_held && hypot(interface->profile_ends[1].x - interface->profile_ends[0].x, interface->profile_ends[1].y - interface->profile_ends[0].y) < 0.5 * pick_distance) {
             interface->has_profile = false; // only a click
         }
         if (interface->drag == DRAG_METER) {
             const int index = interface->drag_point / 2;
             Meter* meter = &interface->meters[index];
             MeterSamples* samples = interface->meter_samples;
-            if (io->MouseDelta.x != 0.0f || io->MouseDelta.y != 0.0f) {
+            if ((io->MouseDelta.x != 0.0f || io->MouseDelta.y != 0.0f) && (view_is_active || view_is_hovered)) {
                 meter->ends[interface->drag_point % 2] = mouse;
                 for (int i = 0; i < MAX_PROBE_SAMPLES; i++) samples->values[index][i] = samples->totals[index][i] = NAN;
             }
-            if (!view_is_active && hypot(meter->ends[1].x - meter->ends[0].x, meter->ends[1].y - meter->ends[0].y) < 0.5 * pick_distance) {
+            if (!is_held && hypot(meter->ends[1].x - meter->ends[0].x, meter->ends[1].y - meter->ends[0].y) < 0.5 * pick_distance) {
                 // Only a click, or both ends together: that takes it away
                 interface->meter_count--;
                 for (int i = index; i < interface->meter_count; i++) {
@@ -3189,7 +3210,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 interface->compared_meters[0] = interface->compared_meters[1] = -1;
             }
         }
-        if (!view_is_active) interface->drag = DRAG_NONE;
+        if (!is_held) interface->drag = DRAG_NONE;
         if (interface->drag == DRAG_PROBE && (io->MouseDelta.x != 0.0f || io->MouseDelta.y != 0.0f)) {
             interface->probes[interface->drag_point] = mouse;
             // What it measured was in another place
@@ -4293,7 +4314,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
     ImGui::End();
 
     // Plots of the measures
-    if (!interface->is_editing && (interface->probe_count > 0 || interface->has_profile || interface->meter_count > 0)) {
+    if (!interface->is_editing && !interface->is_placing_measure && (interface->probe_count > 0 || interface->has_profile || interface->meter_count > 0)) {
         const size_t scratch_start = scratch->used;
         const ProbeSamples* samples = interface->probe_samples;
         const int sample_count = samples->count < MAX_PROBE_SAMPLES ? (int)samples->count : MAX_PROBE_SAMPLES;

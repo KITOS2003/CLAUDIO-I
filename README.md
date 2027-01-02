@@ -114,7 +114,7 @@ The speed of the simulation can be chosen in units of time or in time steps for 
 positive ones and blue the negative ones, and "Charges" hides them.
 
 In 2D, "Probe" plots the magnetic field at a point, and "Profile" what is shown along a line. Both can be
-dragged later. "Voltage" measures the one between the two ends of a line, and "Current" all the current that
+dragged later. To place a line click its two ends, or drag it. "Voltage" measures the one between the two ends of a line, and "Current" all the current that
 crosses it. "Charge" and "Flux" measure the charge and the magnetic flux in a rectangle. All are plotted in time: put the ends
 of a meter together to take it away. If they alternate there are also their effective value and frequency, and "Compare" gives the
 impedance, the capacitance or the inductance from two of them. "Power of each element" shows what each battery gives and what each
