@@ -103,6 +103,9 @@ const double DEFAULT_SIMULATION_SPEED = 0.3, DEFAULT_AVERAGING_TIME = 1.0, DEFAU
 const float DEFAULT_AMPLITUDE_RANGE = 0.6f, DEFAULT_HEIGHT_SCALE = 0.12f, DEFAULT_SOLID_HEIGHT = 0.05f;
 const float DEFAULT_PROBE_TIME = 2.0f, DEFAULT_STATISTICS_TIME = 10.0f, DEFAULT_SPECTRUM_TIME = 5.0f;
 
+// How lenses and conductors are drawn over the waves
+enum LensDisplay { LENSES_FILLED, LENSES_OUTLINED, LENSES_HIDDEN };
+
 // Of the automatic range. The charge has the rounding of the sums of the slopes, up to 1e-3
 static inline float lowestRange(Quantity quantity) { return quantity == QUANTITY_CHARGE ? 0.05f : 1e-4f; }
 
@@ -150,6 +153,7 @@ struct Interface {
     bool field_arrows_enabled, current_arrows_enabled; // never together, nor with the ones of the flow
     double lines_per_charge;     // of the field lines and the equipotential ones, see electricLinesSpacing
     const char* line_notice;     // written by the main program, why there are no lines. Null if there are
+    LensDisplay lens_display;    // the same
     bool charges_are_shown;      // in the simulation. The editor always does
     bool orbit_enabled;
     Quantity quantity; // what is shown

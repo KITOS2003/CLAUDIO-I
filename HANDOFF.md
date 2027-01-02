@@ -196,6 +196,7 @@ It is `Shape.conductivity` of a lens (`conductivity` in the files). Branch `ohmi
 - `simulationSurfaceCharge` is the jump of D across the surface, extrapolated with a parabola from 2, 4 and 6 vertices at each side. Round conductor next to a charge against the exact one: error 33% of the highest value at 64 cells,
   6% at 128 and 3% at 256. What is thinner than some cells has less points, and a conductor of less than 2 cells has no band
 - Charge inside of a conductor goes to its surface as exp(-sigma t / epsilon): 0.2466 left at 1.4 time constants, exact 0.2466, and 0.7535 in the surface
+- "Lenses" in the view draws them filled, only their outline, or not at all (`LensDisplay`), asked by the user because their color was confused with the one of the map. The editor always draws them
 - The rounding of div D in scenes without charges is up to 1e-3, and grows with the resolution. So the automatic range doesn't go below 0.05 (`lowestRange`): charges weaker than that need the range by hand
 - ms per frame with 8 threads, only while it is shown: 3.4 at 1024 and 14 at 2048 for the map, and about the same as the electric field for the band (1.2 and 5)
 

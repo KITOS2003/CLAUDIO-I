@@ -365,7 +365,7 @@ static void drawSurfaceCharges(ImDrawList* draw_list, MemoryArena* scratch, Inte
     scratch->used = scratch_start;
 }
 
-static void drawLenses(ImDrawList* draw_list, MemoryArena* scratch, const Interface* interface, const Matrix4* view_projection, ImVec2 view_position, ImVec2 view_size, bool has_outline) {
+static void drawLenses(ImDrawList* draw_list, MemoryArena* scratch, const Interface* interface, const Matrix4* view_projection, ImVec2 view_position, ImVec2 view_size, bool has_fill, bool has_outline) {
     const Scene* scene = interface->scene;
     draw_list->PushClipRect(view_position, ImVec2(view_position.x + view_size.x, view_position.y + view_size.y), true);
     const int max_segment_count = curveSegments(scene, 96);
@@ -379,7 +379,7 @@ static void drawLenses(ImDrawList* draw_list, MemoryArena* scratch, const Interf
             Vector2 offset;
             if (!repeaterOffset(&shape->repeater, copy, &offset)) continue;
             drawn_count++;
-            for (int pass = 0; pass < (has_outline ? 2 : 1); pass++) {
+            for (int pass = has_fill ? 0 : 1; pass < (has_outline ? 2 : 1); pass++) {
                 bool is_visible = true; // all of the contour is in front of the camera
                 for (int j = 0; j < shape->curve_count; j++) {
                     const Curve* curve = &scene->curves[shape->first_curve + j];
@@ -1520,6 +1520,13 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             ImGui::Checkbox("Equipotential lines", &settings->equipotentials_enabled);
             ImGui::SetItemTooltip("Of the electric potential of the charges, without the field of the waves");
             ImGui::EndDisabled();
+            bool has_lenses = false;
+            for (int i = 0; i < interface->scene->shape_count; i++) has_lenses = has_lenses || interface->scene->shapes[i].type == SHAPE_LENS;
+            if (has_lenses) {
+                int lens_display = interface->lens_display;
+                if (ImGui::Combo("Lenses", &lens_display, "Filled\0Outline\0Hidden\0")) interface->lens_display = (LensDisplay)lens_display;
+                ImGui::SetItemTooltip("How lenses and conductors are drawn over what is shown. In 3D they only have the outline.\nThe editor always shows them");
+            }
             if (settings->field_lines_enabled || (settings->equipotentials_enabled && has_potential)) {
                 const double min_lines = 1.0, max_lines = 64.0;
                 if (resetButton("Line density", interface->lines_per_charge == DEFAULT_LINES_PER_CHARGE)) interface->lines_per_charge = DEFAULT_LINES_PER_CHARGE;
@@ -2335,7 +2342,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             if (ImGui::IsKeyDown(ImGuiKey_DownArrow)) interface->height_scale = fmaxf(interface->height_scale * expf(-movement_time), 0.005f);
         }
         const Matrix4 view_projection = cameraViewProjection(camera, view_size.x / view_size.y);
-        drawLensesOnSurface(draw_list, interface, &view_projection, view_position, view_size);
+        if (interface->lens_display != LENSES_HIDDEN) drawLensesOnSurface(draw_list, interface, &view_projection, view_position, view_size);
     } else {
         // Zoom around the mouse
         if (view_is_hovered && io->MouseWheel != 0.0f) {
@@ -3317,7 +3324,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         // Draw the scene over the simulation
         const Matrix4 view_projection = topDownViewProjection(top_down_view, view_size.x, view_size.y);
         if (interface->quantity == QUANTITY_CHARGE && interface->has_displacement && !interface->is_editing && interface->status.is_valid) drawSurfaceCharges(draw_list, scratch, interface, origin, pixels_per_unit, view_position, view_size);
-        drawLenses(draw_list, scratch, interface, &view_projection, view_position, view_size, !interface->is_editing);
+        if (interface->is_editing || interface->lens_display != LENSES_HIDDEN) drawLenses(draw_list, scratch, interface, &view_projection, view_position, view_size, interface->is_editing || interface->lens_display == LENSES_FILLED, !interface->is_editing);
         // In the simulation, where the charges are now
         for (int i = 0; i < scene->pulse_count && interface->charges_are_shown && !interface->is_editing && interface->status.is_valid; i++) {
             const Pulse* pulse = &scene->pulses[i];

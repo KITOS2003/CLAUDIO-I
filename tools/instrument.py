@@ -85,6 +85,7 @@ if "simulationWriteQuantity" in m:
     visualization = r'''            if (getenv("PALETTE")) interface->settings.palette = atoi(getenv("PALETTE"));
             if (getenv("MEASURES") && frame == 0) { interface->probe_count = 2; interface->probes[0] = {-0.3, 0.2}; interface->probes[1] = {0.2, -0.6}; interface->has_profile = true; interface->profile_ends[0] = {-0.9, 0.6}; interface->profile_ends[1] = {0.9, -0.1}; }
             if (getenv("PROFILE") && frame == 0) { Vector2* ends = interface->profile_ends; interface->has_profile = sscanf(getenv("PROFILE"), "%lf,%lf,%lf,%lf", &ends[0].x, &ends[0].y, &ends[1].x, &ends[1].y) == 4; }
+            if (getenv("LENSES")) interface->lens_display = (LensDisplay)atoi(getenv("LENSES"));
             if (getenv("ARROWS")) (atoi(getenv("ARROWS")) == 3 ? interface->current_arrows_enabled : atoi(getenv("ARROWS")) == 2 ? interface->field_arrows_enabled : interface->flow_arrows_enabled) = true;
             int dragged; Vector2 drag; if (frame == 0 && getenv("DRAG") && sscanf(getenv("DRAG"), "%d,%lf,%lf", &dragged, &drag.x, &drag.y) == 3) {
                 if (!simulationMakeMovable(simulation, &arena, simulation_arena_start, &scratch, simulation_scratch_start, pool, interface->thread_count, &interface->history[interface->history_position], 1ull << dragged, status->error, sizeof(status->error))) fatalError("%s", status->error);
