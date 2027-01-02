@@ -117,6 +117,9 @@ struct Shape {
     // Of a lens that conducts, 0 in the others: a battery. Besides the electric field something else pushes its charges, as if there was this one too, so the current is
     // conductivity * (E + electromotive_field). The direction is in degrees, from the one of the shape (see sceneShapeRotation), from the negative end to the positive one
     double electromotive_field, electromotive_direction;
+    // It is multiplied by cos(frequency * time + phase), with the phase in degrees, and while it starts also by something that goes up smoothly from 0 to 1. With 0 in all
+    // of them it is always there, from the start
+    double electromotive_frequency, electromotive_phase, electromotive_rise_time;
     Motion motion;
 };
 
@@ -179,6 +182,7 @@ const double MAX_RELATIVISTIC_SPEED = 0.9999; // the first one of dynamic charge
 const double MIN_FREE_MASS = 1e-6, MAX_FREE_MASS = 1e12;
 const double MAX_CONDUCTIVITY = 1e6;
 const double MAX_ELECTROMOTIVE_FIELD = 1e4;
+const double MAX_ELECTROMOTIVE_FREQUENCY = 1e3;
 const int MAX_SLITS = 60;
 const int MAX_COPIES = 2500;        // of a repeater, with the places that its pattern leaves empty
 const int MAX_TOTAL_COPIES = 10000; // of all of them

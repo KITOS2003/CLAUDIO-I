@@ -328,6 +328,10 @@ bool sceneValidate(const Scene* scene, char* error, size_t error_size) {
             snprintf(error, error_size, "the conductivity of shape %d must be between 0 and %g, and only lenses have one", i + 1, MAX_CONDUCTIVITY);
             return false;
         }
+        if (!(shape->electromotive_frequency >= 0.0 && shape->electromotive_frequency <= MAX_ELECTROMOTIVE_FREQUENCY && shape->electromotive_rise_time >= 0.0 && isfinite(shape->electromotive_rise_time) && isfinite(shape->electromotive_phase))) {
+            snprintf(error, error_size, "the frequency of the battery of shape %d must be between 0 and %g, and its rise time can't be negative", i + 1, MAX_ELECTROMOTIVE_FREQUENCY);
+            return false;
+        }
         if (!(shape->electromotive_field >= 0.0 && shape->electromotive_field <= (shape->conductivity > 0.0 ? MAX_ELECTROMOTIVE_FIELD : 0.0) && isfinite(shape->electromotive_direction))) {
             snprintf(error, error_size, "the electromotive field of shape %d must be between 0 and %g, and only lenses that conduct have one", i + 1, MAX_ELECTROMOTIVE_FIELD);
             return false;
@@ -424,7 +428,7 @@ void sceneSetShapeType(Scene* scene, int shape_index, ShapeType type) {
     shape->type = type;
     shape->wave_speed = type == SHAPE_LENS ? scene->wave_speed / 1.5 : 0.0;
     shape->slope_ratio = type == SHAPE_LENS ? 1.0 : 0.0;
-    shape->conductivity = shape->electromotive_field = shape->electromotive_direction = 0.0;
+    shape->conductivity = shape->electromotive_field = shape->electromotive_direction = shape->electromotive_frequency = shape->electromotive_phase = shape->electromotive_rise_time = 0.0;
 }
 
 void sceneAddCurve(Scene* scene, int boundary_condition, Curve curve) {
@@ -1013,6 +1017,9 @@ void sceneCopyItems(Scene* copy, const Scene* scene, SceneItems items) {
         copy->shapes[copy->shape_count - 1].conductivity = shape->conductivity;
         copy->shapes[copy->shape_count - 1].electromotive_field = shape->electromotive_field;
         copy->shapes[copy->shape_count - 1].electromotive_direction = shape->electromotive_direction;
+        copy->shapes[copy->shape_count - 1].electromotive_frequency = shape->electromotive_frequency;
+        copy->shapes[copy->shape_count - 1].electromotive_phase = shape->electromotive_phase;
+        copy->shapes[copy->shape_count - 1].electromotive_rise_time = shape->electromotive_rise_time;
         copy->shapes[copy->shape_count - 1].motion = shape->motion;
         for (int j = 0; j < shape->curve_count; j++) {
             const Curve* curve = &scene->curves[shape->first_curve + j];
@@ -1071,6 +1078,9 @@ bool scenePasteItems(Scene* scene, const Scene* copy, Vector2 offset, SceneItems
         scene->shapes[scene->shape_count - 1].conductivity = shape->conductivity;
         scene->shapes[scene->shape_count - 1].electromotive_field = shape->electromotive_field;
         scene->shapes[scene->shape_count - 1].electromotive_direction = shape->electromotive_direction;
+        scene->shapes[scene->shape_count - 1].electromotive_frequency = shape->electromotive_frequency;
+        scene->shapes[scene->shape_count - 1].electromotive_phase = shape->electromotive_phase;
+        scene->shapes[scene->shape_count - 1].electromotive_rise_time = shape->electromotive_rise_time;
         scene->shapes[scene->shape_count - 1].motion = shape->motion;
         for (int j = 0; j < shape->curve_count; j++) {
             const Curve* curve = &copy->curves[shape->first_curve + j];

@@ -293,6 +293,7 @@ static bool computeConductingSquare(ConductingSquare* square, const Medium* medi
     square->forces[3][2] = normal.y * high[1] + normal.x * high[3];
     for (int side = 0; side < 2; side++) {
         const Vector2 push = media[sides[side]].push;
+        square->media[side] = (uint8_t)sides[side];
         square->pushes[side][0] = (push.x * tangent.x + push.y * tangent.y) / square->stiffness[side];
         square->pushes[side][1] = push.x * normal.x + push.y * normal.y;
         double weight = 0.0, mixed = 0.0, along = 0.0;
@@ -367,14 +368,14 @@ static void computeSquareStep(const ConductingSquare* square, double duration, S
             for (int j = 0; j < 3; j++) for (int k = 0; k < 3; k++) sum += integral[i][j] * inverse[j][k] * square->forces[corner][k];
             step->drives[i][corner] = (Real)(sign * sum);
         }
-        double added = 0.0;
         for (int side = 0; side < 2; side++) {
+            double added = 0.0;
             // What the electromotive field of this side takes from W times the states in each unit of time
             const double* push = square->pushes[side];
             const double losses[2] = {square->rates[side] * (square->weights[side] * push[0] + square->mixed[side] * push[1]), square->rates[side] * (square->mixed[side] * push[0] + square->along[side] * push[1])};
             for (int j = 0; j < 3; j++) added -= integral[i][j] * (inverse[j][side] * losses[0] + inverse[j][2] * losses[1]);
+            step->added[side][i] = (Real)(sign * added);
         }
-        step->added[i] = (Real)(sign * added);
     }
 }
 
@@ -1134,6 +1135,7 @@ static void prepareTask(ThreadPool* pool, int thread_index, int, void* data) {
                 irregular->damping = damping;
                 if (task->is_moving) task->wall_velocities[irregular - simulation->irregular_cells] = {-fluxes.wall_velocity.x * factor, -fluxes.wall_velocity.y * factor};
                 irregular->wall_push = irregular->battery_force = 0;
+                irregular->battery_medium = irregular->wall_medium = 0;
                 double wall_flux = fluxes.diagonal;
                 for (int i = 0; i < 4; i++) wall_flux -= fluxes.neighbors[i] + fluxes.corners[i];
                 irregular->wall_coefficient = wall_flux > 1e-5 * fluxes.diagonal ? (Real)(wall_flux * factor) : (Real)0;
@@ -1308,6 +1310,14 @@ static void computeLayers(PrepareTask* task, const bool* has_changed) {
 }
 
 // The faces and the squares of the lenses that conduct. The layers have the same as the last cells of the domain. false if there is not enough memory
+static void computeBatteryFactors(const Simulation* simulation, double time, BatteryFactors* factors) {
+    for (int i = 0; i < simulation->medium_count; i++) {
+        const auto* wave = &simulation->battery_waves[i];
+        const double growth = wave->rise_time > 0.0 ? fmin(fmax(time / wave->rise_time, 0.0), 1.0) : 1.0;
+        factors->values[i] = (Real)(growth * growth * (3.0 - 2.0 * growth) * cos(wave->frequency * time + wave->phase));
+    }
+}
+
 static bool findConductors(PrepareTask* task) {
     Simulation* simulation = task->simulation;
     const CutCells* cells = task->cells;
@@ -1324,6 +1334,10 @@ static bool findConductors(PrepareTask* task) {
         if (medium->conductivity > 0.0) simulation->conductor_cells[cell] = (uint8_t)index, simulation->conductor_rates[index] = medium->conductivity * medium->stiffness, simulation->conductivities[index] = medium->conductivity, simulation->electromotive_fields[index] = {medium->push.y, -medium->push.x};
         simulation->has_batteries = simulation->has_batteries || medium->push.x != 0.0 || medium->push.y != 0.0;
     }
+    for (int i = 0; i < cells->medium_count; i++) simulation->battery_waves[i] = {cells->media[i].frequency, cells->media[i].phase, cells->media[i].rise_time};
+    simulation->medium_count = cells->medium_count;
+    computeBatteryFactors(simulation, simulation->time, &simulation->battery_factors);
+    simulation->shown_battery_factors = simulation->battery_factors;
     // From the electromotive field to a slope
     const double push_scale = 1.0 / sqrt(simulation->regular_coefficient);
     for (int i = 0; i < simulation->irregular_cell_count; i++) {
@@ -1345,6 +1359,7 @@ static bool findConductors(PrepareTask* task) {
             const double sum = x * ((double)neighbors[EDGE_RIGHT] - (double)neighbors[EDGE_LEFT]) + y * ((double)neighbors[EDGE_TOP] - (double)neighbors[EDGE_BOTTOM])
                 + x * ((double)corners[1] + (double)corners[3] - (double)corners[0] - (double)corners[2]) + y * ((double)corners[2] + (double)corners[3] - (double)corners[0] - (double)corners[1]);
             irregular->wall_target = is_alone ? (Real)sum : (Real)0;
+            irregular->wall_medium = (uint8_t)medium_index;
         }
     }
     for (int axis = 0; axis < 2; axis++) {
@@ -1354,30 +1369,36 @@ static bool findConductors(PrepareTask* task) {
             for (int grid_row = 1; grid_row <= simulation->rows + 1; grid_row++) {
                 simulation->row_first_conducting_run[axis][grid_row] = count;
                 double previous_rate = 0.0, previous_target = 0.0;
+                int previous_medium = 0;
                 for (int grid_column = 1; grid_column <= simulation->columns + 1; grid_column++) {
                     // Of the two axes, the one across the face and the one along it
                     int position[2] = {grid_column - simulation->first_column - 1, grid_row - simulation->first_row - 1};
                     position[1 - axis] = position[1 - axis] < 0 ? 0 : position[1 - axis] > n - 1 ? n - 1 : position[1 - axis];
                     double rate, push; // the second one is multiplied by the conductivity
+                    int medium_index;
                     if ((position[axis] > 0 && position[axis] < n) || (simulation->is_periodic[axis] && position[axis] >= 0 && position[axis] <= n)) {
                         const int cell = (position[1] + 1) * stride + position[0] + 1;
                         const double permittivity = cells->segment_stiffness[axis][cell].inverse_mean;
                         rate = permittivity > 0.0 ? (double)cells->segment_media[axis][cell].conductivity / permittivity : 0.0;
                         push = (double)cells->segment_media[axis][cell].push;
+                        medium_index = cells->segment_media[axis][cell].push_medium;
                     } else {
                         position[axis] = position[axis] < 1 ? 0 : n - 1;
-                        const Medium* medium = &cells->media[centerMedium(position[0], position[1])];
+                        medium_index = centerMedium(position[0], position[1]);
+                        const Medium* medium = &cells->media[medium_index];
                         rate = medium->conductivity * medium->stiffness;
                         push = medium->conductivity * (axis == 0 ? medium->push.x : medium->push.y);
                     }
                     const double target = rate > 0.0 && push != 0.0 ? -push * push_scale / rate : 0.0;
-                    if (rate > 0.0 && (rate != previous_rate || target != previous_target)) {
-                        if (pass == 1) simulation->conducting_runs[axis][count] = {grid_row * simulation->stride + grid_column, 0, (Real)rate, (Real)target};
+                    if (target == 0.0) medium_index = 0;
+                    if (rate > 0.0 && (rate != previous_rate || target != previous_target || medium_index != previous_medium)) {
+                        if (pass == 1) simulation->conducting_runs[axis][count] = {grid_row * simulation->stride + grid_column, 0, (Real)rate, (Real)target, medium_index};
                         count++;
                     }
                     if (rate > 0.0 && pass == 1) simulation->conducting_runs[axis][count - 1].face_count++;
                     previous_rate = rate;
                     previous_target = target;
+                    previous_medium = medium_index;
                 }
             }
             simulation->row_first_conducting_run[axis][simulation->rows + 2] = count;
@@ -1458,10 +1479,24 @@ static bool findConductors(PrepareTask* task) {
                         const double push = side < 2 ? along * square->normal.x + across * square->normal.y : across * square->normal.x - along * square->normal.y;
                         if (push == 0.0) continue;
                         const double sign = side == 0 || side == 2 ? 1.0 : -1.0;
-                        for (int k = simulation->row_first_irregular[grid_row]; k < simulation->row_end_irregular[grid_row]; k++) {
-                            if (simulation->irregular_cells[k].cell != cell) continue;
-                            simulation->irregular_cells[k].battery_force += (Real)(sign * excess * push * simulation->regular_coefficient / simulation->mass[cell]);
-                            break;
+                        // The path around the cell at the other side of the surface also goes through that part, in the opposite direction
+                        int other_row = grid_row + (side == 0 ? -1 : side == 1 ? 1 : 0), other_column = cell % simulation->stride + (side == 2 ? -1 : side == 3 ? 1 : 0);
+                        if (simulation->is_periodic[1]) other_row = other_row < 1 ? simulation->rows : other_row > simulation->rows ? 1 : other_row;
+                        if (simulation->is_periodic[0]) other_column = other_column < 1 ? simulation->columns : other_column > simulation->columns ? 1 : other_column;
+                        const int domain_row = other_row - simulation->first_row - 1, domain_column = other_column - simulation->first_column - 1;
+                        const bool has_other = domain_row >= 0 && domain_row < n && domain_column >= 0 && domain_column < n && simulation->conductor_cells[(size_t)domain_row * n + domain_column] != square->media[medium];
+                        for (int is_other = 0; is_other < 1 + has_other; is_other++) {
+                            const int row = is_other ? other_row : grid_row, forced_cell = is_other ? other_row * simulation->stride + other_column : cell;
+                            for (int k = simulation->row_first_irregular[row]; k < simulation->row_end_irregular[row]; k++) {
+                                if (simulation->irregular_cells[k].cell != forced_cell) continue;
+                                IrregularCell* irregular = &simulation->irregular_cells[k];
+                                const Real force = (Real)((is_other ? -sign : sign) * excess * push * simulation->regular_coefficient / simulation->mass[forced_cell]);
+                                const auto *wave = &simulation->battery_waves[irregular->battery_medium], *own_wave = &simulation->battery_waves[square->media[medium]];
+                                // Of two batteries that change in time in another way only the strongest one counts
+                                if (irregular->battery_force != 0 && wave->frequency == own_wave->frequency && wave->phase == own_wave->phase && wave->rise_time == own_wave->rise_time) irregular->battery_force += force;
+                                else if (fabs((double)force) > fabs((double)irregular->battery_force)) irregular->battery_force = force, irregular->battery_medium = square->media[medium];
+                                break;
+                            }
                         }
                     }
                 }
@@ -4121,6 +4156,7 @@ struct LeapfrogTask {
     // Of each step of a pass, in its middle
     double boundary_values[MAX_STEPS_PER_PASS][MAX_BOUNDARY_CONDITIONS];
     Real beam_factors[MAX_STEPS_PER_PASS][MAX_PULSES][2];
+    BatteryFactors battery_factors[MAX_STEPS_PER_PASS][3]; // at the start of the step of the wave, in its middle and at its end. The last one is the middle of the step of the slopes, and the first one of the previous one
     // Written by thread 0 before a barrier and read by all after it. In advanceChargesTask, after even and odd steps: thread 0 may already be in the next one
     bool is_finished[2];
     int next_barrier_pass;           // of leapfrogTask, where all of them wait and thread 0 decides if they go on
@@ -4132,6 +4168,13 @@ struct LeapfrogTask {
     double charges_time; // before the step
     bool has_charges[MAX_CELLS_PER_SIDE + 2 * LAYER_CELLS + 1]; // rows with some that the fields push
 };
+
+// time is the one of the wave before the step
+static void computeStepBatteryFactors(LeapfrogTask* task, int step, double time) {
+    // The cells without a battery read the first one
+    for (int i = 0; i < 3; i++) task->battery_factors[step][i].values[0] = 1;
+    for (int i = 0; i < 3 && task->simulation->has_conductors; i++) computeBatteryFactors(task->simulation, time + 0.5 * i * task->time_step, &task->battery_factors[step][i]);
+}
 
 // ---- Charges that the fields push ----
 
@@ -4750,7 +4793,7 @@ static inline __attribute__((always_inline)) void leapfrogWaveRow(const Leapfrog
         const IrregularCell* irregular = &simulation->irregular_cells[j];
         const int i = (int)(irregular->cell - row_start);
         const Real *coefficients = irregular->neighbor_coefficients, *corners = irregular->corner_coefficients;
-        Real acceleration = coefficients[EDGE_RIGHT] * left[i + 1] - coefficients[EDGE_LEFT] * left[i] + coefficients[EDGE_TOP] * top[i] - coefficients[EDGE_BOTTOM] * bottom[i] - irregular->wall_coefficient * u[i] + irregular->battery_force;
+        Real acceleration = coefficients[EDGE_RIGHT] * left[i + 1] - coefficients[EDGE_LEFT] * left[i] + coefficients[EDGE_TOP] * top[i] - coefficients[EDGE_BOTTOM] * bottom[i] - irregular->wall_coefficient * u[i] + irregular->battery_force * task->battery_factors[step][1].values[irregular->battery_medium];
         if (simulation->has_slope_jumps) {
             double slopes[4];
             cornerSlopes(slopes, simulation->slopes[0] + below, left, simulation->slopes[0] + above, bottom, top, i);
@@ -4768,7 +4811,7 @@ static inline __attribute__((always_inline)) void leapfrogWaveRow(const Leapfrog
                 sources += source->coefficient * task->boundary_values[step][source->boundary_condition];
             }
             const double wall = (double)irregular->wall_coefficient, previous = (double)irregular->wall_slope, whole = wall * (double)u[i] - sources, exponent = (double)irregular->wall_rate * task->time_step;
-            const double slope = exp(-exponent) * previous - expm1(-exponent) * ((whole - previous) / exponent + (double)irregular->wall_target);
+            const double slope = exp(-exponent) * previous - expm1(-exponent) * ((whole - previous) / exponent + (double)irregular->wall_target * (double)task->battery_factors[step][0].values[irregular->wall_medium]);
             acceleration -= (Real)(slope - whole);
             simulation->irregular_cells[j].wall_slope = (Real)slope;
             simulation->fields.displacement[irregular->cell] = (Real)((slope + sources) / wall);
@@ -4806,7 +4849,7 @@ static inline __attribute__((always_inline)) void leapfrogWaveRow(const Leapfrog
 }
 
 // The state of a conducting square after some time, with the wave and the currents in its middle
-static inline __attribute__((always_inline)) void advanceSquare(const Simulation* simulation, const ChargeMoment* moments, ConductorDuration duration, int index, const Real* state, Real* result) {
+static inline __attribute__((always_inline)) void advanceSquare(const Simulation* simulation, const ChargeMoment* moments, const BatteryFactors* battery_factors, ConductorDuration duration, int index, const Real* state, Real* result) {
     const SquareStep* step = &simulation->square_steps[duration][index];
     const int* cells = simulation->square_forces[index].corners;
     const Real* v = simulation->fields.velocity;
@@ -4821,15 +4864,16 @@ static inline __attribute__((always_inline)) void advanceSquare(const Simulation
         for (int i = 0; i < 4; i++) corners[i] += added[i];
     }
     Real next[3];
+    const Real first_factor = battery_factors->values[simulation->squares[index].media[0]], second_factor = battery_factors->values[simulation->squares[index].media[1]];
     for (int i = 0; i < 3; i++) {
-        next[i] = step->added[i] + step->keeps[i][0] * state[0] + step->keeps[i][1] * state[1] + step->keeps[i][2] * state[2];
+        next[i] = (step->added[0][i] * first_factor + step->added[1][i] * second_factor) + step->keeps[i][0] * state[0] + step->keeps[i][1] * state[1] + step->keeps[i][2] * state[2];
         for (int j = 1; j < 4; j++) next[i] += step->drives[i][j] * corners[j];
     }
     for (int i = 0; i < 3; i++) result[i] = next[i];
 }
 
 // Adds to the slopes of a row what they change in some time, with the wave and the currents in its middle. The steps of the conductors have to be the ones of it
-static inline __attribute__((always_inline)) void advanceSlopes(const Simulation* simulation, const ChargeMoment* moments, double duration, ConductorDuration conductor_duration, int row) {
+static inline __attribute__((always_inline)) void advanceSlopes(const Simulation* simulation, const ChargeMoment* moments, const BatteryFactors* battery_factors, double duration, ConductorDuration conductor_duration, int row) {
     const int columns = simulation->columns, rows = simulation->rows;
     if (simulation->is_periodic[1]) row = row < 1 ? row + rows : row > rows ? row - rows : row;
     const size_t stride = simulation->stride, row_start = row * stride, below = simulation->is_periodic[1] && row == 1 ? rows * stride : row_start - stride;
@@ -4845,7 +4889,7 @@ static inline __attribute__((always_inline)) void advanceSlopes(const Simulation
                 const Real factor = is_before ? run_step->before : run_step->after;
                 Real* __restrict slopes = simulation->slopes[axis] + run->first_face;
                 if (is_before && run_step->added != 0) {
-                    const Real added = run_step->added;
+                    const Real added = run_step->added * battery_factors->values[run->medium];
                     for (int i = 0; i < run->face_count; i++) slopes[i] = slopes[i] * factor + added;
                     continue;
                 }
@@ -4861,7 +4905,7 @@ static inline __attribute__((always_inline)) void advanceSlopes(const Simulation
     addCurrents(simulation, moments, duration, row, 1, columns + 1, left, bottom);
     if (simulation->has_conductors) {
         multiplyConductors(false);
-        for (int i = simulation->row_first_square[row]; i < simulation->row_first_square[row + 1]; i++) advanceSquare(simulation, moments, conductor_duration, i, simulation->square_states[i], simulation->square_states[i]);
+        for (int i = simulation->row_first_square[row]; i < simulation->row_first_square[row + 1]; i++) advanceSquare(simulation, moments, battery_factors, conductor_duration, i, simulation->square_states[i], simulation->square_states[i]);
     }
     if (simulation->is_periodic[0]) left[0] = left[columns], left[columns + 1] = left[1], bottom[0] = bottom[columns], bottom[columns + 1] = bottom[1];
     if (row > rows) return;
@@ -4884,7 +4928,7 @@ static inline __attribute__((always_inline)) void leapfrogRow(const LeapfrogTask
     const Simulation* simulation = task->simulation;
     const ChargeMoment* moments = simulation->charge_moments + (size_t)step * simulation->charge_count;
     if (is_wave) leapfrogWaveRow(task, thread_rows, step, row);
-    else advanceSlopes(simulation, moments, task->time_step, CONDUCTOR_STEP, row);
+    else advanceSlopes(simulation, moments, &task->battery_factors[step][2], task->time_step, CONDUCTOR_STEP, row);
 }
 
 static void leapfrogRowSse2(const LeapfrogTask* task, Real* thread_rows, int step, int row, bool is_wave) {
@@ -5003,6 +5047,7 @@ static int advanceCharges(ThreadPool* pool, int thread_index, int thread_count, 
     if (thread_index == 0) {
         for (int step = 0; step < steps; step++) {
             simulationSourceValues(simulation, simulation->time + 0.5 * task->time_step, task->boundary_values[step], task->beam_factors[step]);
+            computeStepBatteryFactors(task, step, simulation->time);
             simulation->time += task->time_step;
         }
         task->computes_forces = computes_forces;
@@ -5045,6 +5090,7 @@ static void leapfrogTask(ThreadPool* pool, int thread_index, int thread_count, v
         step_count += steps;
         for (int step = 0; step < steps && !has_charges; step++) {
             simulationSourceValues(simulation, time + 0.5 * task->time_step, row_task->boundary_values[step], row_task->beam_factors[step]);
+            computeStepBatteryFactors(row_task, step, time);
             time += task->time_step;
         }
         const bool computes_forces = has_charges && task->computes_forces;
@@ -5111,6 +5157,7 @@ static void advanceChargesTask(ThreadPool* pool, int thread_index, int thread_co
     for (int step = 1;; step++) {
         if (thread_index == 0) {
             simulationSourceValues(simulation, simulation->time + 0.5 * task->time_step, task->boundary_values[0], task->beam_factors[0]);
+            computeStepBatteryFactors(task, 0, simulation->time);
             task->next_row = task->next_pushed_charge = 0;
             memset(task->has_charges, 0, simulation->rows + 1);
             task->charges_time = simulation->time;
@@ -5179,7 +5226,7 @@ static void shiftSlopesTask(ThreadPool*, int, int, void* data) {
     int first, last;
     // There is one row more of faces
     while (threadPoolNextItems(&task->next_row, simulation->is_periodic[1] ? simulation->rows : simulation->rows + 1, 16, &first, &last)) {
-        for (int row = first + 1; row <= last; row++) advanceSlopes(simulation, simulation->charge_moments, task->time_step, CONDUCTOR_OTHER, row);
+        for (int row = first + 1; row <= last; row++) advanceSlopes(simulation, simulation->charge_moments, &task->battery_factors[0][2], task->time_step, CONDUCTOR_OTHER, row);
     }
 }
 
@@ -5192,6 +5239,7 @@ static void setSlopeLead(Simulation* simulation, ThreadPool* pool, int thread_co
     task.simulation = simulation;
     task.time_step = lead - simulation->slope_lead;
     computeChargeMoments(simulation, simulation->time + 0.5 * (lead + simulation->slope_lead), 0);
+    computeBatteryFactors(simulation, simulation->time + 0.5 * (lead + simulation->slope_lead), &task.battery_factors[0][2]);
     findRowCharges(nullptr, 0, 1, simulation, 0, 1);
     for (int row = 0; row <= simulation->rows + 1 && simulation->is_periodic[0]; row++) {
         Real* v = simulation->fields.velocity + (size_t)row * simulation->stride;
@@ -5313,6 +5361,8 @@ int simulationAdvance(Simulation* simulation, ThreadPool* pool, int thread_count
         task.step_count = step_count;
     }
     computeChargeMoments(simulation, simulation->time + 0.5 * simulation->slope_lead, SHOWN_MOMENTS);
+    computeBatteryFactors(simulation, simulation->time, &simulation->battery_factors);
+    computeBatteryFactors(simulation, simulation->time + 0.5 * simulation->slope_lead, &simulation->shown_battery_factors);
     findRowCharges(nullptr, 0, 1, simulation, SHOWN_MOMENTS, 1);
     return task.step_count;
 }
@@ -5440,7 +5490,7 @@ void simulationReadSlopes(const Simulation* simulation, int row, float* left, fl
             const ConductingRun* run = &simulation->conducting_runs[axis][i];
             const ConductingRunStep* step = &simulation->conducting_run_steps[CONDUCTOR_SHOWN][axis][i];
             const int first = run->first_face > (int)row_start ? run->first_face : (int)row_start, end = run->first_face + run->face_count < (int)row_start + n + 2 ? run->first_face + run->face_count : (int)row_start + n + 2;
-            for (int face = first; face < end; face++) values[face] = (float)step->after * (values[face] + (float)((step->before - 1) * simulation->slopes[axis][face] + step->added));
+            for (int face = first; face < end; face++) values[face] = (float)step->after * (values[face] + (float)((step->before - 1) * simulation->slopes[axis][face] + step->added * simulation->shown_battery_factors.values[run->medium]));
             // The first column is a copy of the last one
             if (simulation->is_periodic[0] && end == (int)row_start + n + 2) values[row_start] = values[row_start + n];
         }
@@ -5460,6 +5510,12 @@ struct ShownSquareCell {
     double heat; // see ShownSlopes.shares
 };
 
+static void shownSquareState(const Simulation* simulation, int index, Real state[3]) {
+    for (int i = 0; i < 3; i++) state[i] = simulation->square_states[index][i];
+    if (simulation->slope_lead != 0.0) advanceSquare(simulation, simulation->charge_moments + (size_t)SHOWN_MOMENTS * simulation->charge_count, &simulation->shown_battery_factors, CONDUCTOR_SHOWN, index, state, state);
+    for (int i = 0; i < 3; i++) state[i] += simulation->static_square_states[index][i];
+}
+
 static bool nextShownSquareCell(const Simulation* simulation, int row, const float shares[2], int* next, ShownSquareCell* result) {
     const int upper_row = simulation->is_periodic[1] && row == simulation->rows ? 1 : row + 1;
     const int lower_count = 2 * (simulation->row_first_square[row + 1] - simulation->row_first_square[row]), upper_count = 2 * (simulation->row_first_square[upper_row + 1] - simulation->row_first_square[upper_row]);
@@ -5467,9 +5523,8 @@ static bool nextShownSquareCell(const Simulation* simulation, int row, const flo
     const bool is_lower = *next < lower_count;
     const int place = is_lower ? *next : *next - lower_count, index = simulation->row_first_square[is_lower ? row : upper_row] + place / 2, corner = (is_lower ? 2 : 0) + place % 2;
     const ConductingSquare* square = &simulation->squares[index];
-    Real state[3] = {simulation->square_states[index][0], simulation->square_states[index][1], simulation->square_states[index][2]};
-    if (simulation->slope_lead != 0.0) advanceSquare(simulation, simulation->charge_moments + (size_t)SHOWN_MOMENTS * simulation->charge_count, CONDUCTOR_SHOWN, index, state, state);
-    for (int i = 0; i < 3; i++) state[i] += simulation->static_square_states[index][i];
+    Real state[3];
+    shownSquareState(simulation, index, state);
     const int side = square->corner_sides[corner];
     const double along = square->stiffness[side] * (double)state[side], across = (double)state[2];
     result->cell = simulation->square_forces[index].corners[corner];
@@ -5478,7 +5533,8 @@ static bool nextShownSquareCell(const Simulation* simulation, int row, const flo
     for (int i = 0; i < 2; i++) {
         const double energy = 0.5 * ((square->weights[i] * (double)state[i] + 2.0 * square->mixed[i] * across) * (double)state[i] + square->along[i] * across * across);
         result->energy += energy;
-        const double first = (double)shares[0] * (double)state[i] + (double)shares[1] * square->pushes[i][0], second = (double)shares[0] * across + (double)shares[1] * square->pushes[i][1];
+        const double push_share = (double)shares[1] * (double)simulation->battery_factors.values[square->media[i]];
+        const double first = (double)shares[0] * (double)state[i] + push_share * square->pushes[i][0], second = (double)shares[0] * across + push_share * square->pushes[i][1];
         result->heat += square->rates[i] * ((square->weights[i] * first + 2.0 * square->mixed[i] * second) * first + square->along[i] * second * second);
     }
     (*next)++;
@@ -5516,7 +5572,7 @@ static void moveShownSlopes(ShownSlopes* slopes, const Simulation* simulation, i
                 const ConductingRun* run = &simulation->conducting_runs[axis][j];
                 const int start = run->first_face - grid_row * simulation->stride - simulation->first_column, first = start > next ? start : next, end = start + run->face_count < n + 2 ? start + run->face_count : n + 2;
                 for (; next < first && next < n + 2; next++) values[next] = 0.0f;
-                const float factor = sqrtf(2.0f * (float)run->rate), added = -slopes->shares[1] * (float)run->target;
+                const float factor = sqrtf(2.0f * (float)run->rate), added = -slopes->shares[1] * (float)(run->target * simulation->battery_factors.values[run->medium]);
                 for (; next < end; next++) values[next] = (slopes->shares[0] * values[next] + added) * factor;
             }
             for (; next < n + 2; next++) values[next] = 0.0f;
@@ -5703,7 +5759,8 @@ static void writeQuantityTask(ThreadPool*, int thread_index, int thread_count, v
                 const uint8_t* conductors = simulation->has_conductors ? simulation->conductor_cells + (size_t)(domain_row - 1) * n - 1 : nullptr;
                 for (int i = 1; i <= n; i++) {
                     const float conductivity = conductors && has_fluid[i] ? (float)simulation->conductivities[conductors[i]] : 0.0f;
-                    const Vector2 electromotive = conductivity > 0.0f ? simulation->electromotive_fields[conductors[i]] : Vector2{};
+                    const double battery_factor = conductivity > 0.0f ? (double)simulation->battery_factors.values[conductors[i]] : 0.0;
+                    const Vector2 electromotive = conductivity > 0.0f ? Vector2{battery_factor * simulation->electromotive_fields[conductors[i]].x, battery_factor * simulation->electromotive_fields[conductors[i]].y} : Vector2{};
                     horizontal[i] = conductivity > 0.0f ? conductivity * (horizontal[i] + (float)electromotive.x) : 0.0f;
                     vertical[i] = conductivity > 0.0f ? conductivity * (vertical[i] + (float)electromotive.y) : 0.0f;
                 }
@@ -6026,9 +6083,144 @@ double simulationBatteryPower(const Simulation* simulation, ThreadPool* pool, in
     double corners = 0.0; // what battery_force gives to the waves
     for (int i = 0; i < simulation->irregular_cell_count; i++) {
         const IrregularCell* irregular = &simulation->irregular_cells[i];
-        if (irregular->battery_force != 0) corners += simulation->mass[irregular->cell] * (double)irregular->battery_force * (double)simulation->fields.velocity[irregular->cell];
+        if (irregular->battery_force != 0) corners += simulation->mass[irregular->cell] * (double)irregular->battery_force * (double)simulation->battery_factors.values[irregular->battery_medium] * (double)simulation->fields.velocity[irregular->cell];
     }
     return 0.5 * (sumConductorPower(simulation, pool, thread_count, 1.5f) - sumConductorPower(simulation, pool, thread_count, 0.5f)) + corners * simulation->cell_size * simulation->cell_size;
+}
+
+// ---- Meters ----
+
+// Goes from one point of a grid to another in steps of one, as close as possible to the straight line. false at the end
+struct GridWalk {
+    int x, y, end_x, end_y, count_x, count_y, done_x, done_y;
+};
+
+static bool nextGridStep(GridWalk* walk, int* step_x, int* step_y) {
+    if (walk->done_x == walk->count_x && walk->done_y == walk->count_y) return false;
+    const bool is_horizontal = walk->done_y == walk->count_y || (walk->done_x < walk->count_x && (2 * walk->done_x + 1) * (int64_t)walk->count_y <= (2 * walk->done_y + 1) * (int64_t)walk->count_x);
+    *step_x = is_horizontal ? (walk->end_x > walk->x ? 1 : -1) : 0;
+    *step_y = is_horizontal ? 0 : (walk->end_y > walk->y ? 1 : -1);
+    (is_horizontal ? walk->done_x : walk->done_y)++;
+    return true;
+}
+
+// The one around a corner of the cells of the domain, that is the lower left one of this cell. -1 if it is not a ConductingSquare
+static int findConductingSquare(const Simulation* simulation, int column, int row) {
+    if (!simulation->has_conductors || column < 0 || row < 0 || column >= simulation->cells_per_side || row >= simulation->cells_per_side) return -1;
+    const int grid_row = row + simulation->first_row + 1, grid_column = column + simulation->first_column + 1;
+    for (int i = simulation->row_first_square[grid_row]; i < simulation->row_first_square[grid_row + 1]; i++) if (simulation->squares[i].column == grid_column) return i;
+    return -1;
+}
+
+double simulationVoltage(const Simulation* simulation, Vector2 start, Vector2 end) {
+    const int n = simulation->cells_per_side;
+    const auto cornerOf = [=](double x) { return (int)fmin(fmax(round((x + 1.0) / simulation->cell_size), 1.0), n - 1.0); };
+    GridWalk walk = {cornerOf(start.x), cornerOf(start.y), cornerOf(end.x), cornerOf(end.y)};
+    walk.count_x = abs(walk.end_x - walk.x), walk.count_y = abs(walk.end_y - walk.y);
+    float left[MAX_CELLS_PER_SIDE + 2], bottom[MAX_CELLS_PER_SIDE + 2];
+    int read_row = -1, step_x, step_y;
+    double sum = 0.0;
+    while (nextGridStep(&walk, &step_x, &step_y)) {
+        // The face that the step crosses is the left one or the lower one of this cell
+        const int column = step_x < 0 ? walk.x - 1 : walk.x, row = step_y < 0 ? walk.y - 1 : walk.y, axis = step_x != 0 ? 1 : 0;
+        const int squares[2] = {findConductingSquare(simulation, column, row), findConductingSquare(simulation, column + (axis == 1), row + (axis == 0))};
+        double part = 0.0; // towards the right or up
+        for (int i = 0; i < 2; i++) {
+            if (squares[i] < 0) continue;
+            // The forces of the corners are the opposite of the integrals between the sides that touch them. From them, the one from the center to each side
+            const ConductingSquare* square = &simulation->squares[squares[i]];
+            Real state[3];
+            shownSquareState(simulation, squares[i], state);
+            double forces[4];
+            for (int j = 0; j < 4; j++) forces[j] = square->forces[j][0] * (double)state[0] + square->forces[j][1] * (double)state[1] + square->forces[j][2] * (double)state[2];
+            const double to_bottom = -forces[0], to_right = to_bottom - forces[1], to_top = to_right - forces[3], center = 0.25 * (to_bottom + to_right + to_top);
+            part += i == 0 ? (axis == 1 ? to_right : to_top) - center : center - (axis == 1 ? 0.0 : to_bottom);
+        }
+        const int missing = (squares[0] < 0) + (squares[1] < 0);
+        if (missing > 0) {
+            if (read_row != row) simulationReadSlopes(simulation, row + simulation->first_row + 1, left, bottom);
+            read_row = row;
+            // What the fluxes have doesn't count the squares
+            const int cell = simulationCell(simulation, column, row), grid_row = row + simulation->first_row + 1;
+            double stiffness = 0.0;
+            for (int i = simulation->row_first_run[grid_row]; i < simulation->row_end_run[grid_row]; i++) {
+                const RegularRun* run = &simulation->regular_runs[i];
+                if (cell >= run->first_cell && cell < run->first_cell + run->cell_count) stiffness = (double)run->coefficient;
+            }
+            for (int i = simulation->row_first_irregular[grid_row]; i < simulation->row_end_irregular[grid_row]; i++) {
+                const IrregularCell* irregular = &simulation->irregular_cells[i];
+                const Real* corners = irregular->corner_coefficients;
+                if (irregular->cell == cell) stiffness = (double)irregular->neighbor_coefficients[axis == 1 ? EDGE_BOTTOM : EDGE_LEFT] + (double)corners[0] + (double)corners[axis == 1 ? 1 : 2];
+            }
+            stiffness *= simulation->mass[cell] / simulation->regular_coefficient;
+            part += stiffness * (axis == 1 ? (double)bottom[column + 1] : -(double)left[column + 1]);
+        }
+        sum += (step_x + step_y) * part;
+        walk.x += step_x, walk.y += step_y;
+    }
+    return sum * sqrt(simulation->regular_coefficient) * simulation->cell_size;
+}
+
+double simulationLineCurrent(const Simulation* simulation, Vector2 start, Vector2 end, double* total) {
+    const int n = simulation->cells_per_side;
+    const auto cellOf = [=](double x) { return (int)fmin(fmax(floor((x + 1.0) / simulation->cell_size), 0.0), n - 1.0); };
+    GridWalk walk = {cellOf(start.x), cellOf(start.y), cellOf(end.x), cellOf(end.y)};
+    walk.count_x = abs(walk.end_x - walk.x), walk.count_y = abs(walk.end_y - walk.y);
+    *total = (double)simulationWave(simulation)[simulationCell(simulation, walk.x, walk.y)] - (double)simulationWave(simulation)[simulationCell(simulation, walk.end_x, walk.end_y)];
+    float left[MAX_CELLS_PER_SIDE + 2], bottom[MAX_CELLS_PER_SIDE + 2];
+    int read_row = -1, step_x, step_y;
+    double sum = 0.0;
+    while (simulation->has_conductors && nextGridStep(&walk, &step_x, &step_y)) {
+        // What goes through the side of the squares between both centers, that is the left or the lower face of this cell. Half of it is of the square at each side
+        const int column = step_x > 0 ? walk.x + 1 : walk.x, row = step_y > 0 ? walk.y + 1 : walk.y, axis = step_x != 0 ? 0 : 1;
+        const int squares[2] = {findConductingSquare(simulation, column, row), findConductingSquare(simulation, column + (axis == 1), row + (axis == 0))};
+        double part = 0.0;
+        for (int i = 0; i < 2; i++) {
+            if (squares[i] < 0) continue;
+            const ConductingSquare* square = &simulation->squares[squares[i]];
+            Real state[3];
+            shownSquareState(simulation, squares[i], state);
+            // The first square is under the side or at its left
+            const double first_part = square->parts[axis == 0 ? (i == 0 ? 1 : 0) : (i == 0 ? 3 : 2)];
+            for (int j = 0; j < 2; j++) {
+                const double factor = (double)simulation->battery_factors.values[square->media[j]];
+                const double along = square->stiffness[j] * ((double)state[j] + factor * square->pushes[j][0]), across = (double)state[2] + factor * square->pushes[j][1];
+                const double slope = axis == 0 ? across * square->normal.x - along * square->normal.y : across * square->normal.y + along * square->normal.x;
+                part += 0.5 * (j == 0 ? first_part : 1.0 - first_part) * square->rates[j] / square->stiffness[j] * slope;
+            }
+        }
+        const int missing = (squares[0] < 0) + (squares[1] < 0), face = simulationCell(simulation, column, row), grid_row = row + simulation->first_row + 1;
+        for (int i = simulation->row_first_conducting_run[axis][grid_row]; i < simulation->row_first_conducting_run[axis][grid_row + 1] && missing > 0; i++) {
+            const ConductingRun* run = &simulation->conducting_runs[axis][i];
+            if (face < run->first_face || face >= run->first_face + run->face_count) continue;
+            if (read_row != row) simulationReadSlopes(simulation, grid_row, left, bottom);
+            read_row = row;
+            part += 0.5 * missing * (double)run->rate * ((double)(axis == 0 ? left : bottom)[column + 1] - (double)run->target * (double)simulation->battery_factors.values[run->medium]);
+        }
+        sum -= (step_x + step_y) * part;
+        walk.x += step_x, walk.y += step_y;
+    }
+    sum *= sqrt(simulation->regular_coefficient) * simulation->cell_size;
+
+    // The moving charges, that are Gaussians
+    const double length = hypot(end.x - start.x, end.y - start.y);
+    for (int i = 0; i < simulation->charge_count && length > 0.0; i++) {
+        const Charge* charge = &simulation->charges[i];
+        const Vector2 along = {(end.x - start.x) / length, (end.y - start.y) / length};
+        Vector2 velocity;
+        const Vector2 position = simulationChargePosition(simulation, charge, simulation->time, &velocity);
+        const double across = velocity.y * along.x - velocity.x * along.y;
+        for (int j = 0; j < 9; j++) {
+            if ((j % 3 != 1 && !simulation->is_periodic[0]) || (j / 3 != 1 && !simulation->is_periodic[1])) continue;
+            double x = position.x, y = position.y;
+            if (simulation->is_periodic[0]) x += 2.0 * (j % 3 - 1) - 2.0 * floor(0.5 * (x + 1.0));
+            if (simulation->is_periodic[1]) y += 2.0 * (j / 3 - 1) - 2.0 * floor(0.5 * (y + 1.0));
+            const double place = (x - start.x) * along.x + (y - start.y) * along.y, distance = (y - start.y) * along.x - (x - start.x) * along.y, radius = charge->radius;
+            if (fabs(distance) > 6.0 * radius) continue;
+            sum += charge->charge * across * exp(-distance * distance / (radius * radius)) / (sqrt(M_PI) * radius) * 0.5 * (erf((length - place) / radius) + erf(place / radius));
+        }
+    }
+    return sum;
 }
 
 struct ConductorChargesTask {

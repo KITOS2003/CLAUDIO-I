@@ -890,6 +890,9 @@ int main() {
                 for (int i = 0; i < 2; i++) scene->shapes[i].slope_ratio = 1.0 + i, scene->shapes[i].wave_speed = 1.0, scene->shapes[i].conductivity = 3.0 + 50.0 * i;
                 scene->shapes[1].electromotive_field = 1.5;
                 scene->shapes[1].electromotive_direction = 40.0;
+                scene->shapes[1].electromotive_frequency = 20.0;
+                scene->shapes[1].electromotive_phase = -35.0;
+                scene->shapes[1].electromotive_rise_time = 0.3;
                 Motion motion = {};
                 motion.velocity = {-0.4, -0.1};
                 motion.free_mass = 1.0;
@@ -3993,6 +3996,41 @@ int main() {
             check(inside < 1e-3 && highest_current < 0.5 && fabs(power) < 1e-3 && heat < 1e-3, "a battery without a circuit doesn't have its field");
         }
 
+        // Alternating, in the whole domain, periodic or with fixed edges. There is no magnetic field, and the electric one follows E' = -conductivity * (E + e cos(w t + phase))
+        for (int test = 0; test < 3; test++) {
+            double errors[2];
+            for (int i = 0; i < 2; i++) {
+                const double conductivity = 12.0, frequency = 9.0, phase = 0.7, rise_time = test == 0 ? 0.0 : 0.5;
+                const int n = 32 << i;
+                arena.used = start;
+                scratch.used = 0;
+                emptyScene(scene, {test < 2 ? BOUNDARY_NEUMANN : BOUNDARY_DIRICHLET});
+                if (test < 2) {
+                    const int sides = sceneAddBoundaryCondition(scene, {BOUNDARY_PERIODIC, 0.0, 0.0, 0.0, 0.0, "sides"});
+                    for (int& condition : scene->edge_conditions) condition = sides;
+                }
+                addBattery({{0.0, 0.0}, 4.0, 4.0, 30.0}, conductivity, 2.0, 0.0);
+                Shape* shape = &scene->shapes[0];
+                shape->electromotive_frequency = frequency, shape->electromotive_phase = phase * 180.0 / M_PI, shape->electromotive_rise_time = rise_time;
+                if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+                const Vector2 field = sceneElectromotiveField(scene, 0);
+                double exact = 0.0;
+                errors[i] = 0.0;
+                for (int step = 1; step <= 40; step++) {
+                    const double last_time = simulation->time;
+                    simulationAdvance(simulation, pool, core_count, 0.05 / (2 << i), 2 << i, INFINITY);
+                    for (int j = 0; j < 400; j++) { // the exponential with the middle of each part
+                        const double part = (simulation->time - last_time) / 400, time = last_time + (j + 0.5) * part, growth = rise_time > 0.0 ? fmin(time / rise_time, 1.0) : 1.0;
+                        exact = exp(-conductivity * part) * exact + expm1(-conductivity * part) * growth * growth * (3.0 - 2.0 * growth) * cos(frequency * time + phase);
+                    }
+                    simulationElectricField(simulation, pool, core_count, maps[0], n);
+                    for (int cell = 0; cell < n * n; cell++) errors[i] = fmax(errors[i], hypot(maps[0][2 * cell] - exact * field.x, maps[0][2 * cell + 1] - exact * field.y));
+                }
+            }
+            printf("alternating battery%s: errors %.1e and %.1e of 2, ratio %.2f\n", test == 0 ? "" : test == 1 ? " that starts smoothly" : " with fixed edges", errors[0], errors[1], errors[0] / errors[1]);
+            check(errors[1] < 0.01 && errors[0] / errors[1] > 3.3, "an alternating battery is not of second order");
+        }
+
         // A ring: a strip along a periodic domain, half of it a battery and the other half a resistor. The current goes up as 1 - exp(-t R / L) until the voltage divided by both resistances
         {
             const int n = max_cells / 2;
@@ -4026,6 +4064,14 @@ int main() {
                 if (simulation->time > 0.3 * inductance / resistance) rise_error = fmax(rise_error, fabs(current - exact));
                 if (i % 100 == 0) printf("ring at %.2f: current %.3f, exact %.3f. Battery %.3f, heat %.3f, energy %.4f\n", simulation->time, current, exact, power, heat, electric + magnetic);
             }
+            // The meters, in lines across the strip and along it. The current goes to the left
+            double total;
+            const double currents[3] = {simulationLineCurrent(simulation, {0.7, 0.4}, {0.7, -0.4}, &total), simulationLineCurrent(simulation, {0.1, -0.3}, {-0.2, 0.3}, &total), simulationLineCurrent(simulation, {0.05, 0.6}, {0.35, 0.05}, &total)};
+            const double voltages[2] = {simulationVoltage(simulation, {-0.375, 0.03}, {0.375, 0.03}), simulationVoltage(simulation, {0.625, -0.05}, {0.875, 0.05})};
+            const double exact_voltages[2] = {0.75 * (voltage - final_current / (conductivities[0] * width)), -0.25 * final_current / (conductivities[1] * width)};
+            printf("meters in the ring: currents %.4f, %.4f and in a part of it %.4f. Voltages %.5f (exact %.5f) and %.5f (exact %.5f)\n", currents[0], currents[1], currents[2], voltages[0], exact_voltages[0], voltages[1], exact_voltages[1]);
+            check(fabs(currents[0] + final_current) < 2e-3 * final_current && fabs(currents[1] - final_current) < 2e-3 * final_current, "the current across a line is not right");
+            check(fabs(voltages[0] - exact_voltages[0]) < 2e-3 * voltage && fabs(voltages[1] - exact_voltages[1]) < 2e-3 * voltage, "the voltage between two points is not right");
             simulationWriteQuantity(simulation, pool, core_count, QUANTITY_WORK, maps[0], 1.0f, maps[0], n, 0.0f);
             double work[2] = {};
             for (int i = 0; i < n * n; i++) work[fabs(-1.0 + (i % n + 0.5) * simulation->cell_size) < 0.5] += maps[0][i] * simulation->cell_size * simulation->cell_size;
@@ -4035,6 +4081,42 @@ int main() {
             check(balance_error < 2e-3 * given, "a battery doesn't keep the energy");
             // What is in the cells at their ends is divided between both
             check(fabs(work[1] + external) < 2.0 / n * external && fabs(work[0] - external) < 2.0 / n * external && fabs(work[0] + work[1]) < 1e-3 * external, "the work in a battery is not right");
+        }
+        // While a capacitor is being charged nothing crosses the space between its plates, except the displacement current. And at the end it has the voltage of the battery
+        {
+            const int n = max_cells;
+            arena.used = start;
+            scratch.used = 0;
+            if (!sceneFileLoad(scene, "scenes/circuits/capacitor.scene", &scratch, error, sizeof(error))) fatalError("%s", error);
+            scratch.used = 0;
+            if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+            runUntil(4.0);
+            double totals[2];
+            const double wire = simulationLineCurrent(simulation, {0.3, 0.3}, {0.3, 0.7}, &totals[0]), gap = simulationLineCurrent(simulation, {0.95, 0.0}, {0.25, 0.0}, &totals[1]);
+            runUntil(60.0);
+            const double voltages[3] = {simulationVoltage(simulation, {0.6, 0.06}, {0.6, -0.06}), simulationVoltage(simulation, {0.4, 0.06}, {0.4, -0.06}), simulationVoltage(simulation, {-0.6, 0.25}, {-0.6, -0.25})};
+            printf("meters in a capacitor: current %.4f in the wire and %.1e between the plates, with the displacement %.4f and %.4f. Voltage %.5f, %.5f and %.5f in the battery, exact 0.48\n", wire, gap, totals[0], totals[1], voltages[0], voltages[1], voltages[2]);
+            check(gap == 0.0 && fabs(totals[1] / wire + 1.0) < 0.05 && fabs(totals[0] / wire - 1.0) < 0.05, "the displacement current doesn't close the circuit");
+            check(fabs(voltages[0] - 0.48) < 2e-3 && fabs(voltages[1] - 0.48) < 2e-3 && fabs(voltages[2] - 0.48) < 2e-3, "the capacitor doesn't have the voltage of the battery");
+        }
+
+        // All the charge that crosses a line, added up in time
+        {
+            arena.used = start;
+            scratch.used = 0;
+            emptyScene(scene, {BOUNDARY_ABSORBING});
+            Motion motion = {};
+            motion.velocity = {0.5, 0.2};
+            sceneAddCharge(scene, {-0.4, -0.1}, 0.05, 0.7, motion);
+            if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, 64, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+            double charge = 0.0, total, last_time = 0.0;
+            for (int i = 1; i <= 300; i++) {
+                runUntil(1.6 * i / 300);
+                charge += (simulation->time - last_time) * simulationLineCurrent(simulation, {0.1, 0.6}, {0.0, -0.6}, &total);
+                last_time = simulation->time;
+            }
+            printf("charge that crosses a line: %.6f of 0.7\n", charge);
+            check(fabs(charge - 0.7) < 1e-4, "the current of a moving charge is not its charge");
         }
         arena.used = arena_start;
         scratch.used = 0;

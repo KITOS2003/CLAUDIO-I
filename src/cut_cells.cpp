@@ -385,7 +385,11 @@ static void traceTask(ThreadPool* pool, int thread_index, int, void* data) {
                             if (media_count == 1) lower_length += length;
                             const Medium* medium = &cells->media[material->medium];
                             conductivity += medium->conductivity * length;
-                            push += medium->conductivity * (moving_axis == 0 ? medium->push.x : medium->push.y) * length;
+                            const double own_push = medium->conductivity * (moving_axis == 0 ? medium->push.x : medium->push.y) * length;
+                            if (own_push != 0.0) {
+                                if (push != 0.0 && mediaChangeTogether(medium, &cells->media[segment.push_medium])) push += own_push;
+                                else if (fabs(own_push) > fabs(push)) push = own_push, segment.push_medium = (uint8_t)material->medium;
+                            }
                             fluid_length += length;
                         }
                         if (is_wrapped) first_change = 0;
@@ -732,15 +736,20 @@ bool cutCellsCompute(CutCells* cells, MemoryArena* arena, ThreadPool* pool, int 
         }
     }
 
-    cells->media[0] = {1.0, 1.0, 0.0, {}};
+    cells->media[0] = {1.0, 1.0, 0.0, {}, 0.0, 0.0, 0.0};
     int media[MAX_SHAPES] = {}, medium_count = 1; // of each shape
     for (int i = 0; i < scene->shape_count; i++) {
         if (scene->shapes[i].type != SHAPE_LENS) continue;
         const double stiffness = 1.0 / scene->shapes[i].slope_ratio, density = stiffness * sceneLensDensity(scene, i), conductivity = scene->shapes[i].conductivity;
-        const Vector2 electromotive = sceneElectromotiveField(scene, i), push = {-electromotive.y, electromotive.x};
-        while (media[i] < medium_count && (cells->media[media[i]].density != density || cells->media[media[i]].stiffness != stiffness || cells->media[media[i]].conductivity != conductivity || cells->media[media[i]].push.x != push.x || cells->media[media[i]].push.y != push.y)) media[i]++;
-        if (media[i] == medium_count) cells->media[medium_count++] = {density, stiffness, conductivity, push};
+        const Vector2 electromotive = sceneElectromotiveField(scene, i);
+        const Medium medium = {density, stiffness, conductivity, {-electromotive.y, electromotive.x}, scene->shapes[i].electromotive_frequency, scene->shapes[i].electromotive_phase * M_PI / 180.0, scene->shapes[i].electromotive_rise_time};
+        for (; media[i] < medium_count; media[i]++) {
+            const Medium* other = &cells->media[media[i]];
+            if (other->density == density && other->stiffness == stiffness && other->conductivity == conductivity && other->push.x == medium.push.x && other->push.y == medium.push.y && mediaChangeTogether(other, &medium)) break;
+        }
+        if (media[i] == medium_count) cells->media[medium_count++] = medium;
     }
+    cells->medium_count = medium_count;
 
     // Flatten the curves. First the shapes that don't move
     FlatEdge* edges = memoryArenaPushArray<FlatEdge>(arena, 0);

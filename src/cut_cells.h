@@ -45,13 +45,19 @@ struct SegmentMedia {
     float conductivity;    // mean in the fluid
     float push;            // the same for conductivity * push
     uint8_t lower, upper;  // the first and the last one, in CutCells.media
+    uint8_t push_medium;   // the one of push. If there are batteries that change in time in another way, only the strongest one counts
 };
 
 // The one outside of the lenses is the first one. Lenses that are equal are the same
 struct Medium {
     double density, stiffness, conductivity;
     Vector2 push; // the electromotive field, turned like the slopes: E is the slope turned 90 degrees clockwise
+    double frequency, phase, rise_time; // of push in time, see Shape. The phase is in radians
 };
+
+static inline bool mediaChangeTogether(const Medium* a, const Medium* b) {
+    return a->frequency == b->frequency && a->phase == b->phase && a->rise_time == b->rise_time;
+}
 
 // Geometry of the fluid inside of every cell. Arrays have one extra cell in
 // each side of the grid: cell (column, row) is at (row + 1) * stride + column + 1
@@ -68,6 +74,7 @@ struct CutCells {
     double* stiffness;             // integral in the fluid
     SegmentStiffness* segment_stiffness[2]; // towards the left [0] and bottom [1] neighbors, also through the edges of the domain as if they were periodic
     SegmentMedia* segment_media[2]; // the same segments. Null if no lens conducts
+    int medium_count;
     Medium media[MAX_SHAPES + 1];
     // The surface of the lenses that can move is LENS_SURFACE_CELLS wide: a sharp one sends ripples each time that it crosses a
     // cell, and in the velocity they don't get smaller with more cells. They are over the ones that don't move. Null without them

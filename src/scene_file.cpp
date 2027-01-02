@@ -105,7 +105,8 @@ bool sceneFileLoad(Scene* scene, const char* path, MemoryArena* scratch, char* e
             min_numbers = max_numbers = 1;
         } else if (strcmp(keyword, "electromotive") == 0) {
             first_number = 1;
-            min_numbers = max_numbers = 2;
+            min_numbers = 2;
+            max_numbers = 5;
         } else if (strcmp(keyword, "relativistic") == 0 || strcmp(keyword, "unscreened") == 0) {
             first_number = 1;
         } else if (strcmp(keyword, "repeat") == 0) {
@@ -206,7 +207,14 @@ bool sceneFileLoad(Scene* scene, const char* path, MemoryArena* scratch, char* e
             else loaded->shapes[loaded->shape_count - 1].conductivity = numbers[0];
         } else if (strcmp(keyword, "electromotive") == 0) {
             if (loaded->shape_count == 0 || loaded->shapes[loaded->shape_count - 1].type != SHAPE_LENS) snprintf(message, sizeof(message), "'electromotive' must come after a lens");
-            else loaded->shapes[loaded->shape_count - 1].electromotive_field = numbers[0], loaded->shapes[loaded->shape_count - 1].electromotive_direction = numbers[1];
+            else {
+                Shape* shape = &loaded->shapes[loaded->shape_count - 1];
+                shape->electromotive_field = numbers[0];
+                shape->electromotive_direction = numbers[1];
+                shape->electromotive_frequency = number_count > 2 ? numbers[2] : 0.0;
+                shape->electromotive_phase = number_count > 3 ? numbers[3] : 0.0;
+                shape->electromotive_rise_time = number_count > 4 ? numbers[4] : 0.0;
+            }
         } else if (strcmp(keyword, "rotated") == 0) {
             if (loaded->shape_count == 0) snprintf(message, sizeof(message), "'rotated' must come after a shape");
             else loaded->shapes[loaded->shape_count - 1].rotation = numbers[0];
@@ -470,6 +478,11 @@ bool sceneFileSave(const Scene* scene, const char* path, char* error, size_t err
                 fputs("    electromotive", file);
                 writeNumber(file, shape->electromotive_field);
                 writeNumber(file, shape->electromotive_direction);
+                if (shape->electromotive_frequency != 0.0 || shape->electromotive_phase != 0.0 || shape->electromotive_rise_time != 0.0) {
+                    writeNumber(file, shape->electromotive_frequency);
+                    writeNumber(file, shape->electromotive_phase);
+                    writeNumber(file, shape->electromotive_rise_time);
+                }
                 fputc('\n', file);
             }
         }

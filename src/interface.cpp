@@ -1054,24 +1054,28 @@ static void lensSliders(Scene* scene, uint64_t shapes) {
             if (condition->amplitude != 0.0) frequency = fabs(condition->angular_frequency);
         }
         for (int i = 0; i < scene->pulse_count && frequency == 0.0; i++) frequency = scene->pulses[i].is_charge ? fabs(scene->pulses[i].motion.angular_frequency) : scene->pulses[i].angular_frequency;
+        for (int i = 0; i < scene->shape_count && frequency == 0.0; i++) frequency = scene->shapes[i].electromotive_frequency;
         if (frequency > 0.0) {
             ImGui::TextDisabled("Skin depth of %.3g", sceneSkinDepth(scene, last_lens, frequency));
             ImGui::SetItemTooltip("How far the waves of the source of the scene get into it until they are 2.7 times weaker. If it is less than\na cell, what they lose at the surface is not exact");
         }
     }
     // Batteries
-    bool changes_field = false, changes_direction = false;
-    double field = 0.0, direction = 0.0;
+    bool changes_field = false, changes_direction = false, changes_wave[3] = {};
+    double field = 0.0, direction = 0.0, wave[3] = {}; // frequency, phase and rise time
     if (lowest[3] > 0.0 && last_lens >= 0) {
         double low_field = INFINITY, high_field = 0.0;
-        bool is_common_direction = true;
+        bool is_common_direction = true, is_common_wave[3] = {true, true, true};
         direction = scene->shapes[last_lens].electromotive_direction;
+        wave[0] = scene->shapes[last_lens].electromotive_frequency, wave[1] = scene->shapes[last_lens].electromotive_phase, wave[2] = scene->shapes[last_lens].electromotive_rise_time;
         for (int i = 0; i < scene->shape_count; i++) {
             const Shape* shape = &scene->shapes[i];
             if (!(shapes >> i & 1) || shape->type != SHAPE_LENS) continue;
             low_field = fmin(low_field, shape->electromotive_field);
             high_field = fmax(high_field, shape->electromotive_field);
             is_common_direction = is_common_direction && shape->electromotive_direction == direction;
+            const double own_wave[3] = {shape->electromotive_frequency, shape->electromotive_phase, shape->electromotive_rise_time};
+            for (int j = 0; j < 3; j++) is_common_wave[j] = is_common_wave[j] && own_wave[j] == wave[j];
         }
         const bool is_common_field = high_field - low_field <= 1e-12 * high_field;
         field = is_common_field ? low_field : 0.5 * (low_field + high_field) * (1.0 + 1e-9);
@@ -1092,6 +1096,14 @@ static void lensSliders(Scene* scene, uint64_t shapes) {
                 ImGui::TextDisabled("Internal resistance of %.3g", length / (shape->conductivity * width));
                 ImGui::SetItemTooltip("For each unit of depth: length / (conductivity * width)");
             }
+            changes_wave[0] = numberSlider("Frequency##battery", &wave[0], 0.0, 100.0, 0.0, MAX_ELECTROMOTIVE_FREQUENCY, is_common_wave[0] ? "%.4g rad/s" : "different", ImGuiSliderFlags_Logarithmic, 0.0);
+            ImGui::SetItemTooltip("With 0 the voltage is constant. With any other it alternates, and this one is the highest");
+            if (wave[0] > 0.0) {
+                changes_wave[1] = numberSlider("Phase##battery", &wave[1], -180.0, 180.0, -360.0, 360.0, is_common_wave[1] ? "%.4g deg" : "different", 0, 0.0);
+                ImGui::SetItemTooltip("It is a cosine: with 0 it starts at the highest voltage, and with -90 it starts at 0 and goes up");
+            } else if (changes_wave[0]) changes_wave[1] = true, wave[1] = 0.0;
+            changes_wave[2] = numberSlider("Rise time", &wave[2], 0.0, 20.0, 0.0, 1000.0, is_common_wave[2] ? "%.4g" : "different", ImGuiSliderFlags_Logarithmic, 0.0);
+            ImGui::SetItemTooltip("How long it takes to start, smoothly. With 0 it is there at once, and that sends a wave");
         }
     }
     // They use the current index of each lens, changing it later only changes the permittivity of the dielectric ones
@@ -1115,7 +1127,13 @@ static void lensSliders(Scene* scene, uint64_t shapes) {
         if (changes_conductivity) shape->conductivity = values[3];
         if (changes_field) shape->electromotive_field = field;
         if (changes_direction) shape->electromotive_direction = direction;
-        if (shape->conductivity == 0.0 || shape->electromotive_field == 0.0) shape->electromotive_field = shape->electromotive_direction = 0.0;
+        if (changes_wave[0]) shape->electromotive_frequency = wave[0];
+        if (changes_wave[1]) shape->electromotive_phase = wave[1];
+        if (changes_wave[2]) shape->electromotive_rise_time = wave[2];
+        if (shape->conductivity == 0.0 || shape->electromotive_field == 0.0) {
+            shape->electromotive_field = shape->electromotive_direction = 0.0;
+            shape->electromotive_frequency = shape->electromotive_phase = shape->electromotive_rise_time = 0.0;
+        }
         if (is_only_magnetic) shape->slope_ratio = 1.0;
         if (is_dielectric) setDielectric(scene, shape);
         if (is_matched) shape->slope_ratio = fmin(fmax(index, 0.01), 100.0);
