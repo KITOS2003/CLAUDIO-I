@@ -193,10 +193,16 @@ It is `Shape.conductivity` of a lens (`conductivity` in the files). Branch `ohmi
   initial conditions leave (the user asked not to discard that, see the TODO list). Bound charge, of the dielectrics, is not there
 - The charge in the surface of a conductor has no thickness, in the map it would be sigma / cell size and depend on the resolution. So the corners with a surface or a solid don't count, and in 2D there is a band over the outlines
   (`drawSurfaceCharges`) with its own range and color bar, for each unit of length: conductors, holes in them, obstacles and edges that reflect with `neumann`. In 3D there is no band
-- `simulationSurfaceCharge` is the jump of D across the surface, extrapolated with a parabola from 2, 4 and 6 vertices at each side. Round conductor next to a charge against the exact one: error 33% of the highest value at 64 cells,
-  6% at 128 and 3% at 256. What is thinner than some cells has less points, and a conductor of less than 2 cells has no band
+- In conductors (`simulationConductorSurfaceCharge`) it is the charge in the `ConductingSquare`s divided by the length of surface in them, both with the same Gaussian weights along it (2 cells), without the charge for each unit of
+  area that is there. It was the jump of D, but next to a surface D has an error with the size of the cells (1 or 2% at 2 cells, nothing at 6), and that was noise before the charge arrives: 0.065 in `charging`, now 3e-8.
+  Where there are three media or a solid in a square there is none
+- In obstacles and edges (`simulationSolidSurfaceCharge`) it is D across the surface, extrapolated with a parabola from 2, 4 and 6 vertices
+- Round conductor next to a charge against the exact one: error 3% of the highest value at 256 cells and from 6 to 8% at 128, with both
 - Charge inside of a conductor goes to its surface as exp(-sigma t / epsilon): 0.2466 left at 1.4 time constants, exact 0.2466, and 0.7535 in the surface
 - "Lenses" in the view draws them with fill and outline, only one of them, or not at all (`LensDisplay`), asked by the user because the outline was confusing over the map. The editor always draws them
+- **Automatic range, of all the quantities and of the band** (agreed with the user on 2027-01-02): it only grows, and a restart keeps it, so that a second run shows how everything grows and decays. Before, it followed the
+  strongest value of the moment, and that hid it. Opening a scene forgets it, and "Fit range now" too. Something relative to the energy or the charge of the scene was discarded: the energy also changes, and the total charge is
+  often 0. The one of the band is never less than 0.1 of the strongest D of the scene
 - The rounding of div D in scenes without charges is up to 1e-3, and grows with the resolution. So the automatic range doesn't go below 0.05 (`lowestRange`): charges weaker than that need the range by hand
 - ms per frame with 8 threads, only while it is shown: 3.4 at 1024 and 14 at 2048 for the map, and about the same as the electric field for the band (1.2 and 5)
 

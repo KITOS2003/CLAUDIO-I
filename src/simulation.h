@@ -327,6 +327,7 @@ struct Simulation {
     uint8_t* conductor_cells; // of the domain: 0 if the center doesn't conduct, and for the rest different numbers in lenses that are not equal
     double conductor_rates[MAX_SHAPES + 1], conductivities[MAX_SHAPES + 1];
     ConductingSquare* squares;
+    float *square_charges, *square_lengths; // see simulationUpdateSquareCharges. The lengths are the ones of the surface in them
     SquareForces* square_forces;
     SquareStep* square_steps[CONDUCTOR_DURATION_COUNT];
     Real (*square_states)[3];
@@ -353,7 +354,7 @@ enum Quantity {
     QUANTITY_CURRENT,           // how strong it is, for each unit of length across it: the one of the lenses that conduct and the one of the moving charges
     QUANTITY_WORK,              // E * J, what the electric field gives to the currents for each unit of area and of time: the heat of the lenses that conduct, never negative, and the work on the
                                 // charges. Without the field that each charge carries with it, see OwnField, and without the force of ChargeCores
-    QUANTITY_CHARGE,            // for each unit of area: div D, whatever it comes from. Without what is in the surfaces of the conductors, that has no thickness, see simulationSurfaceCharge
+    QUANTITY_CHARGE,            // for each unit of area: div D, whatever it comes from. Without what is in the surfaces of the conductors, that has no thickness, see simulationConductorSurfaceCharge
     QUANTITY_COUNT,
 };
 
@@ -457,11 +458,14 @@ double simulationHeatPower(const Simulation* simulation, ThreadPool* pool, int t
 // Electric field of every vertex at this moment, with its x and y components together. It is 0 in what the solid covers
 void simulationElectricField(const Simulation* simulation, ThreadPool* pool, int thread_count, float* electric_field, int vertices_per_side);
 void simulationCurrent(const Simulation* simulation, ThreadPool* pool, int thread_count, float* current, int vertices_per_side); // the same for the current
-void simulationDisplacement(const Simulation* simulation, ThreadPool* pool, int thread_count, float* displacement, int vertices_per_side); // and for D, the permittivity multiplied by the electric field
-// Charge for each unit of length at a point of the surface of a conductor, from the result of simulationDisplacement: how much D across it changes. In the solid it is 0.
-// The normal can go to any side. NaN out of the domain, if there is solid at both sides, and, unless the surface is the one of a solid, if it has the same at both sides
-// or none of them conducts. Of a solid thinner than some cells it is the sum of its two sides
-float simulationSurfaceCharge(const Simulation* simulation, const float* displacement, int vertices_per_side, Vector2 point, Vector2 normal, bool is_solid);
+float simulationDisplacement(const Simulation* simulation, ThreadPool* pool, int thread_count, float* displacement, int vertices_per_side); // and for D, the permittivity multiplied by the electric field. Returns the strongest one
+// Charge for each unit of length at a point of the surface of an obstacle or an edge, from the result of simulationDisplacement: D across it, since there is none in the solid. If it is
+// thinner than some cells it is the sum of its two sides. The normal can go to any side. NaN out of the domain, and if there is solid at both sides
+float simulationSolidSurfaceCharge(const Simulation* simulation, const float* displacement, int vertices_per_side, Vector2 point, Vector2 normal);
+// The charge in the squares that the surfaces of conductors cross, and the same for each unit of length at a point of one. What is there for each unit of area doesn't count: densities is
+// the result of simulationWriteQuantity with QUANTITY_CHARGE. NaN where there is no surface, and where the squares are not simple
+void simulationUpdateSquareCharges(Simulation* simulation, ThreadPool* pool, int thread_count);
+float simulationConductorSurfaceCharge(const Simulation* simulation, const float* densities, int vertices_per_side, Vector2 point, Vector2 normal);
 // Energy flow of every vertex, with its x and y components together. The current one is added to
 // flows like in the averages of simulationWriteQuantity. What the solid covers counts as no flow, so the
 // integral of the flow along a line is all the energy that crosses it. Unless vertices is null, it

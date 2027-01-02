@@ -312,7 +312,7 @@ static void drawSurfaceCharges(ImDrawList* draw_list, MemoryArena* scratch, Inte
     const auto addSegment = [&](Vector2 start, Vector2 end, bool is_solid) {
         const double length = hypot(end.x - start.x, end.y - start.y);
         if (length == 0.0 || segment_count >= max_count) return;
-        const float value = simulationSurfaceCharge(interface->simulation, interface->displacement, vertices_per_side, {0.5 * (start.x + end.x), 0.5 * (start.y + end.y)}, {(end.y - start.y) / length, (start.x - end.x) / length}, is_solid);
+        const float value = (is_solid ? simulationSolidSurfaceCharge : simulationConductorSurfaceCharge)(interface->simulation, is_solid ? interface->displacement : interface->averages, vertices_per_side, {0.5 * (start.x + end.x), 0.5 * (start.y + end.y)}, {(end.y - start.y) / length, (start.x - end.x) / length});
         if (isnan(value)) return;
         segments[segment_count++] = {{start, end}, value};
         highest = fmaxf(highest, fabsf(value));
@@ -353,7 +353,8 @@ static void drawSurfaceCharges(ImDrawList* draw_list, MemoryArena* scratch, Inte
             else addSegment({start, place}, {end, place}, true);
         }
     }
-    interface->surface_range = fmaxf(fmaxf(highest, interface->surface_range * expf(-0.5f * ImGui::GetIO().DeltaTime)), 1e-4f);
+    // The charge of a conductor is like D next to it. What is much weaker than the strongest D of the scene is only what hasn't arrived yet and the errors of the grid
+    if (interface->automatic_range || interface->surface_range == 0.0f) interface->surface_range = fmaxf(fmaxf(highest, interface->surface_range), fmaxf(0.1f * interface->max_displacement, 1e-4f));
     draw_list->PushClipRect(view_position, ImVec2(view_position.x + view_size.x, view_position.y + view_size.y), true);
     for (int i = 0; i < segment_count; i++) {
         const float curvature = settings->color_curvature, ratio = segments[i].value / interface->surface_range;
@@ -1065,6 +1066,10 @@ static void startScene(Interface* interface, const Scene* scene, const char* pat
     interface->drawn_point_count = 0;
     interface->reference_count = 0;
     interface->settings.top_down_view = {0.0f, 0.0f, 1.0f};
+    for (int i = 0; i < QUANTITY_COUNT; i++) {
+        if (interface->other_automatic_ranges[i]) interface->other_ranges[i] = 0.0f;
+    }
+    if (interface->automatic_range) interface->settings.amplitude_range = interface->surface_range = 0.0f;
     interface->should_restart = true;
     snprintf(interface->path, sizeof(interface->path), "%s", path);
 }
@@ -1574,12 +1579,21 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         }
         if (ImGui::SliderFloat("Color range", &settings->amplitude_range, 0.001f, interface->quantity == QUANTITY_WAVE || interface->quantity == QUANTITY_AVERAGE_AMPLITUDE ? 5.0f : 1e5f, "%.3g", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp)) interface->automatic_range = false;
         ImGui::SetItemTooltip("Amplitude with the most intense color");
+        if (interface->quantity == QUANTITY_CHARGE && settings->view_mode == VIEW_MODE_2D) {
+            if (ImGui::SliderFloat("Surface range", &interface->surface_range, 1e-4f, 1e3f, "%.3g", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp)) interface->automatic_range = false;
+            ImGui::SetItemTooltip("The same for the charge in the surfaces of conductors, for each unit of length");
+        }
         floatSlider("Weak fields", &interface->weak_wave_boost, 1.0f, 100.0f, "x %.3g", 1.0f);
         ImGui::SetItemTooltip("How much stronger they look, to see them next to strong ones.\nx 1 is a linear scale");
         if (ImGui::Checkbox("Automatic range", &interface->automatic_range) && interface->automatic_range) settings->amplitude_range = fmaxf(settings->max_amplitude, lowestRange(interface->quantity));
-        ImGui::SetItemTooltip("Follows the strongest value");
+        ImGui::SetItemTooltip("The strongest value since the scene was opened. It only grows, and Restart keeps it:\nafter a first run, a second one shows from the start how everything grows and decays");
         ImGui::SameLine();
         ImGui::Checkbox("Color bar", &interface->color_bar_enabled);
+        if (ImGui::Button("Fit range now")) {
+            settings->amplitude_range = fmaxf(settings->max_amplitude, lowestRange(interface->quantity));
+            interface->surface_range = 0.0f;
+        }
+        ImGui::SetItemTooltip("To the strongest value of this moment");
 
         if (settings->view_mode == VIEW_MODE_2D) {
             ImGui::SeparatorText("Measure");
@@ -3787,7 +3801,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         interface->other_automatic_ranges[interface->quantity] = interface->automatic_range;
         interface->quantity = (Quantity)wanted_quantity;
         interface->automatic_range = interface->other_automatic_ranges[wanted_quantity];
-        settings->amplitude_range = interface->automatic_range ? 0.0f : interface->other_ranges[wanted_quantity];
+        settings->amplitude_range = interface->other_ranges[wanted_quantity];
     }
 
     // The curvature whose slope at 0 is the boost

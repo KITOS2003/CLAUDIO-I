@@ -1371,6 +1371,18 @@ static bool findConductors(PrepareTask* task) {
                     found.row = grid_row;
                     found.column = column + simulation->first_column + 1;
                     simulation->squares[count] = found;
+                    {
+                        // Between the two sides that the surface crosses. A part of a side is from its lower end if that corner is in the first side
+                        const int lower_corners[4] = {0, 2, 0, 1}, upper_corners[4] = {1, 3, 2, 3};
+                        Vector2 crossings[4];
+                        int crossing_count = 0;
+                        for (int i = 0; i < 4; i++) {
+                            if (found.corner_sides[lower_corners[i]] == found.corner_sides[upper_corners[i]]) continue;
+                            const double place = found.corner_sides[lower_corners[i]] == 0 ? found.parts[i] : 1.0 - found.parts[i];
+                            crossings[crossing_count++] = i < 2 ? Vector2{place, (double)i} : Vector2{i - 2.0, place};
+                        }
+                        if (crossing_count == 2) simulation->square_lengths[count] = (float)(hypot(crossings[1].x - crossings[0].x, crossings[1].y - crossings[0].y) * simulation->cell_size);
+                    }
                     SquareForces* forces = &simulation->square_forces[count];
                     for (int i = 0; i < 4; i++) {
                         forces->corners[i] = simulationCell(simulation, i % 2 ? column : left, i / 2 ? row : lower_row);
@@ -1382,12 +1394,14 @@ static bool findConductors(PrepareTask* task) {
         }
         simulation->row_first_square[simulation->rows + 2] = simulation->square_count = count;
         if (pass == 1) break;
-        if (memoryArenaAvailable(arena) < count * (sizeof(ConductingSquare) + sizeof(SquareForces) + CONDUCTOR_DURATION_COUNT * sizeof(SquareStep) + 6 * sizeof(Real)) + 1024) return false;
+        if (memoryArenaAvailable(arena) < count * (sizeof(ConductingSquare) + sizeof(SquareForces) + CONDUCTOR_DURATION_COUNT * sizeof(SquareStep) + 6 * sizeof(Real) + 2 * sizeof(float)) + 1024) return false;
         simulation->squares = memoryArenaPushArray<ConductingSquare>(arena, count);
         simulation->square_forces = memoryArenaPushArray<SquareForces>(arena, count);
         for (SquareStep*& steps : simulation->square_steps) steps = memoryArenaPushArray<SquareStep>(arena, count);
         simulation->square_states = (Real(*)[3])memoryArenaPushArray<Real>(arena, 3 * (size_t)count);
         simulation->static_square_states = (Real(*)[3])memoryArenaPushArray<Real>(arena, 3 * (size_t)count);
+        simulation->square_charges = memoryArenaPushArray<float>(arena, count);
+        simulation->square_lengths = memoryArenaPushArray<float>(arena, count);
     }
     return true;
 }
@@ -5646,6 +5660,7 @@ static void writeQuantityTask(ThreadPool*, int thread_index, int thread_count, v
             const float factor = 2 * counts[column] < cells_per_vertex * cells_per_vertex ? 0.0f : 1.0f / (float)counts[column];
             field[2 * column] *= factor;
             field[2 * column + 1] *= factor;
+            max_value = fmaxf(max_value, hypotf(field[2 * column], field[2 * column + 1]));
         }
         if (field) continue;
         float* averages = task->averages + (size_t)row * vertices_per_side;
@@ -5698,19 +5713,105 @@ void simulationCurrent(const Simulation* simulation, ThreadPool* pool, int threa
     threadPoolRun(pool, thread_count, writeQuantityTask, &task);
 }
 
-void simulationDisplacement(const Simulation* simulation, ThreadPool* pool, int thread_count, float* displacement, int vertices_per_side) {
+float simulationDisplacement(const Simulation* simulation, ThreadPool* pool, int thread_count, float* displacement, int vertices_per_side) {
     if (thread_count > simulation->max_thread_count) thread_count = simulation->max_thread_count;
     WriteQuantityTask task = {simulation, QUANTITY_ELECTRIC_FIELD, nullptr, 1.0f, nullptr, vertices_per_side, 0.0f, {}, displacement, true, false, false};
     threadPoolRun(pool, thread_count, writeQuantityTask, &task);
+    float max_value = 0.0f;
+    for (float value : task.max_values) max_value = fmaxf(max_value, value);
+    return max_value;
 }
 
-float simulationSurfaceCharge(const Simulation* simulation, const float* displacement, int vertices_per_side, Vector2 point, Vector2 normal, bool is_solid) {
+struct SquareChargesTask {
+    Simulation* simulation;
+    int next_row;
+};
+
+static void squareChargesTask(ThreadPool*, int thread_index, int, void* data) {
+    SquareChargesTask* task = (SquareChargesTask*)data;
+    Simulation* simulation = task->simulation;
+    const float charge_scale = (float)(sqrt(simulation->regular_coefficient) * simulation->cell_size);
+    ShownSlopes slopes;
+    initializeShownSlopes(&slopes, simulation, thread_index);
+    int first_row, last_row;
+    while (threadPoolNextItems(&task->next_row, simulation->cells_per_side, TILE_CELLS, &first_row, &last_row)) {
+        for (int grid_row = simulation->first_row + first_row + 1; grid_row <= simulation->first_row + last_row; grid_row++) {
+            const int first = simulation->row_first_square[grid_row], end = simulation->row_first_square[grid_row + 1];
+            if (first == end) continue;
+            moveShownSlopes(&slopes, simulation, grid_row);
+            for (int i = first; i < end; i++) {
+                const int column = simulation->squares[i].column - simulation->first_column;
+                simulation->square_charges[i] = charge_scale * ((slopes.left_below[column] - slopes.left[column]) + (slopes.bottom[column] - slopes.bottom[column - 1]));
+            }
+        }
+    }
+}
+
+void simulationUpdateSquareCharges(Simulation* simulation, ThreadPool* pool, int thread_count) {
+    if (!simulation->has_conductors) return;
+    SquareChargesTask task = {simulation, 0};
+    threadPoolRun(pool, thread_count < simulation->max_thread_count ? thread_count : simulation->max_thread_count, squareChargesTask, &task);
+}
+
+float simulationConductorSurfaceCharge(const Simulation* simulation, const float* densities, int vertices_per_side, Vector2 point, Vector2 normal) {
+    if (!simulation->has_conductors || !(fabs(point.x) <= 1.0) || !(fabs(point.y) <= 1.0)) return NAN;
+    const int n = simulation->cells_per_side;
+    const auto wrapped = [=](double place, int axis) { return simulation->is_periodic[axis] ? place - 2.0 * floor(0.5 * (place + 1.0)) : place; };
+    // The normal towards what conducts more, to leave out the other side of something thin
+    double rates[2];
+    for (int side = 0; side < 2; side++) {
+        const double distance = (side ? 1.0 : -1.0) * simulation->cell_size, x = wrapped(point.x + distance * normal.x, 0), y = wrapped(point.y + distance * normal.y, 1);
+        const int column = (int)fmin(fmax((x + 1.0) * 0.5 * n, 0.0), n - 1.0), row = (int)fmin(fmax((y + 1.0) * 0.5 * n, 0.0), n - 1.0);
+        rates[side] = simulation->conductor_rates[simulation->conductor_cells[(size_t)row * n + column]];
+    }
+    if (rates[0] > rates[1]) normal = {-normal.x, -normal.y};
+    // The charge and the length of the squares, with the same weights along the surface. So it has no effect how the surface divides them
+    const double width = 2.0, x = (point.x + 1.0) * 0.5 * n, y = (point.y + 1.0) * 0.5 * n; // in cells
+    const int reach = 6;
+    double charge = 0.0, length = 0.0, weight_sum = 0.0;
+    bool is_surface = false;
+    for (int row_index = (int)ceil(y - reach); row_index <= (int)floor(y + reach); row_index++) {
+        const int row = simulation->is_periodic[1] ? (row_index + n) % n : row_index;
+        if (row < 0 || row >= n) continue;
+        const int grid_row = row + simulation->first_row + 1, end = simulation->row_first_square[grid_row + 1];
+        for (int image = simulation->is_periodic[0] ? -1 : 0; image <= (simulation->is_periodic[0] ? 1 : 0); image++) {
+            const double first_column = x - reach - image * n;
+            int low = simulation->row_first_square[grid_row], high = end;
+            while (low < high) {
+                const int middle = (low + high) / 2;
+                if (simulation->squares[middle].column - simulation->first_column - 1 < first_column) low = middle + 1;
+                else high = middle;
+            }
+            for (int i = low; i < end; i++) {
+                const ConductingSquare* square = &simulation->squares[i];
+                const double distance_x = square->column - simulation->first_column - 1 + image * n - x, distance_y = row_index - y;
+                if (distance_x > reach) break;
+                const double direction = (square->rates[0] > square->rates[1] ? 1.0 : -1.0) * (square->normal.x * normal.x + square->normal.y * normal.y);
+                if (rates[0] != rates[1] && direction < 0.5) continue;
+                const double weight = exp(-(distance_x * distance_x + distance_y * distance_y) / (2.0 * width * width));
+                charge += weight * simulation->square_charges[i];
+                length += weight * simulation->square_lengths[i];
+                weight_sum += weight;
+                is_surface = is_surface || (fabs(distance_x) <= 1.0 && fabs(distance_y) <= 1.0);
+            }
+        }
+    }
+    if (!is_surface || length == 0.0) return NAN;
+    double density = 0.0;
+    for (int side = 0; side < 2; side++) {
+        const double distance = (side ? 4.0 : -4.0) / vertices_per_side, side_x = wrapped(point.x + distance * normal.x, 0), side_y = wrapped(point.y + distance * normal.y, 1);
+        const int column = (int)fmin(fmax((side_x + 1.0) * 0.5 * vertices_per_side, 0.0), vertices_per_side - 1.0), row = (int)fmin(fmax((side_y + 1.0) * 0.5 * vertices_per_side, 0.0), vertices_per_side - 1.0);
+        density += 0.5 * densities[(size_t)row * vertices_per_side + column];
+    }
+    return (float)((charge - weight_sum * density * simulation->cell_size * simulation->cell_size) / length);
+}
+
+float simulationSolidSurfaceCharge(const Simulation* simulation, const float* displacement, int vertices_per_side, Vector2 point, Vector2 normal) {
     if (!(fabs(point.x) <= 1.0) || !(fabs(point.y) <= 1.0)) return NAN;
     const int n = simulation->cells_per_side;
     const double size = 2.0 / vertices_per_side;
     double across[2] = {}; // at each side
     bool has_fluid[2] = {};
-    int side_media[2] = {-1, -1};
     for (int side = 0; side < 2; side++) {
         // Far enough for the cells of the surface not to count, and from three places, with a parabola, to what there would be in it. With less if there is something else so close
         double values[3];
@@ -5736,12 +5837,9 @@ float simulationSurfaceCharge(const Simulation* simulation, const float* displac
             values[count] = components[0] * normal.x + components[1] * normal.y;
         }
         has_fluid[side] = count > 0;
-        if (count > 0) side_media[side] = media[0];
         if (count > 0) across[side] = count == 3 ? 3.0 * values[0] - 3.0 * values[1] + values[2] : count == 2 ? 2.0 * values[0] - values[1] : values[0];
     }
-    // Index 0 is everything that doesn't conduct
-    const bool has_surface = is_solid ? has_fluid[0] || has_fluid[1] : has_fluid[0] && has_fluid[1] && side_media[0] != side_media[1];
-    return has_surface ? (float)(across[1] - across[0]) : NAN;
+    return has_fluid[0] || has_fluid[1] ? (float)(across[1] - across[0]) : NAN;
 }
 
 struct FieldEnergyTask {

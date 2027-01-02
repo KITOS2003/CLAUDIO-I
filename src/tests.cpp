@@ -3836,15 +3836,19 @@ int main() {
             if (test >= 2) scene->shapes[0].slope_ratio = 2.0, scene->shapes[0].conductivity = 20.0;
             sceneAddCharge(scene, {distance, 0.0}, 0.05, 1.0, {});
             if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
-            simulationDisplacement(simulation, pool, core_count, maps[0], n);
+            const double highest_displacement = simulationDisplacement(simulation, pool, core_count, maps[0], n);
+            check(highest_displacement > 1.5 && highest_displacement < 3.0, "the strongest displacement is not the one next to the charge"); // 0.638 / (2 pi radius) = 2.03 without anything else
+            simulationUpdateSquareCharges(simulation, pool, core_count);
+            simulationWriteQuantity(simulation, pool, core_count, QUANTITY_CHARGE, maps[1], 1.0f, maps[1], n, 0.0f);
+            const auto surfaceCharge = [&](Vector2 point, Vector2 normal) { return test < 2 ? simulationSolidSurfaceCharge(simulation, maps[0], n, point, normal) : simulationConductorSurfaceCharge(simulation, maps[1], n, point, normal); };
             double max_error = 0.0, highest = 0.0, total = 0.0;
             const int point_count = 360;
             for (int i = 0; i < point_count; i++) {
                 const double angle = 2.0 * M_PI * i / point_count;
                 const Vector2 normal = {cos(angle), sin(angle)};
-                const double value = simulationSurfaceCharge(simulation, maps[0], n, {radius * normal.x, radius * normal.y}, normal, test < 2);
+                const double value = surfaceCharge({radius * normal.x, radius * normal.y}, normal);
                 const double exact = (1.0 - (distance * distance - radius * radius) / (radius * radius + distance * distance - 2.0 * radius * distance * cos(angle))) / (2.0 * M_PI * radius);
-                check(fabs(value - simulationSurfaceCharge(simulation, maps[0], n, {radius * normal.x, radius * normal.y}, {-normal.x, -normal.y}, test < 2)) < 1e-5, "the charge of a surface depends on the direction of its normal");
+                check(fabs(value - surfaceCharge({radius * normal.x, radius * normal.y}, {-normal.x, -normal.y})) < 1e-5, "the charge of a surface depends on the direction of its normal");
                 max_error = fmax(max_error, fabs(value - exact));
                 highest = fmax(highest, fabs(exact));
                 total += value * 2.0 * M_PI * radius / point_count;
@@ -3858,7 +3862,7 @@ int main() {
                 density_error = fmax(density_error, fabs(maps[0][i] - exp(-(x * x + y * y) / (0.05 * 0.05)) / (M_PI * 0.05 * 0.05)));
             }
             printf("charge in the surface of a round %s, %d cells: error %.4f of %.4f, total %.1e. Density: error %.3f of %.1f\n", test < 2 ? "obstacle" : "lens", n, max_error, highest, total, density_error, 1.0 / (M_PI * 0.05 * 0.05));
-            check(max_error < (n < 100 ? 0.35 : n < 200 ? 0.08 : 0.04) * highest && fabs(total) < (n < 100 ? 0.03 : 0.001), "the charge in the surface of a conductor is not right");
+            check(max_error < (n < 100 ? 0.4 : n < 200 ? 0.1 : 0.04) * highest && fabs(total) < (n < 100 ? 0.03 : 0.001), "the charge in the surface of a conductor is not right");
             check(density_error * M_PI * 0.05 * 0.05 < (n < 100 ? 0.25 : n < 200 ? 0.08 : 0.03), "the density of charge is not right");
         }
         // Inside of a conductor: what there is around a charge that starts there without anything else goes to the surface, at a rate of sigma / epsilon
@@ -3881,16 +3885,25 @@ int main() {
                 simulationWriteQuantity(simulation, pool, core_count, QUANTITY_CHARGE, maps[0], 1.0f, maps[0], n, 0.0f);
                 double inside = 0.0, surface = 0.0;
                 for (int i = 0; i < n * n; i++) inside += hypot(-1.0 + (i % n + 0.5) * simulation->cell_size, -1.0 + (i / n + 0.5) * simulation->cell_size) < 0.45 ? maps[0][i] * simulation->cell_size * simulation->cell_size : 0.0;
-                simulationDisplacement(simulation, pool, core_count, maps[0], n);
-                for (int i = 0; i < 360; i++) surface += simulationSurfaceCharge(simulation, maps[0], n, {0.5 * cos(i * M_PI / 180.0), 0.5 * sin(i * M_PI / 180.0)}, {cos(i * M_PI / 180.0), sin(i * M_PI / 180.0)}, false) * 0.5 * M_PI / 180.0;
-                if (part == 0) first_charge = inside;
+                simulationUpdateSquareCharges(simulation, pool, core_count);
+                double highest = 0.0;
+                for (int i = 0; i < 360; i++) {
+                    const double value = simulationConductorSurfaceCharge(simulation, maps[0], n, {0.5 * cos(i * M_PI / 180.0), 0.5 * sin(i * M_PI / 180.0)}, {cos(i * M_PI / 180.0), sin(i * M_PI / 180.0)});
+                    surface += value * 0.5 * M_PI / 180.0;
+                    highest = fmax(highest, fabs(value));
+                }
+                if (part == 0) {
+                    first_charge = inside;
+                    printf("charge in a surface that has none yet: %.1e\n", highest);
+                    check(highest < 1e-3, "there is charge in a surface before it arrives");
+                }
                 const double left = exp(-0.7 * part);
                 printf("charge in a conductor after %.1f: %.4f inside and %.4f in the surface, exact %.4f and %.4f\n", 0.7 * part, inside, surface, left, 1.0 - left);
                 check(fabs(inside - left) < 2e-3 && fabs(surface - (1.0 - left)) < (n < 100 ? 0.04 : 0.01), "the charge inside of a conductor doesn't go to its surface as it should");
             }
             check(first_charge > 0.99, "the charge inside of a conductor is not in the map");
-            check(isnan(simulationSurfaceCharge(simulation, maps[0], n, {0.1, 0.0}, {1.0, 0.0}, false)) && isnan(simulationSurfaceCharge(simulation, maps[0], n, {0.0, 0.8}, {0.0, 1.0}, false)), "there is a surface where both sides are the same");
-            check(isnan(simulationSurfaceCharge(simulation, maps[0], n, {0.5, 1.2}, {1.0, 0.0}, false)) && !isnan(simulationSurfaceCharge(simulation, maps[0], n, {1.0, 0.3}, {1.0, 0.0}, true)), "the surfaces at the edges of the domain are not right");
+            check(isnan(simulationConductorSurfaceCharge(simulation, maps[0], n, {0.1, 0.0}, {1.0, 0.0})) && isnan(simulationConductorSurfaceCharge(simulation, maps[0], n, {0.0, 0.8}, {0.0, 1.0})), "there is a surface where both sides are the same");
+            check(isnan(simulationConductorSurfaceCharge(simulation, maps[0], n, {0.5, 1.2}, {1.0, 0.0})) && !isnan(simulationSolidSurfaceCharge(simulation, maps[0], n, {1.0, 0.3}, {1.0, 0.0})), "the surfaces at the edges of the domain are not right");
         }
         arena.used = arena_start;
         scratch.used = 0;

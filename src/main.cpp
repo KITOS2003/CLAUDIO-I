@@ -293,7 +293,6 @@ int main(int argument_count, char** arguments) {
             pending_time = 0.0;
             interface->should_restart_average = true;
             interface->probe_samples->count = 0;
-            if (interface->automatic_range) interface->settings.amplitude_range = 0.0f;
             status->error[0] = '\0';
             bool resolution_changed = status->cells_per_side != (int)interface->settings.grid_size * interface->cells_per_vertex;
             if (sceneValidate(scene, status->error, sizeof(status->error)) || resolution_changed) {
@@ -468,7 +467,8 @@ int main(int argument_count, char** arguments) {
         {
             const bool is_needed = status->is_valid && !interface->is_editing && interface->settings.view_mode == VIEW_MODE_2D && interface->quantity == QUANTITY_CHARGE;
             if (is_needed && (outdated_frame_count > 0 || !interface->has_displacement)) {
-                simulationDisplacement(simulation, pool, interface->thread_count, displacement, (int)interface->settings.grid_size);
+                simulationUpdateSquareCharges(simulation, pool, interface->thread_count);
+                interface->max_displacement = simulationDisplacement(simulation, pool, interface->thread_count, displacement, (int)interface->settings.grid_size);
                 last_change_time = glfwGetTime(); // the surfaces are drawn in the next frame
             }
             interface->has_displacement = is_needed;
@@ -488,15 +488,15 @@ int main(int argument_count, char** arguments) {
             for (int i = 0; i < boundary_vertex_count; i++) amplitudes[boundary_vertices[i]] = boundary_amplitudes[i];
             outdated_frame_count--;
             gpu->frame_versions[renderer->frame_index] = -1; // these are the ones of the start
-            // It grows at once and decreases slowly, or the colors would blink with every oscillation
+            // It never decreases, not even with a restart: then what grows or decays can be seen
             RenderSettings* settings = &interface->settings;
-            if (interface->automatic_range) settings->amplitude_range = fmaxf(fmaxf(settings->max_amplitude, settings->amplitude_range * expf(-0.5f * (float)elapsed)), lowestRange(interface->quantity));
+            if (interface->automatic_range) settings->amplitude_range = fmaxf(fmaxf(settings->max_amplitude, settings->amplitude_range), lowestRange(interface->quantity));
         }
         // The ones of the last time that these amplitudes were written
         else if (gpu->has_started && gpu->has_max_amplitude[renderer->frame_index]) {
             RenderSettings* settings = &interface->settings;
             settings->max_amplitude = *(const float*)gpu->max_amplitudes[renderer->frame_index].data;
-            if (interface->automatic_range) settings->amplitude_range = fmaxf(fmaxf(settings->max_amplitude, settings->amplitude_range * expf(-0.5f * (float)elapsed)), lowestRange(interface->quantity));
+            if (interface->automatic_range) settings->amplitude_range = fmaxf(fmaxf(settings->max_amplitude, settings->amplitude_range), lowestRange(interface->quantity));
         }
         CapturedImage image;
         const bool saves_image = interface->image_countdown > 0 && --interface->image_countdown == 0, captures = saves_image || interface->is_recording;

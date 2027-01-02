@@ -149,6 +149,7 @@ struct Interface {
     bool has_electric_field, has_current; // like has_flows
     const float* displacement;   // see simulationDisplacement, for the charge of the surfaces that is shown with QUANTITY_CHARGE
     bool has_displacement;
+    float max_displacement;
     float surface_range;         // charge for each unit of length with the most intense color
     bool field_arrows_enabled, current_arrows_enabled; // never together, nor with the ones of the flow
     double lines_per_charge;     // of the field lines and the equipotential ones, see electricLinesSpacing
@@ -162,7 +163,7 @@ struct Interface {
     // Of the quantities that are not being shown
     float other_ranges[QUANTITY_COUNT];
     bool other_automatic_ranges[QUANTITY_COUNT];
-    bool automatic_range; // settings.amplitude_range follows the waves, the main program changes it
+    bool automatic_range; // settings.amplitude_range is the strongest value since the scene was opened, the main program changes it. The same for surface_range
     float weak_wave_boost; // how much stronger than in a linear scale they are shown
     bool color_bar_enabled;
     double orbit_time;
