@@ -578,6 +578,9 @@ is for later, and the version for the processor stays. See Speed.
    - The own field takes more than half. Its exponentials are computed again in each row, the cells in the corners of its square don't matter, and slow charges could share a table of the field of Coulomb for each radius
 12. **More general initial conditions of the fields. A TODO of the user, told on 2027-01-01, still without details: ask before starting.** What is known: div D doesn't have to be 0 at the start, so conductors can have charge inside, that goes to the
    surface at a rate of sigma / epsilon, and in the rest of places it stays. What shows the charge has to read it from the field (div D), not from the charges of the scene
+13. **Make the electric field lines and the equipotential lines faster. Asked by the user on 2027-01-02.** They drop the frames per second massively, even when the simulation has time left. With both, on
+    2027-01-01: from 8 to 28 ms per frame at 1024 and from 18 to 53 at 2048, see "Electric field lines and potential". Scenes with conductors came later and weren't measured. First find which part it is. Where to look: in `main.cpp`, each frame with a change does `simulationUpdateStaticField`, `electricLinesUpdate`, `electricLinesWritePhases`, `potentialUpdate` and `potentialWritePhases`, and then the
+    shader draws the lines from the phases. Without charges the equipotential lines also need `electricLinesUpdate`, only for the distance between them
 
 The user has more minor fixes, for a new session.
 
