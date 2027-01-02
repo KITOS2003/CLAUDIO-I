@@ -16,7 +16,7 @@ card. The rest of what was asked for is finished, except the TODOs. The git repo
     build/tests_release
     build/gpu_tests_release       # the graphics card against the processor
 
-Lenses that conduct are in the branch `ohmic-conductors`, and the absorbing edges without a static field left in `absorbing-layers`, that starts from it. The maps of the current and of its work are in `work-and-heat`, that starts from the last one, and the map of the charge in `charge-density`, that starts from that. None of them is merged yet. `main` has everything else, `maxwell-prototype` was merged on 2027-01-01. The images of the README are made with `tools/screenshot.sh`. The user decides when to push to GitHub (`origin`).
+Lenses that conduct (`ohmic-conductors`), the absorbing edges without a static field left (`absorbing-layers`), the maps of the current and of its work (`work-and-heat`) and the one of the charge (`charge-density`) were merged into `main` on 2027-01-02. `main` has everything, `maxwell-prototype` was merged on 2027-01-01. The images of the README are made with `tools/screenshot.sh`. The user decides when to push to GitHub (`origin`).
 
 ## The main loop, a leapfrog (2026-12-31)
 
