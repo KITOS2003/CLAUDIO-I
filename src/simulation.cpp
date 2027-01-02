@@ -99,7 +99,8 @@ struct CellFluxes {
 static const int MAX_STEPS_PER_PASS = 16; // each time that the grid is read, see leapfrogTask
 static const int THREAD_ROWS = 6; // of the grid, that each thread has apart. Its stack is small
 static const int FORCE_MOMENTS = MAX_STEPS_PER_PASS + 1; // where the charges are when they are pushed
-static const int MOMENT_SLOTS = MAX_STEPS_PER_PASS + 2;
+static const int WORK_MOMENTS = MAX_STEPS_PER_PASS + 2;  // at the instant of the wave, for what shows their current
+static const int MOMENT_SLOTS = MAX_STEPS_PER_PASS + 3;
 static const int SHOWN_MOMENTS = MAX_STEPS_PER_PASS; // the currents between the wave and the slopes, that simulationAdvance leaves for what is shown
 static_assert(PACKED_LAYER_COLUMNS >= 2 * (LAYER_CELLS + 2));
 
@@ -1292,7 +1293,7 @@ static bool findConductors(PrepareTask* task) {
     for (int cell = 0; cell < n * n; cell++) {
         const int index = centerMedium(cell % n, cell / n);
         const Medium* medium = &cells->media[index];
-        if (medium->conductivity > 0.0) simulation->conductor_cells[cell] = (uint8_t)index, simulation->conductor_rates[index] = medium->conductivity * medium->stiffness;
+        if (medium->conductivity > 0.0) simulation->conductor_cells[cell] = (uint8_t)index, simulation->conductor_rates[index] = medium->conductivity * medium->stiffness, simulation->conductivities[index] = medium->conductivity;
     }
     for (int i = 0; i < simulation->irregular_cell_count; i++) {
         IrregularCell* irregular = &simulation->irregular_cells[i];
@@ -5209,7 +5210,8 @@ struct WriteQuantityTask {
     int vertices_per_side;
     float solid_value;
     float max_values[MAX_THREADS];
-    float* electric_field; // if it isn't null only this is written
+    float* vectors; // the electric field or the current. If it isn't null only this is written
+    bool is_heat, is_added; // the parts of QUANTITY_WORK: the heat or the work on the charges, that can be added to what averages has
 };
 
 int simulationShownCharges(const Simulation* simulation, StillCharge* charges) {
@@ -5361,20 +5363,25 @@ static void writeQuantityTask(ThreadPool*, int thread_index, int thread_count, v
     const Simulation* simulation = task->simulation;
     initializeShownSlopes(&slopes, simulation, thread_index);
     const int vertices_per_side = task->vertices_per_side, n = simulation->cells_per_side, stride = simulation->stride;
+    slopes.is_heat = task->is_heat;
     const int cells_per_vertex = n / vertices_per_side, first_column = simulation->first_column;
     const int first_row = vertices_per_side * thread_index / thread_count, last_row = vertices_per_side * (thread_index + 1) / thread_count;
     float max_value = 0.0f;
     float sums[MAX_CELLS_PER_SIDE], values[MAX_CELLS_PER_SIDE + 2], horizontal[MAX_CELLS_PER_SIDE + 2], vertical[MAX_CELLS_PER_SIDE + 2];
     int counts[MAX_CELLS_PER_SIDE]; // the stack of the threads is small, see threadPoolInitialize
     for (int row = first_row; row < last_row; row++) {
-        float* field = task->electric_field ? task->electric_field + 2 * (size_t)row * vertices_per_side : nullptr;
+        float* field = task->vectors ? task->vectors + 2 * (size_t)row * vertices_per_side : nullptr;
         if (field) memset(field, 0, 2 * vertices_per_side * sizeof(float));
         memset(sums, 0, vertices_per_side * sizeof(float));
         memset(counts, 0, vertices_per_side * sizeof(int));
         for (int domain_row = row * cells_per_vertex + 1; domain_row <= (row + 1) * cells_per_vertex; domain_row++) {
             const int grid_row = domain_row + simulation->first_row, first_cell = grid_row * stride + first_column; // the columns start at 1
             const Real* wave = simulationWave(simulation) + first_cell;
-            const bool is_electric = task->quantity == QUANTITY_ELECTRIC_FIELD, is_energy = task->quantity == QUANTITY_ENERGY || task->quantity == QUANTITY_AVERAGE_ENERGY;
+            const uint8_t* has_fluid = simulation->has_fluid + first_cell;
+            const uint8_t* center_is_solid = simulation->center_is_solid + first_cell;
+            const bool is_work_on_charges = task->quantity == QUANTITY_WORK && !task->is_heat, is_current = task->quantity == QUANTITY_CURRENT;
+            const bool is_electric = task->quantity == QUANTITY_ELECTRIC_FIELD || is_current || is_work_on_charges;
+            const bool is_energy = task->quantity == QUANTITY_ENERGY || task->quantity == QUANTITY_AVERAGE_ENERGY || task->is_heat;
             if (is_energy || is_electric) {
                 // Half of the energy of each flux belongs to each of its two cells. What is
                 // stored in the boundaries is not included
@@ -5387,14 +5394,14 @@ static void writeQuantityTask(ThreadPool*, int thread_index, int thread_count, v
                 for (int j = simulation->row_first_run[grid_row]; j < simulation->row_end_run[grid_row]; j++) {
                     const RegularRun* run = &simulation->regular_runs[j];
                     const int first = run->first_cell - first_cell;
-                    const float density = (float)mass[first], coefficient = 0.5f * (float)run->coefficient, field_coefficient = field_factor * density * (float)run->coefficient;
+                    const float density = (float)mass[first], magnetic_part = task->is_heat ? 0.0f : 1.0f, coefficient = 0.5f * (float)run->coefficient, field_coefficient = field_factor * density * (float)run->coefficient;
                     const int last = first + run->cell_count - 1;
                     for (int i = first; i <= last; i++) {
                         const float velocity = (float)v[i];
                         horizontal[i] = field_coefficient * (top[i] + bottom[i]);
                         vertical[i] = -field_coefficient * (left[i + 1] + left[i]);
                         values[i] = is_electric ? sqrtf(horizontal[i] * horizontal[i] + vertical[i] * vertical[i])
-                                                : 0.5f * density * (velocity * velocity + coefficient * (left[i] * left[i] + left[i + 1] * left[i + 1] + bottom[i] * bottom[i] + top[i] * top[i]));
+                                                : 0.5f * density * (magnetic_part * velocity * velocity + coefficient * (left[i] * left[i] + left[i + 1] * left[i + 1] + bottom[i] * bottom[i] + top[i] * top[i]));
                     }
                 }
                 for (int j = simulation->row_first_irregular[grid_row]; j < simulation->row_end_irregular[grid_row]; j++) {
@@ -5427,20 +5434,48 @@ static void writeQuantityTask(ThreadPool*, int thread_index, int thread_count, v
                     double density = mass[i];
                     const int neighbor_cells[4] = {i - 1, i + 1, i - stride, i + stride};
                     for (int neighbor : neighbor_cells) density = fmax(density, simulation->mass[first_cell + neighbor]);
-                    values[i] = (float)fmax(0.5 * density * v[i] * v[i] + 0.25 * mass[i] * sum, 0.0);
+                    values[i] = (float)fmax((task->is_heat ? 0.0 : 0.5 * density * v[i] * v[i]) + 0.25 * mass[i] * sum, 0.0);
                 }
                 ShownSquareCell part;
                 for (int next = 0; simulation->has_conductors && nextShownSquareCell(simulation, grid_row, &next, &part);) {
                     const int i = part.cell - first_cell;
-                    if (is_energy) values[i] += (float)(0.25 * simulation->regular_coefficient * part.energy);
+                    if (is_energy) values[i] += (float)(0.25 * simulation->regular_coefficient * (task->is_heat ? part.heat : part.energy));
                     if (!is_electric) continue;
                     horizontal[i] += (float)(0.5 * field_factor * simulation->regular_coefficient * part.flux.y);
                     vertical[i] -= (float)(0.5 * field_factor * simulation->regular_coefficient * part.flux.x);
                     values[i] = hypotf(horizontal[i], vertical[i]);
                 }
             }
-            const uint8_t* has_fluid = simulation->has_fluid + first_cell;
-            const uint8_t* center_is_solid = simulation->center_is_solid + first_cell;
+            if (is_current) {
+                const uint8_t* conductors = simulation->has_conductors ? simulation->conductor_cells + (size_t)(domain_row - 1) * n - 1 : nullptr;
+                for (int i = 1; i <= n; i++) {
+                    const float conductivity = conductors && has_fluid[i] ? (float)simulation->conductivities[conductors[i]] : 0.0f;
+                    horizontal[i] = conductivity > 0.0f ? conductivity * horizontal[i] : 0.0f;
+                    vertical[i] = conductivity > 0.0f ? conductivity * vertical[i] : 0.0f;
+                }
+            }
+            if (is_work_on_charges || is_current) {
+                memset(values, 0, sizeof(values));
+                for (int k = 0; k < 3 * simulation->charge_count; k++) {
+                    const ChargeMoment* charge = &simulation->charge_moments[(size_t)WORK_MOMENTS * simulation->charge_count + k / 3];
+                    const int rows_away = k % 3 - 1, j = grid_row - charge->first_row - rows_away * n;
+                    if ((rows_away != 0 && !simulation->is_periodic[1]) || j < 0 || j >= charge->count) continue;
+                    // Its push is the current turned
+                    const double factor = sqrt(simulation->regular_coefficient) * charge->row_centers[j];
+                    const float current_x = (float)(-factor * charge->push.y), current_y = (float)(factor * charge->push.x);
+                    for (int columns_away = simulation->is_periodic[0] ? -1 : 0; columns_away <= (simulation->is_periodic[0] ? 1 : 0); columns_away++) {
+                        const int start = charge->first_column - first_column + columns_away * n, low = start > 1 ? start : 1, high = start + charge->count - 1 < n ? start + charge->count - 1 : n;
+                        for (int i = low; i <= high && is_current; i++) {
+                            horizontal[i] += (float)charge->column_centers[i - start] * current_x;
+                            vertical[i] += (float)charge->column_centers[i - start] * current_y;
+                        }
+                        for (int i = low; i <= high && is_work_on_charges; i++) {
+                            if (has_fluid[i]) values[i] += (float)charge->column_centers[i - start] * (current_x * horizontal[i] + current_y * vertical[i]);
+                        }
+                    }
+                }
+                for (int i = 1; i <= n && is_current; i++) values[i] = sqrtf(horizontal[i] * horizontal[i] + vertical[i] * vertical[i]);
+            }
             for (int column = 0, i = 1; column < vertices_per_side; column++) {
                 for (int j = 0; j < cells_per_vertex; j++, i++) {
                     if (!has_fluid[i] || center_is_solid[i]) continue;
@@ -5461,14 +5496,15 @@ static void writeQuantityTask(ThreadPool*, int thread_index, int thread_count, v
         for (int column = 0; column < vertices_per_side; column++) {
             const bool is_solid = 2 * counts[column] < cells_per_vertex * cells_per_vertex;
             float value = is_solid ? 0.0f : sums[column] / (float)counts[column];
-            if (task->quantity == QUANTITY_ENERGY || task->quantity == QUANTITY_ELECTRIC_FIELD) {
+            if (task->is_added && !is_solid) value += averages[column];
+            if (task->quantity == QUANTITY_ENERGY || task->quantity == QUANTITY_ELECTRIC_FIELD || task->quantity == QUANTITY_CURRENT || task->quantity == QUANTITY_WORK) {
                 averages[column] = value;
             } else {
                 if (task->average_weight < 1.0f) value = averages[column] + task->average_weight * (value - averages[column]);
                 averages[column] = value;
                 if (task->quantity == QUANTITY_AVERAGE_AMPLITUDE) value = sqrtf(2.0f * value);
             }
-            max_value = !is_solid && value > max_value ? value : max_value;
+            max_value = !is_solid && fabsf(value) > max_value ? fabsf(value) : max_value;
             vertices[column] = is_solid ? task->solid_value : value;
         }
     }
@@ -5478,8 +5514,14 @@ static void writeQuantityTask(ThreadPool*, int thread_index, int thread_count, v
 float simulationWriteQuantity(const Simulation* simulation, ThreadPool* pool, int thread_count, Quantity quantity, float* averages, float average_weight,
                               float* vertices, int vertices_per_side, float solid_value) {
     if (thread_count > simulation->max_thread_count) thread_count = simulation->max_thread_count;
-    WriteQuantityTask task = {simulation, quantity, averages, average_weight, vertices, vertices_per_side, solid_value, {}, nullptr};
+    if (quantity == QUANTITY_WORK || quantity == QUANTITY_CURRENT) computeChargeMoments(simulation, simulation->time, WORK_MOMENTS);
+    WriteQuantityTask task = {simulation, quantity, averages, average_weight, vertices, vertices_per_side, solid_value, {}, nullptr, quantity == QUANTITY_WORK && simulation->has_conductors, false};
     threadPoolRun(pool, thread_count, writeQuantityTask, &task);
+    if (task.is_heat && simulation->charge_count > 0) {
+        task.is_heat = false;
+        task.is_added = true;
+        threadPoolRun(pool, thread_count, writeQuantityTask, &task);
+    }
     float max_value = 0.0f;
     for (float value : task.max_values) max_value = fmaxf(max_value, value);
     return max_value;
@@ -5487,7 +5529,14 @@ float simulationWriteQuantity(const Simulation* simulation, ThreadPool* pool, in
 
 void simulationElectricField(const Simulation* simulation, ThreadPool* pool, int thread_count, float* electric_field, int vertices_per_side) {
     if (thread_count > simulation->max_thread_count) thread_count = simulation->max_thread_count;
-    WriteQuantityTask task = {simulation, QUANTITY_ELECTRIC_FIELD, nullptr, 1.0f, nullptr, vertices_per_side, 0.0f, {}, electric_field};
+    WriteQuantityTask task = {simulation, QUANTITY_ELECTRIC_FIELD, nullptr, 1.0f, nullptr, vertices_per_side, 0.0f, {}, electric_field, false, false};
+    threadPoolRun(pool, thread_count, writeQuantityTask, &task);
+}
+
+void simulationCurrent(const Simulation* simulation, ThreadPool* pool, int thread_count, float* current, int vertices_per_side) {
+    if (thread_count > simulation->max_thread_count) thread_count = simulation->max_thread_count;
+    computeChargeMoments(simulation, simulation->time, WORK_MOMENTS);
+    WriteQuantityTask task = {simulation, QUANTITY_CURRENT, nullptr, 1.0f, nullptr, vertices_per_side, 0.0f, {}, current, false, false};
     threadPoolRun(pool, thread_count, writeQuantityTask, &task);
 }
 

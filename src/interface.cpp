@@ -166,7 +166,8 @@ static void setCondition(Scene* scene, uint64_t shapes, int condition) {
     }
 }
 
-static const char* const QUANTITY_NAMES[] = {"Magnetic field", "Magnetic amplitude", "Energy", "Average energy", "Energy flow", "Electric field", "Electric potential"};
+static const char* const QUANTITY_NAMES[] = {"Magnetic field", "Magnetic amplitude", "Energy", "Average energy", "Energy flow", "Electric field", "Electric potential", "Current", "Work and heat"};
+static const bool QUANTITY_HAS_NEGATIVES[QUANTITY_COUNT] = {true, false, false, false, false, false, true, false, true};
 static const char* const PALETTE_NAMES[] = {"Blue and red", "Ice and fire", "Purple and green", "Gray"};
 #define PALETTE_COLOR(red, green, blue) {red, green, blue}
 static const float PALETTE_COLORS[][3] = {
@@ -1422,12 +1423,14 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         ImGui::RadioButton("3D", &view_mode, VIEW_MODE_3D);
         settings->view_mode = (ViewMode)view_mode;
         ImGui::Combo("Show", &wanted_quantity, QUANTITY_NAMES, ARRAY_COUNT(QUANTITY_NAMES));
-        ImGui::SetItemTooltip("The magnetic field is out of the plane, and the electric one in it. The amplitude and the average energy\nshow beams, foci and interference without the oscillation. They start when they are chosen");
+        ImGui::SetItemTooltip("The magnetic field is out of the plane, and the electric one in it. The amplitude and the average energy\nshow beams, foci and interference without the oscillation. They start when they are chosen.\nThe current is the one of conductors and of moving charges. Work and heat is E * J, what the electric field gives to it: the heat of conductors, and the work on moving charges.\nIt is negative where a charge gives energy to the field. The own field of a charge also counts, and makes its two halves opposite");
         if (settings->view_mode == VIEW_MODE_2D) {
-            if (ImGui::Checkbox("Energy flow arrows", &interface->flow_arrows_enabled)) interface->field_arrows_enabled = false;
+            if (ImGui::Checkbox("Energy flow arrows", &interface->flow_arrows_enabled)) interface->field_arrows_enabled = interface->current_arrows_enabled = false;
             ImGui::SetItemTooltip("Where the energy goes, on average, over what is shown.\nTheir length grows like the amplitude of the waves that carry it");
-            if (ImGui::Checkbox("Electric field arrows", &interface->field_arrows_enabled)) interface->flow_arrows_enabled = false;
+            if (ImGui::Checkbox("Electric field arrows", &interface->field_arrows_enabled)) interface->flow_arrows_enabled = interface->current_arrows_enabled = false;
             ImGui::SetItemTooltip("The one of this moment, over what is shown. Four times stronger is twice as long");
+            if (ImGui::Checkbox("Current arrows", &interface->current_arrows_enabled)) interface->flow_arrows_enabled = interface->field_arrows_enabled = false;
+            ImGui::SetItemTooltip("Of conductors and of moving charges, at this moment. Four times stronger is twice as long");
         }
         {
             bool has_charges = false;
@@ -1452,6 +1455,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 if (interface->line_notice) ImGui::TextDisabled("%s", interface->line_notice);
             }
             if (interface->quantity == QUANTITY_POTENTIAL && !has_potential) ImGui::TextDisabled("Without charges there is no potential");
+            if ((interface->quantity == QUANTITY_CURRENT || interface->quantity == QUANTITY_WORK) && !has_potential) ImGui::TextDisabled("Without charges or conductors there is no current");
         }
         if (interface->has_flows || interface->quantity == QUANTITY_AVERAGE_AMPLITUDE || interface->quantity == QUANTITY_AVERAGE_ENERGY) {
             double min_time = 0.05, max_time = 20.0;
@@ -1488,7 +1492,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             interface->automatic_range = interface->quantity != QUANTITY_WAVE;
             settings->amplitude_range = interface->automatic_range ? fmaxf(settings->max_amplitude, 1e-4f) : DEFAULT_AMPLITUDE_RANGE;
         }
-        if (ImGui::SliderFloat("Color range", &settings->amplitude_range, 0.001f, interface->quantity == QUANTITY_ENERGY || interface->quantity == QUANTITY_AVERAGE_ENERGY || interface->quantity == QUANTITY_ENERGY_FLOW || interface->quantity == QUANTITY_ELECTRIC_FIELD || interface->quantity == QUANTITY_POTENTIAL ? 1e5f : 5.0f, "%.3g", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp)) interface->automatic_range = false;
+        if (ImGui::SliderFloat("Color range", &settings->amplitude_range, 0.001f, interface->quantity == QUANTITY_WAVE || interface->quantity == QUANTITY_AVERAGE_AMPLITUDE ? 5.0f : 1e5f, "%.3g", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp)) interface->automatic_range = false;
         ImGui::SetItemTooltip("Amplitude with the most intense color");
         floatSlider("Weak fields", &interface->weak_wave_boost, 1.0f, 100.0f, "x %.3g", 1.0f);
         ImGui::SetItemTooltip("How much stronger they look, to see them next to strong ones.\nx 1 is a linear scale");
@@ -3531,7 +3535,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         if (!interface->is_editing) {
             const ImU32 outline = IM_COL32(20, 22, 28, 255), white = IM_COL32(255, 255, 255, 255);
             const float* arrow_vectors = interface->flow_arrows_enabled && interface->has_flows ? interface->flows
-                : interface->field_arrows_enabled && interface->has_electric_field ? interface->electric_field : nullptr;
+                : (interface->field_arrows_enabled && interface->has_electric_field) || (interface->current_arrows_enabled && interface->has_current) ? interface->electric_field : nullptr;
             if (arrow_vectors) {
                 // As dense with any zoom, each one with the average of its square of the domain
                 const int arrows_per_side = (int)fmaxf(roundf(2.0f * pixels_per_unit / 30.0f), 1.0f);
@@ -3717,7 +3721,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
 
     if (interface->color_bar_enabled) {
         const float curvature = settings->color_curvature, range = settings->amplitude_range;
-        const bool has_negatives = interface->quantity == QUANTITY_WAVE || interface->quantity == QUANTITY_POTENTIAL;
+        const bool has_negatives = QUANTITY_HAS_NEGATIVES[interface->quantity];
         const float half_height = has_negatives ? 90.0f : 180.0f, text_height = ImGui::GetTextLineHeight();
         const ImVec2 high = ImVec2(view_position.x + view_size.x - 14.0f, view_position.y + view_size.y - 56.0f);
         const ImVec2 low = ImVec2(high.x - 14.0f, high.y - 180.0f);
@@ -3800,7 +3804,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 ImGui::TextDisabled("%s along the line, from its white end", QUANTITY_NAMES[interface->quantity]);
                 const PlotLine line = {distances, profile, profile_count, IM_COL32(230, 232, 238, 255)};
                 ImGui::PushID("profile"); // it can have the same name as the other one
-                drawPlot("distance", QUANTITY_NAMES[interface->quantity], &line, 1, 0.0f, (float)length, interface->quantity == QUANTITY_WAVE || interface->quantity == QUANTITY_POTENTIAL);
+                drawPlot("distance", QUANTITY_NAMES[interface->quantity], &line, 1, 0.0f, (float)length, QUANTITY_HAS_NEGATIVES[interface->quantity]);
                 ImGui::PopID();
                 if (interface->has_flows) ImGui::Text("Power across the line, on average: %.4g", fabs(powerAcrossProfile(interface)));
                 else ImGui::TextDisabled("Power across the line, only in 2D");

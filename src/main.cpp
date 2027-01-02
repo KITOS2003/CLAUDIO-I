@@ -234,7 +234,7 @@ int main(int argument_count, char** arguments) {
 
         // The graphics device only has the waves. What is asked for later moves the simulation to the processor
         {
-            const bool needs_processor = interface->dragged_shape >= 0 || interface->quantity != QUANTITY_WAVE || interface->probe_count > 0 || interface->has_profile || interface->flow_arrows_enabled || interface->field_arrows_enabled
+            const bool needs_processor = interface->dragged_shape >= 0 || interface->quantity != QUANTITY_WAVE || interface->probe_count > 0 || interface->has_profile || interface->flow_arrows_enabled || interface->field_arrows_enabled || interface->current_arrows_enabled
                 || interface->settings.field_lines_enabled || interface->settings.equipotentials_enabled;
             const bool is_slow = interface->simulation_device == SIMULATION_DEVICE_AUTOMATIC && gpuSimulationIsSlow(gpu);
             if (interface->simulation_device != last_simulation_device) {
@@ -378,8 +378,8 @@ int main(int argument_count, char** arguments) {
         // Paused there is time for the exact static field
         const bool needs_correction = interface->is_paused && simulation->uncorrected_charge_count > 0;
         if (status->is_valid && (outdated_frame_count > 0 || needs_correction) && !gpu->has_started) {
-            const bool has_vectors = interface->settings.view_mode == VIEW_MODE_2D && !interface->is_editing && (interface->flow_arrows_enabled || interface->field_arrows_enabled || interface->has_profile);
-            if (has_vectors || has_energies || interface->settings.field_lines_enabled || interface->quantity == QUANTITY_ENERGY || interface->quantity == QUANTITY_AVERAGE_ENERGY || interface->quantity == QUANTITY_ENERGY_FLOW || interface->quantity == QUANTITY_ELECTRIC_FIELD
+            const bool has_vectors = interface->settings.view_mode == VIEW_MODE_2D && !interface->is_editing && (interface->flow_arrows_enabled || interface->field_arrows_enabled || interface->current_arrows_enabled || interface->has_profile);
+            if (has_vectors || has_energies || interface->settings.field_lines_enabled || interface->quantity == QUANTITY_ENERGY || interface->quantity == QUANTITY_AVERAGE_ENERGY || interface->quantity == QUANTITY_ENERGY_FLOW || interface->quantity == QUANTITY_ELECTRIC_FIELD || interface->quantity == QUANTITY_CURRENT || interface->quantity == QUANTITY_WORK
                 || (simulation->has_conductors && (interface->settings.equipotentials_enabled || interface->quantity == QUANTITY_POTENTIAL))) {
                 simulationUpdateStaticField(simulation, pool, interface->thread_count, interface->is_paused);
                 if (needs_correction) outdated_frame_count = MAX_FRAMES_IN_FLIGHT;
@@ -455,12 +455,13 @@ int main(int argument_count, char** arguments) {
             interface->has_flows = is_needed;
         }
         {
-            const bool is_needed = status->is_valid && !interface->is_editing && interface->settings.view_mode == VIEW_MODE_2D && interface->field_arrows_enabled;
-            if (is_needed && (outdated_frame_count > 0 || !interface->has_electric_field)) {
-                simulationElectricField(simulation, pool, interface->thread_count, electric_field, (int)interface->settings.grid_size);
+            const bool can_show = status->is_valid && !interface->is_editing && interface->settings.view_mode == VIEW_MODE_2D, needs_current = can_show && interface->current_arrows_enabled, needs_field = can_show && interface->field_arrows_enabled;
+            if ((needs_field || needs_current) && (outdated_frame_count > 0 || !(needs_current ? interface->has_current : interface->has_electric_field))) {
+                (needs_current ? simulationCurrent : simulationElectricField)(simulation, pool, interface->thread_count, electric_field, (int)interface->settings.grid_size);
                 last_change_time = glfwGetTime(); // they are drawn in the next frame
             }
-            interface->has_electric_field = is_needed;
+            interface->has_electric_field = needs_field;
+            interface->has_current = needs_current;
         }
         if (outdated_frame_count > 0 && boundary_is_outdated && status->is_valid) {
             const size_t scratch_start = scratch.used;

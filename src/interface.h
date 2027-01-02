@@ -139,9 +139,9 @@ struct Interface {
     const float* flows; // see simulationAverageFlow
     bool has_flows; // they are only computed when something uses them
     bool flow_arrows_enabled;
-    const float* electric_field; // see simulationElectricField
-    bool has_electric_field;     // like has_flows
-    bool field_arrows_enabled;   // never together with the ones of the flow
+    const float* electric_field; // or the current, see simulationElectricField
+    bool has_electric_field, has_current; // like has_flows
+    bool field_arrows_enabled, current_arrows_enabled; // never together, nor with the ones of the flow
     double lines_per_charge;     // of the field lines and the equipotential ones, see electricLinesSpacing
     const char* line_notice;     // written by the main program, why there are no lines. Null if there are
     bool charges_are_shown;      // in the simulation. The editor always does

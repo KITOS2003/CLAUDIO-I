@@ -324,7 +324,7 @@ struct Simulation {
     ConductingRunStep* conducting_run_steps[CONDUCTOR_DURATION_COUNT][2];
     int* row_first_conducting_run[2];
     uint8_t* conductor_cells; // of the domain: 0 if the center doesn't conduct, and for the rest different numbers in lenses that are not equal
-    double conductor_rates[MAX_SHAPES + 1];
+    double conductor_rates[MAX_SHAPES + 1], conductivities[MAX_SHAPES + 1];
     ConductingSquare* squares;
     SquareForces* square_forces;
     SquareStep* square_steps[CONDUCTOR_DURATION_COUNT];
@@ -349,6 +349,9 @@ enum Quantity {
     QUANTITY_ENERGY_FLOW,       // energy that crosses each unit of length per unit of time, on average
     QUANTITY_ELECTRIC_FIELD,    // how strong it is. The wave is the magnetic field out of the plane
     QUANTITY_POTENTIAL,         // electric, see potential.h. The functions of the simulation don't have it
+    QUANTITY_CURRENT,           // how strong it is, for each unit of length across it: the one of the lenses that conduct and the one of the moving charges
+    QUANTITY_WORK,              // E * J, what the electric field gives to the currents for each unit of area and of time: the heat of the lenses that conduct, never negative, and the work on the
+                                // charges. Each one also has the work of its own field, that moves energy from one side of it to the other. Without the force of ChargeCores
     QUANTITY_COUNT,
 };
 
@@ -435,8 +438,8 @@ int simulationBoundaryVertices(const Simulation* simulation, MemoryArena* scratc
 
 // The same as simulationWriteVertices for the averages and the energy. averages has the average of the square of the
 // wave in each vertex, and before using it the current one is added with
-// average_weight, from 0 to 1 (then the previous ones are not read). While something covers a vertex it has no waves. For the energy it is
-// only a copy of the result.
+// average_weight, from 0 to 1 (then the previous ones are not read). While something covers a vertex it has no waves. For the energy, the
+// electric field, the current and the work it is only a copy of the result. Returns the highest value, without sign.
 float simulationWriteQuantity(const Simulation* simulation, ThreadPool* pool, int thread_count, Quantity quantity, float* averages, float average_weight,
                               float* vertices, int vertices_per_side, float solid_value);
 // Before anything that uses the energy or the electric field: with charges that go through absorbing edges, part of it is only
@@ -451,6 +454,7 @@ void simulationFieldEnergy(const Simulation* simulation, ThreadPool* pool, int t
 double simulationHeatPower(const Simulation* simulation, ThreadPool* pool, int thread_count);
 // Electric field of every vertex at this moment, with its x and y components together. It is 0 in what the solid covers
 void simulationElectricField(const Simulation* simulation, ThreadPool* pool, int thread_count, float* electric_field, int vertices_per_side);
+void simulationCurrent(const Simulation* simulation, ThreadPool* pool, int thread_count, float* current, int vertices_per_side); // the same for the current
 // Energy flow of every vertex, with its x and y components together. The current one is added to
 // flows like in the averages of simulationWriteQuantity. What the solid covers counts as no flow, so the
 // integral of the flow along a line is all the energy that crosses it. Unless vertices is null, it

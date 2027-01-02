@@ -3702,6 +3702,76 @@ int main() {
             printf("the fields lose %.5f of their energy of %.5f, and the heat is %.5f\n", first - total, first, heat);
             check(first - total > 0.2 * first && fabs(heat / (first - total) - 1.0) < (DEBUG_BUILD ? 0.04 : 0.015), "the heat is not what the fields lose");
         }
+        // The maps of the current and of its work. The one of the charges is what they gain, and the one of the conductors is the heat
+        float* maps[2];
+        for (float*& values : maps) values = memoryArenaPushArray<float>(&arena, 2 * (size_t)max_cells * max_cells);
+        const size_t maps_start = arena.used;
+        double errors[2] = {};
+        for (int test = 0; test < 4; test++) {
+            // Dynamic charges with two resolutions, one that goes through a conductor, and only conductors
+            const int n = test == 0 ? max_cells / 4 : max_cells / 2;
+            arena.used = maps_start;
+            scratch.used = 0;
+            emptyScene(scene, {BOUNDARY_PERIODIC});
+            const int wall = sceneAddBoundaryCondition(scene, {BOUNDARY_NEUMANN, 0.0, 0.0, 0.0, 0.0, "wall"});
+            Motion motions[2] = {};
+            motions[0].velocity = {0.25, 0.1};
+            motions[1].velocity = {-0.15, 0.05};
+            if (test < 2) motions[0].free_mass = motions[1].free_mass = 0.5;
+            for (int i = 0; i < 2 && test < 3; i++) sceneAddCharge(scene, i == 0 ? Vector2{-0.2, 0.05} : Vector2{0.9, 0.97}, 0.1, i == 0 ? 0.5 : -0.3, motions[i]); // one goes through the corner
+            if (test >= 2) {
+                sceneAddCircle(scene, SHAPE_LENS, wall, {-0.1, 0.03}, 0.3);
+                scene->shapes[0].slope_ratio = 2.0;
+                scene->shapes[0].conductivity = 3.0;
+            }
+            sceneAddPulse(scene, {0.3, -0.4}, 0.1, 1.0);
+            if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+            double work = 0.0, power = 0.0, first_kinetic = 0.0, kinetic = 0.0, scale = 0.0, current_error = 0.0, heat_error = 0.0;
+            const int step_count = (int)ceil(1.0 / simulation->time_step);
+            for (int step = 0; step <= step_count; step++) {
+                if (step > 0) simulationAdvance(simulation, pool, core_count, 1.0 / step_count, 1, INFINITY);
+                const double previous = power;
+                simulationWriteQuantity(simulation, pool, core_count, QUANTITY_WORK, maps[0], 1.0f, maps[0], n, 0.0f);
+                power = 0.0;
+                for (int i = 0; i < n * n; i++) power += maps[0][i] * simulation->cell_size * simulation->cell_size;
+                if (step > 0) work += 0.5 * (previous + power) / step_count;
+                kinetic = 0.0;
+                for (int i = 0; i < simulation->charge_count; i++) {
+                    const Vector2 velocity = simulationProperVelocity(simulation, &simulation->charges[i]);
+                    kinetic += 0.5 * simulation->charges[i].motion.free_mass * (velocity.x * velocity.x + velocity.y * velocity.y);
+                }
+                if (step == 0) first_kinetic = kinetic;
+                scale = fmax(scale, fabs(kinetic - first_kinetic));
+                if (test == 3) heat_error = fmax(heat_error, fabs(power / simulationHeatPower(simulation, pool, core_count) - 1.0) * (step > 20));
+                if (step % 20 > 0) continue;
+                simulationWriteQuantity(simulation, pool, 3, QUANTITY_WORK, maps[1], 1.0f, maps[1], n, 0.0f);
+                check(memcmp(maps[0], maps[1], n * n * sizeof(float)) == 0, "the work depends on the number of threads");
+                // J = sigma E in the centers that conduct, and the rest is the one of the charges
+                simulationCurrent(simulation, pool, core_count, maps[0], n);
+                simulationCurrent(simulation, pool, 3, maps[1], n);
+                check(memcmp(maps[0], maps[1], 2 * n * n * sizeof(float)) == 0, "the current depends on the number of threads");
+                simulationElectricField(simulation, pool, core_count, maps[1], n);
+                Vector2 sum = {}, exact = {};
+                for (int i = 0; i < n * n; i++) {
+                    const double x = -1.0 + (i % n + 0.5) * simulation->cell_size, y = -1.0 + (i / n + 0.5) * simulation->cell_size, conductivity = test >= 2 && hypot(x + 0.1, y - 0.03) < 0.3 ? 3.0 : 0.0;
+                    sum.x += (maps[0][2 * i] - conductivity * maps[1][2 * i]) * simulation->cell_size * simulation->cell_size;
+                    sum.y += (maps[0][2 * i + 1] - conductivity * maps[1][2 * i + 1]) * simulation->cell_size * simulation->cell_size;
+                }
+                for (int i = 0; i < simulation->charge_count; i++) {
+                    Vector2 velocity;
+                    simulationChargePosition(simulation, &simulation->charges[i], simulation->time, &velocity);
+                    exact = {exact.x + simulation->charges[i].charge * velocity.x, exact.y + simulation->charges[i].charge * velocity.y};
+                }
+                current_error = fmax(current_error, hypot(sum.x - exact.x, sum.y - exact.y));
+            }
+            if (test < 2) errors[test] = fabs(work - (kinetic - first_kinetic)) / scale;
+            if (test < 2) printf("work on dynamic charges, %d cells: %.5f, they gain %.5f. ", n, work, kinetic - first_kinetic);
+            if (test == 3) printf("sum of the map of the heat: %.1e away from the power. ", heat_error);
+            printf("Current: %.1e away from the sum of q v and sigma E\n", current_error);
+            check(current_error < 1e-4, "the current is not the one of the charges and the conductors");
+            check(heat_error < 1e-3, "the map of the heat doesn't add up to it");
+        }
+        check(errors[1] < 0.02 && errors[1] < 0.5 * errors[0] + 2e-3, "the work is not what the charges gain");
         arena.used = arena_start;
         scratch.used = 0;
     }

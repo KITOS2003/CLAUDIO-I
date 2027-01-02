@@ -16,7 +16,7 @@ card. The rest of what was asked for is finished, except the TODOs. The git repo
     build/tests_release
     build/gpu_tests_release       # the graphics card against the processor
 
-Lenses that conduct are in the branch `ohmic-conductors`, and the absorbing edges without a static field left in `absorbing-layers`, that starts from it. None of them is merged yet. `main` has everything else, `maxwell-prototype` was merged on 2027-01-01. The images of the README are made with `tools/screenshot.sh`. The user decides when to push to GitHub (`origin`).
+Lenses that conduct are in the branch `ohmic-conductors`, and the absorbing edges without a static field left in `absorbing-layers`, that starts from it. The maps of the current and of its work are in `work-and-heat`, that starts from the last one. None of them is merged yet. `main` has everything else, `maxwell-prototype` was merged on 2027-01-01. The images of the README are made with `tools/screenshot.sh`. The user decides when to push to GitHub (`origin`).
 
 ## The main loop, a leapfrog (2026-12-31)
 
@@ -174,6 +174,16 @@ It is `Shape.conductivity` of a lens (`conductivity` in the files). Branch `ohmi
 - Known limit, from before: absorbing edges don't see the static field of what is inside. A conductor that starts without charge ended 3.5% away from the static field of a start with it, and 0.3% with other edges. With the
   frequency shift of the layers it doesn't go away with time: 1.5% of the field of a domain 4 times as wide, before 3.9% at t = 160
 - Scenes: `skin_depth`, `charging`, `resistive_drag` and `shield`
+
+### Current, work and heat in the map (branch `work-and-heat`)
+
+- `QUANTITY_CURRENT` is how strong J is, sigma E in the centers that conduct and the one of the moving charges, and "Current arrows" has its direction (`simulationCurrent`). `QUANTITY_WORK` is E * J, with sign
+- The heat has the same sums as `simulationHeatPower`, and the map adds up to it (1e-8). The charges have the current that they give to the slopes, at the instant of the wave (`WORK_MOMENTS`). The work is what
+  dynamic charges gain: -0.00583 both, at 128 cells
+- Each charge also has the work of its own field, a positive half and a negative one that cancel out. It is much stronger than the heat around it, as in `resistive_drag`: "Weak fields" makes the rest visible. Without
+  the own field of each charge it would only be the net work, but that is not E * J of the total field
+- Not there: the force of `ChargeCores`, that is not a field, the currents of beams and pulses, and the damping
+- ms per frame with 8 threads, at 1024 and 2048: current 2.0 and 6.6, work 2.6 and 7.6 in `plasma`. The electric field has 1.4 and 5.3
 
 ## Statistics of the charges (2027-01-01)
 

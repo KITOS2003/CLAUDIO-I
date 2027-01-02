@@ -499,7 +499,7 @@ static void testInput13(Interface* i) {
     // quantities
     PRESS(70, ImGuiKey_V) if (f == 90) { expect(i->quantity == QUANTITY_AVERAGE_AMPLITUDE && i->automatic_range, "V changes what is shown"); float highest = 0; for (int k = 0; k < 128 * 128; k++) highest = fmaxf(highest, isnan(shownValue(i, i->quantity, (k % 128 + 0.5) / 64 - 1, (k / 128 + 0.5) / 64 - 1)) ? 0 : shownValue(i, i->quantity, (k % 128 + 0.5) / 64 - 1, (k / 128 + 0.5) / 64 - 1));
         expect(highest == i->settings.max_amplitude && highest > 0 && i->settings.amplitude_range >= highest, "the automatic range follows the maximum"); }
-    PRESS(91, ImGuiKey_V) PRESS(95, ImGuiKey_V) PRESS(99, ImGuiKey_V) if (f == 102) expect(i->quantity == QUANTITY_ENERGY_FLOW && i->has_flows, "V arrives at the energy flow"); PRESS(103, ImGuiKey_V) if (f == 106) expect(i->quantity == QUANTITY_ELECTRIC_FIELD && i->settings.max_amplitude > 0, "then the electric field"); PRESS(107, ImGuiKey_V) if (f == 109) { expect(i->quantity == QUANTITY_POTENTIAL && i->settings.max_amplitude == 0.0f, "then the potential, that is 0 without charges"); io->AddKeyEvent(ImGuiKey_V, true); } if (f == 110) io->AddKeyEvent(ImGuiKey_V, false); if (f == 112) expect(i->quantity == QUANTITY_WAVE && i->settings.amplitude_range == 0.6f && !i->automatic_range, "each quantity keeps its range");
+    PRESS(91, ImGuiKey_V) PRESS(95, ImGuiKey_V) PRESS(99, ImGuiKey_V) if (f == 102) expect(i->quantity == QUANTITY_ENERGY_FLOW && i->has_flows, "V arrives at the energy flow"); PRESS(103, ImGuiKey_V) if (f == 106) expect(i->quantity == QUANTITY_ELECTRIC_FIELD && i->settings.max_amplitude > 0, "then the electric field"); PRESS(107, ImGuiKey_V) if (f == 109) { expect(i->quantity == QUANTITY_POTENTIAL && i->settings.max_amplitude == 0.0f, "then the potential, that is 0 without charges"); io->AddKeyEvent(ImGuiKey_V, true); } if (f == 110) io->AddKeyEvent(ImGuiKey_V, false); if (f == 111) { expect(i->quantity == QUANTITY_CURRENT && i->settings.max_amplitude == 0.0f, "then the current, that is 0 without charges or conductors"); io->AddKeyEvent(ImGuiKey_V, true); } if (f == 112) io->AddKeyEvent(ImGuiKey_V, false); if (f == 113) { expect(i->quantity == QUANTITY_WORK && i->settings.max_amplitude == 0.0f, "and the work"); io->AddKeyEvent(ImGuiKey_V, true); } if (f == 114) io->AddKeyEvent(ImGuiKey_V, false); if (f == 115) expect(i->quantity == QUANTITY_WAVE && i->settings.amplitude_range == 0.6f && !i->automatic_range, "each quantity keeps its range");
     // images
     PRESS(106, ImGuiKey_P) if (f == 116) { expect(saved(i, ".png"), "P saves an image"); rename(i->saved_message + 6, "build/tools/checks.png"); }
     if (f == 118) { ImVec2 b = ImVec2(20, 10); io->AddMousePosEvent(b.x, b.y); } if (f == 120) DOWN; if (f == 122) UP;
@@ -545,6 +545,7 @@ static void testInput15(Interface* i) {
         if (f == start + 14) { expect(i->has_profile && NEAR(i->profile_ends[0].x, -0.6) && NEAR(i->profile_ends[1].x, 0.4) && NEAR(i->profile_ends[1].y, 0.5), "a profile without probes"); i->has_profile = false; }
     }
     if (f == 70) i->measure_tool = MEASURE_PROBE; DRAGFROM(70, -0.6, 0.7, 0.4, 0.5)
+    if (f == 79) i->current_arrows_enabled = true; if (f == 82) { expect(i->has_current && !i->has_electric_field, "the arrows of the current have it"); i->current_arrows_enabled = false; }
     if (f == 85) i->has_profile = false; if (f == 83) i->field_arrows_enabled = true; if (f == 87) { expect(i->has_electric_field && !i->has_flows, "the arrows of the electric field only need it"); i->field_arrows_enabled = false; }
     if (f == 88) { expect(!i->has_flows, "the energy flow is not computed without a use"); i->flow_arrows_enabled = true; }
     if (f == 92) { expect(i->has_flows, "the arrows need the energy flow"); i->flow_arrows_enabled = false; i->has_profile = true; i->profile_ends[0] = {-0.3, 0.6}; i->profile_ends[1] = {0.3, 0.6}; }
@@ -677,7 +678,7 @@ static void testInput19(Interface* i) {
     if (f == 4012) { printf("       speed %.5f, time step %.5f\n", i->simulation_speed, step); expect(i->simulation_speed >= 0.01 && i->simulation_speed < 0.01 + step, "the slider of the steps changes the speed"); io->AddMousePosEvent(100, 168); } if (f == 4014) DOWN; if (f == 4016) io->AddMousePosEvent(230, 168); if (f == 4019) UP;
     if (f == 4021) { expect(fabs(i->simulation_speed - 3.0) < 1e-6, "and the one of the time too"); expect(step > 0.0 && i->status.time_step == step, "the time step stays the same"); }
     // the switch of their dots
-    if (f == 4022) { expect(i->charges_are_shown, "the charges are shown"); io->AddMousePosEvent(25, 605); } if (f == 4023) DOWN; if (f == 4024) UP;
+    if (f == 4022) { expect(i->charges_are_shown, "the charges are shown"); io->AddMousePosEvent(25, 638); } if (f == 4023) DOWN; if (f == 4024) UP;
     // the option of relativity
     if (f == 4025) { i->settings.field_lines_enabled = i->settings.equipotentials_enabled = true; i->quantity = QUANTITY_POTENTIAL; }
     if (f == 4028) expect(!i->charges_are_shown, "and they can be hidden");
