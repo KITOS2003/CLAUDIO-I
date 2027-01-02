@@ -236,7 +236,7 @@ int main(int argument_count, char** arguments) {
 
         // The graphics device only has the waves. What is asked for later moves the simulation to the processor
         {
-            const bool needs_processor = interface->dragged_shape >= 0 || interface->quantity != QUANTITY_WAVE || interface->probe_count > 0 || interface->has_profile || interface->flow_arrows_enabled || interface->field_arrows_enabled || interface->current_arrows_enabled
+            const bool needs_processor = interface->dragged_shape >= 0 || interface->quantity != QUANTITY_WAVE || interface->probe_count > 0 || interface->has_profile || interface->meter_count > 0 || interface->flow_arrows_enabled || interface->field_arrows_enabled || interface->current_arrows_enabled
                 || interface->settings.field_lines_enabled || interface->settings.equipotentials_enabled;
             const bool is_slow = interface->simulation_device == SIMULATION_DEVICE_AUTOMATIC && gpuSimulationIsSlow(gpu);
             if (interface->simulation_device != last_simulation_device) {
@@ -293,6 +293,7 @@ int main(int argument_count, char** arguments) {
             pending_time = 0.0;
             interface->should_restart_average = true;
             interface->probe_samples->count = 0;
+            interface->meter_samples->count = 0;
             status->error[0] = '\0';
             bool resolution_changed = status->cells_per_side != (int)interface->settings.grid_size * interface->cells_per_vertex;
             if (sceneValidate(scene, status->error, sizeof(status->error)) || resolution_changed) {
@@ -380,7 +381,7 @@ int main(int argument_count, char** arguments) {
         const bool needs_correction = interface->is_paused && simulation->uncorrected_charge_count > 0;
         if (status->is_valid && (outdated_frame_count > 0 || needs_correction) && !gpu->has_started) {
             const bool has_vectors = interface->settings.view_mode == VIEW_MODE_2D && !interface->is_editing && (interface->flow_arrows_enabled || interface->field_arrows_enabled || interface->current_arrows_enabled || interface->has_profile);
-            if (has_vectors || has_energies || interface->settings.field_lines_enabled || interface->quantity == QUANTITY_ENERGY || interface->quantity == QUANTITY_AVERAGE_ENERGY || interface->quantity == QUANTITY_ENERGY_FLOW || interface->quantity == QUANTITY_ELECTRIC_FIELD || interface->quantity == QUANTITY_CURRENT || interface->quantity == QUANTITY_WORK || interface->quantity == QUANTITY_CHARGE
+            if (has_vectors || has_energies || interface->meter_count > 0 || interface->settings.field_lines_enabled || interface->quantity == QUANTITY_ENERGY || interface->quantity == QUANTITY_AVERAGE_ENERGY || interface->quantity == QUANTITY_ENERGY_FLOW || interface->quantity == QUANTITY_ELECTRIC_FIELD || interface->quantity == QUANTITY_CURRENT || interface->quantity == QUANTITY_WORK || interface->quantity == QUANTITY_CHARGE
                 || (simulation->has_conductors && (interface->settings.equipotentials_enabled || interface->quantity == QUANTITY_POTENTIAL))) {
                 simulationUpdateStaticField(simulation, pool, interface->thread_count, interface->is_paused);
                 if (needs_correction) outdated_frame_count = MAX_FRAMES_IN_FLIGHT;

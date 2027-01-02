@@ -17,7 +17,8 @@ run into: obstacles, mirrors, lenses, gratings, cavities, crystals.
   or be pushed by the waves. **Disabled for now**, while the way to compute the waves changes
 - Lenses can also conduct electricity, with any conductivity: waves get into them as far as the skin depth, the charge of their surface appears by itself, and the energy
   that they take is measured as heat
-- Batteries, that are conductors with an electromotive field, to simulate circuits with resistors, capacitors and inductors
+- Batteries, that are conductors with an electromotive field, to simulate circuits with resistors, capacitors and inductors. They can
+  alternate and start little by little, and there are meters of voltage and of current
 - Electric charges that move and radiate, along a path or pushed by the fields with the Lorentz force, also their own. Up to
   10000 of them, for plasmas and beams, and with relativity if the scene asks for it. Their collisions can be as hard as the ones of smaller charges
 - Lenses with their own permittivity and permeability, pulses, laser-like beams, and shapes repeated in patterns
@@ -113,7 +114,8 @@ The speed of the simulation can be chosen in units of time or in time steps for 
 positive ones and blue the negative ones, and "Charges" hides them.
 
 In 2D, "Probe" plots the magnetic field at a point, and "Profile" what is shown along a line. Both can be
-dragged later. "Save data" writes them as text files. "Weak fields" makes the scale of the colors
+dragged later. "Voltage" measures the one between the two ends of a line, and "Current" all the current that
+crosses it, both plotted in time: put the ends of a meter together to take it away. "Save data" writes them as text files. "Weak fields" makes the scale of the colors
 logarithmic for the strong ones, to see both at the same time.
 
 In scenes with charges that the fields push, "Statistics of the charges" shows how many go at each speed, next to the

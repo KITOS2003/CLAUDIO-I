@@ -547,6 +547,7 @@ static void drawPreview(ImDrawList* draw_list, MemoryArena* scratch, const Scene
     draw_list->PopClipRect();
 }
 
+static const ImU32 METER_COLORS[MAX_METERS] = {IM_COL32(255, 205, 80, 255), IM_COL32(95, 215, 255, 255), IM_COL32(140, 230, 120, 255), IM_COL32(255, 130, 170, 255), IM_COL32(190, 150, 255, 255), IM_COL32(255, 160, 90, 255)};
 static const ImU32 PROBE_COLORS[MAX_PROBES] = {IM_COL32(255, 176, 32, 255), IM_COL32(64, 200, 120, 255), IM_COL32(220, 110, 255, 255), IM_COL32(60, 190, 255, 255)};
 
 // What is shown at a point. NaN in the solid and out of the grid.
@@ -605,7 +606,31 @@ static float surfaceHeight(const Interface* interface, float x, float y) {
     return isnan(value) ? interface->settings.solid_height : value * interface->settings.height_scale;
 }
 
+static double meterValue(const Interface* interface, int index, double* total) {
+    const Meter* meter = &interface->meters[index];
+    *total = NAN;
+    if (!interface->status.is_valid) return NAN;
+    return meter->is_current ? simulationLineCurrent(interface->simulation, meter->ends[0], meter->ends[1], total) : simulationVoltage(interface->simulation, meter->ends[0], meter->ends[1]);
+}
+
+// V1, V2, A1... each kind has its own numbers
+static void meterName(const Interface* interface, int index, char* name, size_t name_size) {
+    int number = 1;
+    for (int i = 0; i < index; i++) number += interface->meters[i].is_current == interface->meters[index].is_current;
+    snprintf(name, name_size, "%c%d", interface->meters[index].is_current ? 'A' : 'V', number);
+}
+
 void interfaceSampleProbes(Interface* interface) {
+    if (interface->meter_count > 0) {
+        MeterSamples* samples = interface->meter_samples;
+        const int position = (int)(samples->count++ % MAX_PROBE_SAMPLES);
+        samples->times[position] = (float)interface->simulation->time;
+        for (int i = 0; i < MAX_METERS; i++) {
+            double total = NAN;
+            samples->values[i][position] = i < interface->meter_count ? (float)meterValue(interface, i, &total) : NAN;
+            samples->totals[i][position] = (float)total;
+        }
+    }
     if (interface->probe_count == 0) return;
     ProbeSamples* samples = interface->probe_samples;
     const int position = (int)(samples->count++ % MAX_PROBE_SAMPLES);
@@ -1182,6 +1207,7 @@ void interfaceInitialize(Interface* interface, MemoryArena* arena, GLFWwindow* w
     interface->history = memoryArenaPushArray<Scene>(arena, MAX_EDIT_HISTORY);
     interface->clipboard = memoryArenaPushArray<Scene>(arena, 1);
     interface->probe_samples = memoryArenaPushArray<ProbeSamples>(arena, 1);
+    interface->meter_samples = memoryArenaPushArray<MeterSamples>(arena, 1);
     interface->files = memoryArenaPushArray<SceneFileList>(arena, 1);
     interface->preview = memoryArenaPushArray<Scene>(arena, 1);
     interface->settings.top_down_view = {0.0f, 0.0f, 1.0f};
@@ -1696,8 +1722,18 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 ImGui::SetItemTooltip(i == MEASURE_PROBE ? "Click a point of the view to plot its magnetic field" : "Drag a line in the view to plot what is shown along it,\nand measure the energy that crosses it");
                 if (is_active) ImGui::PopStyleColor();
             }
-            ImGui::SameLine();
-            ImGui::BeginDisabled(interface->probe_count == 0 && !interface->has_profile);
+            for (int i = MEASURE_VOLTAGE; i <= MEASURE_CURRENT; i++) {
+                const bool is_active = interface->measure_tool == i;
+                ImGui::SameLine();
+                if (is_active) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_HeaderActive));
+                ImGui::BeginDisabled(interface->meter_count == MAX_METERS);
+                if (ImGui::Button(i == MEASURE_VOLTAGE ? "Voltage" : "Current")) interface->measure_tool = is_active ? MEASURE_NONE : (MeasureTool)i;
+                ImGui::EndDisabled();
+                ImGui::SetItemTooltip(i == MEASURE_VOLTAGE ? "Drag a line in the view from a point to another, to measure the voltage between them: the integral of\nthe electric field. While the magnetic field changes it also depends on where the line goes"
+                                                           : "Drag a line in the view to measure all the current that crosses it, like across a wire.\nIt is the one of conductors and of moving charges");
+                if (is_active) ImGui::PopStyleColor();
+            }
+            ImGui::BeginDisabled(interface->probe_count == 0 && !interface->has_profile && interface->meter_count == 0);
             if (ImGui::Button("Save data")) saves_data = true;
             ImGui::SetItemTooltip("In text files, in the directory captures");
             ImGui::SameLine();
@@ -1705,6 +1741,8 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 interface->probe_count = 0;
                 interface->probe_samples->count = 0;
                 interface->has_profile = false;
+                interface->meter_count = 0;
+                interface->meter_samples->count = 0;
             }
             ImGui::EndDisabled();
         }
@@ -2791,7 +2829,17 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                     interface->drag_point = 1;
                     interface->has_profile = true;
                     interface->profile_ends[0] = interface->profile_ends[1] = mouse;
+                } else if ((interface->measure_tool == MEASURE_VOLTAGE || interface->measure_tool == MEASURE_CURRENT) && interface->meter_count < MAX_METERS) {
+                    interface->drag = DRAG_METER;
+                    interface->drag_point = 2 * interface->meter_count + 1;
+                    interface->meters[interface->meter_count++] = {interface->measure_tool == MEASURE_CURRENT, {mouse, mouse}};
                 } else {
+                    for (int i = 0; i < 2 * interface->meter_count; i++) {
+                        const Vector2 end = interface->meters[i / 2].ends[i % 2];
+                        if (hypot(end.x - mouse.x, end.y - mouse.y) > 1.5 * pick_distance) continue;
+                        interface->drag = DRAG_METER;
+                        interface->drag_point = i;
+                    }
                     for (int i = 0; i < 2 && interface->has_profile; i++) {
                         if (hypot(interface->profile_ends[i].x - mouse.x, interface->profile_ends[i].y - mouse.y) > 1.5 * pick_distance) continue;
                         interface->drag = DRAG_PROFILE;
@@ -2905,6 +2953,24 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         }
         if (interface->drag == DRAG_PROFILE && !view_is_active && hypot(interface->profile_ends[1].x - interface->profile_ends[0].x, interface->profile_ends[1].y - interface->profile_ends[0].y) < 0.5 * pick_distance) {
             interface->has_profile = false; // only a click
+        }
+        if (interface->drag == DRAG_METER) {
+            const int index = interface->drag_point / 2;
+            Meter* meter = &interface->meters[index];
+            MeterSamples* samples = interface->meter_samples;
+            if (io->MouseDelta.x != 0.0f || io->MouseDelta.y != 0.0f) {
+                meter->ends[interface->drag_point % 2] = mouse;
+                for (int i = 0; i < MAX_PROBE_SAMPLES; i++) samples->values[index][i] = samples->totals[index][i] = NAN;
+            }
+            if (!view_is_active && hypot(meter->ends[1].x - meter->ends[0].x, meter->ends[1].y - meter->ends[0].y) < 0.5 * pick_distance) {
+                // Only a click, or both ends together: that takes it away
+                interface->meter_count--;
+                for (int i = index; i < interface->meter_count; i++) {
+                    interface->meters[i] = interface->meters[i + 1];
+                    memcpy(samples->values[i], samples->values[i + 1], sizeof(samples->values[i]));
+                    memcpy(samples->totals[i], samples->totals[i + 1], sizeof(samples->totals[i]));
+                }
+            }
         }
         if (!view_is_active) interface->drag = DRAG_NONE;
         if (interface->drag == DRAG_PROBE && (io->MouseDelta.x != 0.0f || io->MouseDelta.y != 0.0f)) {
@@ -3799,6 +3865,39 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 draw_list->AddCircleFilled(center, 7.5f, outline);
                 draw_list->AddCircleFilled(center, 5.5f, PROBE_COLORS[i]);
             }
+            for (int i = 0; i < interface->meter_count; i++) {
+                const Meter* meter = &interface->meters[i];
+                ImVec2 ends[2];
+                for (int j = 0; j < 2; j++) ends[j] = ImVec2(origin.x + (float)meter->ends[j].x * pixels_per_unit, origin.y - (float)meter->ends[j].y * pixels_per_unit);
+                const float x = ends[1].x - ends[0].x, y = ends[1].y - ends[0].y, length = fmaxf(hypotf(x, y), 1e-3f);
+                double total;
+                const double value = meterValue(interface, i, &total);
+                draw_list->AddLine(ends[0], ends[1], outline, 4.5f);
+                draw_list->AddLine(ends[0], ends[1], METER_COLORS[i], 2.5f);
+                const ImVec2 middle = ImVec2(0.5f * (ends[0].x + ends[1].x), 0.5f * (ends[0].y + ends[1].y));
+                if (meter->is_current && length > 20.0f && fabs(value) > 0.0) {
+                    // Towards where the current goes
+                    const float side = value > 0.0 ? 1.0f : -1.0f;
+                    const ImVec2 along = ImVec2(x / length, y / length), across = ImVec2(side * along.y, -side * along.x), tip = ImVec2(middle.x + 13.0f * across.x, middle.y + 13.0f * across.y);
+                    const ImVec2 left = ImVec2(middle.x + 6.0f * along.x, middle.y + 6.0f * along.y), right = ImVec2(middle.x - 6.0f * along.x, middle.y - 6.0f * along.y);
+                    draw_list->AddTriangleFilled(tip, left, right, METER_COLORS[i]);
+                    draw_list->AddTriangle(tip, left, right, outline, 1.5f);
+                }
+                for (int j = 0; j < 2; j++) {
+                    draw_list->AddCircleFilled(ends[j], 7.5f, outline);
+                    draw_list->AddCircleFilled(ends[j], 6.0f, METER_COLORS[i]);
+                    if (meter->is_current) continue;
+                    draw_list->AddRectFilled(ImVec2(ends[j].x - 3.5f, ends[j].y - 0.75f), ImVec2(ends[j].x + 3.5f, ends[j].y + 0.75f), outline);
+                    if (j == 0) draw_list->AddRectFilled(ImVec2(ends[j].x - 0.75f, ends[j].y - 3.5f), ImVec2(ends[j].x + 0.75f, ends[j].y + 3.5f), outline);
+                }
+                char name[8], label[64];
+                meterName(interface, i, name, sizeof(name));
+                snprintf(label, sizeof(label), "%s  %.3g", name, value);
+                // At the right of the highest end, far from the line
+                const ImVec2 text_size = ImGui::CalcTextSize(label), high = ends[0].y < ends[1].y ? ends[0] : ends[1], place = ImVec2(high.x + 12.0f, high.y - text_size.y - 6.0f);
+                draw_list->AddRectFilled(ImVec2(place.x - 5.0f, place.y - 2.0f), ImVec2(place.x + text_size.x + 5.0f, place.y + text_size.y + 2.0f), IM_COL32(20, 22, 28, 215), 4.0f);
+                draw_list->AddText(place, METER_COLORS[i], label);
+            }
             if (interface->measure_tool != MEASURE_NONE && view_is_hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
         }
         // Not over an image that is going to be saved
@@ -3960,7 +4059,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
     ImGui::End();
 
     // Plots of the measures
-    if (!interface->is_editing && (interface->probe_count > 0 || interface->has_profile)) {
+    if (!interface->is_editing && (interface->probe_count > 0 || interface->has_profile || interface->meter_count > 0)) {
         const size_t scratch_start = scratch->used;
         const ProbeSamples* samples = interface->probe_samples;
         const int sample_count = samples->count < MAX_PROBE_SAMPLES ? (int)samples->count : MAX_PROBE_SAMPLES;
@@ -3970,6 +4069,15 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             const int position = (int)((samples->count - sample_count + i) % MAX_PROBE_SAMPLES);
             times[i] = samples->times[position];
             for (int j = 0; j < MAX_PROBES; j++) values[j * MAX_PROBE_SAMPLES + i] = samples->values[j][position];
+        }
+        const MeterSamples* meter_samples = interface->meter_samples;
+        const int meter_sample_count = meter_samples->count < MAX_PROBE_SAMPLES ? (int)meter_samples->count : MAX_PROBE_SAMPLES;
+        float* meter_times = memoryArenaPushArrayUncleared<float>(scratch, MAX_PROBE_SAMPLES);
+        float* meter_values = memoryArenaPushArrayUncleared<float>(scratch, 2 * MAX_METERS * MAX_PROBE_SAMPLES); // and then the totals
+        for (int i = 0; i < meter_sample_count && interface->meter_count > 0; i++) {
+            const int position = (int)((meter_samples->count - meter_sample_count + i) % MAX_PROBE_SAMPLES);
+            meter_times[i] = meter_samples->times[position];
+            for (int j = 0; j < MAX_METERS; j++) meter_values[j * MAX_PROBE_SAMPLES + i] = meter_samples->values[j][position], meter_values[(MAX_METERS + j) * MAX_PROBE_SAMPLES + i] = meter_samples->totals[j][position];
         }
         const int profile_count = 512;
         float* distances = memoryArenaPushArrayUncleared<float>(scratch, profile_count);
@@ -3994,8 +4102,44 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 PlotLine lines[MAX_PROBES];
                 for (int i = 0; i < interface->probe_count; i++) lines[i] = {times + first, values + i * MAX_PROBE_SAMPLES + first, sample_count - first, PROBE_COLORS[i]};
                 drawPlot("time", "Magnetic field", lines, interface->probe_count, first_time, first_time + interface->shown_probe_time, true);
+            }
+            for (int kind = 0; kind < 2; kind++) {
+                const float last_time = meter_sample_count > 0 ? meter_times[meter_sample_count - 1] : 0.0f, first_time = fmaxf(last_time - interface->shown_probe_time, 0.0f);
+                int first = 0, line_count = 0;
+                while (first < meter_sample_count && meter_times[first] < first_time) first++;
+                PlotLine lines[MAX_METERS];
+                for (int i = 0; i < interface->meter_count; i++) {
+                    if (interface->meters[i].is_current == (kind == 1)) lines[line_count++] = {meter_times + first, meter_values + i * MAX_PROBE_SAMPLES + first, meter_sample_count - first, METER_COLORS[i]};
+                }
+                if (line_count == 0) continue;
+                ImGui::TextDisabled(kind == 0 ? "Voltage from the + end to the - one, time" : "Current across the lines, time");
+                ImGui::PushID(kind);
+                drawPlot("time", kind == 0 ? "Voltage" : "Current", lines, line_count, first_time, first_time + interface->shown_probe_time, true);
+                ImGui::PopID();
+                for (int i = 0; i < interface->meter_count; i++) {
+                    if (interface->meters[i].is_current != (kind == 1)) continue;
+                    double total;
+                    const double value = meterValue(interface, i, &total);
+                    char name[8];
+                    meterName(interface, i, name, sizeof(name));
+                    float lowest = INFINITY, highest = -INFINITY; // ignores NaN
+                    for (int j = first; j < meter_sample_count; j++) lowest = fminf(lowest, meter_values[i * MAX_PROBE_SAMPLES + j]), highest = fmaxf(highest, meter_values[i * MAX_PROBE_SAMPLES + j]);
+                    ImGui::TextColored(ImColor(METER_COLORS[i]), "%s  %.4g", name, value);
+                    if (kind == 1) {
+                        ImGui::SameLine(100.0f);
+                        ImGui::Text("total %.4g", total);
+                        ImGui::SetItemTooltip("With the displacement current, that is the change of the electric field: it also goes between the plates\nof a capacitor. If the line crosses an obstacle it isn't right");
+                    }
+                    if (lowest <= highest) {
+                        ImGui::SameLine(210.0f);
+                        ImGui::TextDisabled("from %.3g to %.3g", lowest, highest);
+                        ImGui::SetItemTooltip("The lowest and the highest one of the time shown");
+                    }
+                }
+            }
+            if (interface->probe_count > 0 || interface->meter_count > 0) {
                 ImGui::SetNextItemWidth(200.0f);
-                floatSlider("Time shown", &interface->shown_probe_time, 0.1f, 20.0f, "%.2f", DEFAULT_PROBE_TIME);
+                floatSlider("Time shown", &interface->shown_probe_time, 0.1f, 100.0f, "%.2f", DEFAULT_PROBE_TIME);
             }
             if (interface->has_profile) {
                 ImGui::TextDisabled("%s along the line, from its white end", QUANTITY_NAMES[interface->quantity]);
@@ -4013,9 +4157,9 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         if (saves_data) {
             char path[MAX_PATH_LENGTH] = "";
             bool is_saved = true;
-            for (int i = 0; i < 2; i++) {
-                if (i == 0 ? interface->probe_count == 0 : !interface->has_profile) continue;
-                interfaceCapturePath(interface, i == 0 ? "_probes.csv" : "_profile.csv", path, sizeof(path));
+            for (int i = 0; i < 3; i++) {
+                if (i == 0 ? interface->probe_count == 0 : i == 1 ? !interface->has_profile : interface->meter_count == 0) continue;
+                interfaceCapturePath(interface, i == 0 ? "_probes.csv" : i == 1 ? "_profile.csv" : "_meters.csv", path, sizeof(path));
                 FILE* file = fopen(path, "w");
                 is_saved = is_saved && file;
                 if (!file) continue;
@@ -4027,6 +4171,25 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                         fprintf(file, "%.7g", times[j]);
                         for (int k = 0; k < interface->probe_count; k++) {
                             const float value = values[k * MAX_PROBE_SAMPLES + j];
+                            fprintf(file, isnan(value) ? "," : ",%.7g", value);
+                        }
+                        fprintf(file, "\n");
+                    }
+                } else if (i == 2) {
+                    fprintf(file, "time");
+                    for (int j = 0; j < interface->meter_count; j++) {
+                        const Meter* meter = &interface->meters[j];
+                        char name[8];
+                        meterName(interface, j, name, sizeof(name));
+                        fprintf(file, ",%s (%.6g %.6g to %.6g %.6g)", name, meter->ends[0].x, meter->ends[0].y, meter->ends[1].x, meter->ends[1].y);
+                        if (meter->is_current) fprintf(file, ",%s with displacement", name);
+                    }
+                    fprintf(file, "\n");
+                    for (int j = 0; j < meter_sample_count; j++) {
+                        fprintf(file, "%.7g", meter_times[j]);
+                        for (int k = 0; k < 2 * interface->meter_count; k++) {
+                            if (k % 2 && !interface->meters[k / 2].is_current) continue;
+                            const float value = meter_values[(k / 2 + (k % 2 ? MAX_METERS : 0)) * MAX_PROBE_SAMPLES + j];
                             fprintf(file, isnan(value) ? "," : ",%.7g", value);
                         }
                         fprintf(file, "\n");

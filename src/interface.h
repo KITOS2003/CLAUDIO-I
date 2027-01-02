@@ -53,6 +53,7 @@ enum DragType {
     DRAG_PLACEMENT, // of something new
     DRAG_PROBE,
     DRAG_PROFILE, // one of its ends
+    DRAG_METER,   // the same, drag_point is two times the index of the meter, and one more for the second end
     DRAG_AREA, // selects what is inside
     DRAG_SHAPE, // in the simulation, without changing the scene
 };
@@ -70,6 +71,8 @@ enum MeasureTool {
     MEASURE_NONE,
     MEASURE_PROBE,
     MEASURE_PROFILE,
+    MEASURE_VOLTAGE,
+    MEASURE_CURRENT,
 };
 
 const int MAX_PROBES = 4;
@@ -80,6 +83,21 @@ struct ProbeSamples {
     float times[MAX_PROBE_SAMPLES];
     float values[MAX_PROBES][MAX_PROBE_SAMPLES]; // NaN without a probe or in the solid
     int64_t count; // since the start, only the last ones are kept
+};
+
+// Between two points: the voltage from the first one to the second one, or the current that crosses the line
+struct Meter {
+    bool is_current;
+    Vector2 ends[2];
+};
+const int MAX_METERS = 6;
+
+// Like ProbeSamples
+struct MeterSamples {
+    float times[MAX_PROBE_SAMPLES];
+    float values[MAX_METERS][MAX_PROBE_SAMPLES];
+    float totals[MAX_METERS][MAX_PROBE_SAMPLES]; // of the currents, with the displacement one
+    int64_t count;
 };
 
 struct SimulationStatus {
@@ -179,6 +197,9 @@ struct Interface {
     Vector2 dragged_shift, dragged_shift_start;
     ProbeSamples* probe_samples;
     float shown_probe_time;
+    Meter meters[MAX_METERS];
+    int meter_count;
+    MeterSamples* meter_samples;
     bool has_profile;
     Vector2 profile_ends[2];
     // Of the charges that the fields push. The main program only computes them while they are shown

@@ -57,7 +57,7 @@ static void testInput(Interface* i, GLFWwindow*) {
     if (f == 144) s->damping = 0.5; CHORD(147, ImGuiKey_Q, false)
     if (f == 151) { expect(!i->should_quit && ImGui::IsPopupOpen("Unsaved changes", ImGuiPopupFlags_AnyPopup), "quitting with changes asks first"); }
     TAP(152, ImGuiKey_Escape) if (f == 156) expect(!i->should_quit && i->pending_action == FILE_ACTION_NONE && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup), "Esc cancels");
-    CHORD(157, ImGuiKey_O, false) if (f == 161) { expect(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup) && i->files->count == 37, "open dialog lists the scenes"); } TAP(162, ImGuiKey_Escape)
+    CHORD(157, ImGuiKey_O, false) if (f == 161) { expect(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup) && i->files->count == 39, "open dialog lists the scenes"); } TAP(162, ImGuiKey_Escape)
     if (f == 166) { memcpy(i->saved_scene, s, sizeof(Scene)); } TAP(167, ImGuiKey_N) if (f == 171) expect(strstr(i->path, "/scenes/") != nullptr, "N opens the next scene");
     if (f == 172) { i->settings.grid_size = 256; i->cells_per_vertex = 2; i->should_restart = true; } if (f == 176) expect(i->status.cells_per_side == 512, "the resolution can change while running");
     CHORD(178, ImGuiKey_N, false) if (f == 182) expect(s->shape_count == 0 && !i->path[0] && i->status.is_valid && i->is_editing, "new scene");
@@ -711,7 +711,7 @@ static void testInput20(Interface* i) {
     #define BROWSER_IS_OPEN ImGui::IsPopupOpen("Open scene", ImGuiPopupFlags_AnyPopup)
     #define HIGHLIGHTED (i->highlighted_file < 0 ? "" : l->entries[i->highlighted_file].name)
     if (f == 5) i->is_editing = false; CHORD(6, ImGuiKey_O, false)
-    if (f == 12) { expect(BROWSER_IS_OPEN && l->count == 37 && !strcmp(HIGHLIGHTED, "obstacles"), "it opens at the current scene"); expect(!strcmp(l->entries[0].category, "basics") && i->preview->shape_count == i->scene->shape_count && l->entries[0].description[0], "with its preview"); }
+    if (f == 12) { expect(BROWSER_IS_OPEN && l->count == 39 && !strcmp(HIGHLIGHTED, "obstacles"), "it opens at the current scene"); expect(!strcmp(l->entries[0].category, "basics") && i->preview->shape_count == i->scene->shape_count && l->entries[0].description[0], "with its preview"); }
     TAP(14, ImGuiKey_DownArrow) if (f == 18) expect(!strcmp(HIGHLIGHTED, "parabola"), "the arrows choose another");
     TAP(19, ImGuiKey_UpArrow) TAP(23, ImGuiKey_UpArrow) if (f == 27) expect(!strcmp(HIGHLIGHTED, "heart") && i->preview->shapes[0].type == SHAPE_CONTAINER, "in both directions");
     if (f == 28) io->AddInputCharactersUTF8("SMITH pur"); if (f == 34) expect(!strcmp(HIGHLIGHTED, "smith_purcell") && i->preview->pulse_count == 1 && i->preview->pulses[0].is_charge, "it finds words of the name");
@@ -727,4 +727,22 @@ static void testInput20(Interface* i) {
     CHORD(108, ImGuiKey_O, false) TAP(116, ImGuiKey_Escape) if (f == 121) { char path[MAX_PATH_LENGTH]; sceneEntryPath(&l->entries[hovered], path, sizeof(path)); expect(!BROWSER_IS_OPEN && !i->should_quit && !strcmp(path, i->path), "Esc closes it"); }
     if (f == 122) i->scene->damping += 0.1; CHORD(126, ImGuiKey_O, false) if (f == 132) io->AddInputCharactersUTF8("heart"); TAP(138, ImGuiKey_Enter) if (f == 144) expect(ImGui::IsPopupOpen("Unsaved changes", ImGuiPopupFlags_AnyPopup), "changes are not lost without asking");
     if (f == 145) { printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
+}
+
+// T21: the meters of voltage and of current
+static void testInput21(Interface* i) {
+    ImGuiIO* io = &ImGui::GetIO(); static int frame; int f = ++frame; const MeterSamples* m = i->meter_samples; const Simulation* s = i->simulation; static int64_t count; double total;
+    if (f == 1) i->is_editing = false;
+    if (f == 5) i->measure_tool = MEASURE_VOLTAGE; DRAGFROM(5, -0.6, 0.7, 0.4, 0.5)
+    if (f == 20) { expect(i->meter_count == 1 && !i->meters[0].is_current && NEAR(i->meters[0].ends[0].x, -0.6) && NEAR(i->meters[0].ends[0].y, 0.7) && NEAR(i->meters[0].ends[1].x, 0.4) && NEAR(i->meters[0].ends[1].y, 0.5) && i->measure_tool == MEASURE_NONE, "a drag places a meter of voltage"); i->measure_tool = MEASURE_CURRENT; }
+    DRAGFROM(20, 0.5, -0.2, 0.5, -0.7) if (f == 36) { expect(i->meter_count == 2 && i->meters[1].is_current && NEAR(i->meters[1].ends[1].y, -0.7), "and one of current"); char a[8], b[8]; meterName(i, 0, a, 8); meterName(i, 1, b, 8); expect(!strcmp(a, "V1") && !strcmp(b, "A1"), "each kind has its numbers"); count = m->count; }
+    if (f == 50) { int last = (m->count - 1) % MAX_PROBE_SAMPLES; expect(m->count > count && m->times[last] == (float)s->time && m->values[0][last] == (float)simulationVoltage(s, i->meters[0].ends[0], i->meters[0].ends[1]), "they are sampled");
+        expect(m->values[1][last] == (float)simulationLineCurrent(s, i->meters[1].ends[0], i->meters[1].ends[1], &total) && m->totals[1][last] == (float)total && isnan(m->totals[0][last]) && isnan(m->values[2][last]), "the current with the displacement too"); }
+    DRAGFROM(52, 0.4, 0.5, 0.3, 0.2) if (f == 64) { expect(i->meter_count == 2 && NEAR(i->meters[0].ends[1].x, 0.3) && NEAR(i->meters[0].ends[1].y, 0.2) && NEAR(i->meters[0].ends[0].x, -0.6) && i->settings.top_down_view.center_x == 0, "an end can be dragged, and the view doesn't move"); expect(isnan(m->values[0][0]) && !isnan(m->values[1][(m->count - 1) % MAX_PROBE_SAMPLES]), "only what that one measured is forgotten"); }
+    if (f == 66) { i->measure_tool = MEASURE_VOLTAGE; MOVE(-0.2, -0.5); } if (f == 68) DOWN; if (f == 70) UP; if (f == 73) { expect(i->meter_count == 2, "a click doesn't place one"); i->measure_tool = MEASURE_NONE; }
+    DRAGFROM(74, 0.3, 0.2, -0.6, 0.7) if (f == 86) expect(i->meter_count == 1 && i->meters[0].is_current && NEAR(i->meters[0].ends[1].y, -0.7) && !isnan(m->totals[0][(m->count - 1) % MAX_PROBE_SAMPLES]), "one is taken away with its ends together, and the others keep what they measured");
+    if (f == 88) { count = m->count; i->should_restart = true; } if (f == 94) { expect(m->count < count && i->meter_count == 1, "a restart keeps them and starts again"); }
+    if (f == 96) test_saves_data = true; if (f == 100) { expect(saved(i, "_meters.csv"), "their data is saved");
+        char line[512] = "", values[512] = ""; FILE* file = fopen(i->saved_message + 6, "r"); if (file) { fgets(line, 512, file); fgets(values, 512, file); fclose(file); } float a, b, c; expect(!strncmp(line, "time,A1 (", 9) && strstr(line, ",A1 with displacement") && sscanf(values, "%f,%f,%f", &a, &b, &c) == 3, "with a column for each value"); remove(i->saved_message + 6); }
+    if (f == 102) { printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
 }

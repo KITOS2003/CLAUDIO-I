@@ -1,0 +1,55 @@
+# An inductor and a capacitor with a battery that alternates as fast as they oscillate on their own. Little by little the voltage of the capacitor gets to be several times
+# the one of the battery, 0.3. Measure both with "Voltage", and change the frequency of the battery to see how it goes down.
+wave_speed 1
+damping 0
+
+boundary absorbing absorbing
+
+edges absorbing absorbing absorbing absorbing
+
+shape lens rectangle
+    speed 1
+    conductivity 3000
+    line absorbing -0.65 -0.55 0.65 -0.55
+    line absorbing 0.65 -0.55 0.65 0.55
+    line absorbing 0.65 0.55 -0.65 0.55
+    line absorbing -0.65 0.55 -0.65 -0.55
+
+shape lens rectangle
+    speed 1
+    line absorbing -0.55 -0.45 0.55 -0.45
+    line absorbing 0.55 -0.45 0.55 0.45
+    line absorbing 0.55 0.45 -0.55 0.45
+    line absorbing -0.55 0.45 -0.55 -0.45
+
+shape lens rectangle
+    speed 1
+    conductivity 3000
+    electromotive 1 90 0.39 -90 10
+    line absorbing -0.65 -0.15 -0.55 -0.15
+    line absorbing -0.55 -0.15 -0.55 0.15
+    line absorbing -0.55 0.15 -0.65 0.15
+    line absorbing -0.65 0.15 -0.65 -0.15
+
+shape lens rectangle
+    speed 1
+    conductivity 3000
+    line absorbing 0.4 0.05 0.8 0.05
+    line absorbing 0.8 0.05 0.8 0.11
+    line absorbing 0.8 0.11 0.4 0.11
+    line absorbing 0.4 0.11 0.4 0.05
+
+shape lens rectangle
+    speed 1
+    conductivity 3000
+    line absorbing 0.4 -0.11 0.8 -0.11
+    line absorbing 0.8 -0.11 0.8 -0.05
+    line absorbing 0.8 -0.05 0.4 -0.05
+    line absorbing 0.4 -0.05 0.4 -0.11
+
+shape lens rectangle
+    speed 1
+    line absorbing 0.4 -0.05 0.8 -0.05
+    line absorbing 0.8 -0.05 0.8 0.05
+    line absorbing 0.8 0.05 0.4 0.05
+    line absorbing 0.4 0.05 0.4 -0.05

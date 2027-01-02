@@ -490,8 +490,9 @@ ms per step with 8 threads and closed edges. The time step is also a bit smaller
 
 ## Circuits (branch `circuits`, 2027-01-02)
 
-Agreed with the user. Steps: 1. batteries, 2. scenes (both done), 3. AC (`E0 cos wt`) and a smooth start as an option, 4. later, switches (a conductivity that changes in time) and a tool for the
-voltage and the current across a line.
+Agreed with the user. Steps: 1. batteries, 2. scenes, 3. AC (`E0 cos wt`) and a smooth start as an option, and meters of voltage and of current. All done. Later, if the user wants, switches (a
+conductivity that changes in time). Other ideas were told to the user, don't build them without an answer: impedance and phase, mean and effective values, charge in an area, magnetic flux through a
+loop, power of each element.
 
 - A battery is a conductor with an electromotive field: `J = sigma (E + E0)` (`Shape.electromotive_field` and `electromotive_direction`, relative to the rotation of the shape; `electromotive` in the files). Plates with a fixed
   potential were discarded: this way the voltage of the terminals isn't fixed, and there is an internal resistance. It is there at t = 0, suddenly
@@ -507,7 +508,16 @@ voltage and the current across a line.
   what the magnetic field has more than its mean in the region. So with a constant current the lines are still
 - In 2D wires can't cross, and a loop is a slice of a solenoid: the magnetic field inside is the current for each unit of depth
 - The random scenes of the stability test don't have batteries. They only add constants to a linear system, so they can't make it unstable
-- Scenes in `scenes/circuits`: `battery_and_resistor`, `capacitor` and `oscillator`. The magnetic field inside of the first one is 1.995, 1.896 and 1.897 at 128, 256 and 512 cells
+- The cell at the other side of the surface needs the opposite of `battery_force`: without it the capacitor ended with 0.475 and not with the 0.48 of its battery
+- AC and smooth start: each battery has its frequency (rad/s, 0 is constant), phase and rise time. `electromotive field direction [frequency phase rise_time]` in the files. The factor of each medium is
+  `g^2 (3 - 2g) cos(wt + phase)`, with `g = t / rise_time`, in `BatteryFactors`. Each step needs three: at the start of the step of the wave, in its middle and at its end. Batteries with different waves are
+  different media. Against the exact solution it is of second order (errors 1.6e-2 and 4.2e-3)
+- Meters: `simulationVoltage` and `simulationLineCurrent` read the faces and the squares of the solver and not the map, that is wrong by half of a cell next to a metal. They go in steps along the cells, so the ends move up
+  to half of a cell. In a ring: 59.9996 (exact 60) and 1.80001 (exact 1.8). The voltage depends on the path while the magnetic field changes. The current is positive towards the left of who goes from the first end to
+  the second one. "total" has the displacement current and is the difference of the magnetic field between the ends, wrong if the line crosses an obstacle. Up to 6 meters, they aren't saved in the scene
+- "Batteries" in the energy of the statistics can't be seen in circuits: that window is only for scenes with charges that the fields push
+- Scenes in `scenes/circuits`: `battery_and_resistor`, `capacitor`, `oscillator`, `resonance` (0.3 in the battery and up to 2.2 in the capacitor, the highest at a frequency of 0.39 with 128 cells) and `induction`. The
+  magnetic field inside of the first one is 1.914, 1.916 and 1.917 at 128, 256 and 512 cells
 
 ## TODO
 
