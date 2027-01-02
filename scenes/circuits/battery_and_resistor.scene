@@ -1,0 +1,41 @@
+# A battery at the left and a resistor at the right, with wires that conduct 50 times more. The current goes up little by little, because the circuit is
+# also an inductor: the magnetic field inside is the current. Show the charge in the surface of the wires, that is what pushes the current along them,
+# and the work: the battery gives what the resistor turns into heat.
+wave_speed 1
+damping 0
+
+boundary absorbing absorbing
+
+edges absorbing absorbing absorbing absorbing
+
+shape lens rectangle
+    speed 1
+    conductivity 1000
+    line absorbing -0.65 -0.55 0.65 -0.55
+    line absorbing 0.65 -0.55 0.65 0.55
+    line absorbing 0.65 0.55 -0.65 0.55
+    line absorbing -0.65 0.55 -0.65 -0.55
+
+shape lens rectangle
+    speed 1
+    line absorbing -0.55 -0.45 0.55 -0.45
+    line absorbing 0.55 -0.45 0.55 0.45
+    line absorbing 0.55 0.45 -0.55 0.45
+    line absorbing -0.55 0.45 -0.55 -0.45
+
+shape lens rectangle
+    speed 1
+    conductivity 200
+    electromotive 1.6 90
+    line absorbing -0.65 -0.15 -0.55 -0.15
+    line absorbing -0.55 -0.15 -0.55 0.15
+    line absorbing -0.55 0.15 -0.65 0.15
+    line absorbing -0.65 0.15 -0.65 -0.15
+
+shape lens rectangle
+    speed 1
+    conductivity 20
+    line absorbing 0.55 -0.2 0.65 -0.2
+    line absorbing 0.65 -0.2 0.65 0.2
+    line absorbing 0.65 0.2 0.55 0.2
+    line absorbing 0.55 0.2 0.55 -0.2

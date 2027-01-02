@@ -888,6 +888,8 @@ int main() {
                 sceneAddCircle(scene, SHAPE_LENS, wall, {0.9, 0.95}, 0.5); // through the edges
                 sceneAddRectangle(scene, SHAPE_LENS, wall, {{-0.3, -0.2}, 0.5, 0.3, 20.0});
                 for (int i = 0; i < 2; i++) scene->shapes[i].slope_ratio = 1.0 + i, scene->shapes[i].wave_speed = 1.0, scene->shapes[i].conductivity = 3.0 + 50.0 * i;
+                scene->shapes[1].electromotive_field = 1.5;
+                scene->shapes[1].electromotive_direction = 40.0;
                 Motion motion = {};
                 motion.velocity = {-0.4, -0.1};
                 motion.free_mass = 1.0;
@@ -3904,6 +3906,108 @@ int main() {
             check(first_charge > 0.99, "the charge inside of a conductor is not in the map");
             check(isnan(simulationConductorSurfaceCharge(simulation, maps[0], n, {0.1, 0.0}, {1.0, 0.0})) && isnan(simulationConductorSurfaceCharge(simulation, maps[0], n, {0.0, 0.8}, {0.0, 1.0})), "there is a surface where both sides are the same");
             check(isnan(simulationConductorSurfaceCharge(simulation, maps[0], n, {0.5, 1.2}, {1.0, 0.0})) && !isnan(simulationSolidSurfaceCharge(simulation, maps[0], n, {1.0, 0.3}, {1.0, 0.0})), "the surfaces at the edges of the domain are not right");
+        }
+        arena.used = arena_start;
+        scratch.used = 0;
+    }
+
+    // Batteries: lenses that conduct with an electromotive field
+    {
+        arena.used = arena_start;
+        scratch.used = 0;
+        float* maps[2];
+        for (float*& values : maps) values = memoryArenaPushArray<float>(&arena, 2 * (size_t)max_cells * max_cells);
+        const size_t start = arena.used;
+        const auto addBattery = [&](Rectangle rectangle, double conductivity, double field, double direction) {
+            sceneAddRectangle(scene, SHAPE_LENS, 0, rectangle);
+            Shape* shape = &scene->shapes[scene->shape_count - 1];
+            shape->wave_speed = shape->slope_ratio = 1.0;
+            shape->conductivity = conductivity;
+            shape->electromotive_field = field;
+            shape->electromotive_direction = direction;
+        };
+        const auto runUntil = [&](double time) {
+            const int count = (int)ceil((time - simulation->time) / simulation->time_step - 1e-9);
+            if (count > 0) simulationAdvance(simulation, pool, core_count, (time - simulation->time) / count, count, INFINITY);
+        };
+
+        // With nothing connected the charge goes to the ends until the electric field is the opposite of the electromotive one, with any shape and direction
+        for (int test = 0; test < 6; test++) {
+            const int n = test < 4 ? max_cells / 2 : max_cells / 2 - 7;
+            arena.used = start;
+            scratch.used = 0;
+            emptyScene(scene, {test == 2 ? BOUNDARY_DIRICHLET : BOUNDARY_ABSORBING});
+            if (test == 0 || test > 3) addBattery({{0.1, 0.0}, 0.3, 0.6, test == 0 ? 20.0 : test == 4 ? 33.0 : 45.0}, 1000.0, 2.0, 90.0);
+            else if (test == 1) {
+                sceneAddCircle(scene, SHAPE_LENS, 0, {0.1, 0.0}, 0.3);
+                Shape* shape = &scene->shapes[0];
+                shape->wave_speed = shape->slope_ratio = 1.0, shape->conductivity = 1000.0, shape->electromotive_field = 2.0, shape->electromotive_direction = 35.0;
+            } else if (test == 3) {
+                // Part of a wire with the same width, where three media are in the same square
+                addBattery({{0.1, 0.0}, 0.3, 1.2, 0.0}, 5000.0, 0.0, 0.0);
+                addBattery({{0.1, 0.0}, 0.3, 0.6, 0.0}, 1000.0, 2.0, 90.0);
+            }
+            else addBattery({{0.0, 0.0}, 4.0, 4.0, 30.0}, 30.0, 2.0, 0.0); // the whole domain, with fixed edges
+            if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+            runUntil(test == 2 ? 3.0 : 60.0);
+            simulationElectricField(simulation, pool, core_count, maps[0], n);
+            const Vector2 field = sceneElectromotiveField(scene, scene->shape_count - 1);
+            double inside = 0.0;
+            for (int i = 0; i < n * n; i++) {
+                const double x = -1.0 + (i % n + 0.5) * simulation->cell_size - 0.1, y = -1.0 + (i / n + 0.5) * simulation->cell_size;
+                if (test == 2 || hypot(x, y) < 0.1) inside = fmax(inside, hypot(maps[0][2 * i] + field.x, maps[0][2 * i + 1] + field.y));
+            }
+            simulationCurrent(simulation, pool, core_count, maps[1], n);
+            double highest_current = 0.0;
+            for (int i = 0; i < n * n; i++) highest_current = fmax(highest_current, hypot(maps[1][2 * i], maps[1][2 * i + 1]));
+            const double heat = simulationHeatPower(simulation, pool, core_count), power = simulationBatteryPower(simulation, pool, core_count);
+            printf("battery %d without a circuit: E inside is %.1e away from the opposite of its field of 2. Current up to %.1e, heat %.1e, power %.1e\n", test, inside, highest_current, heat, power);
+            // In short circuit it would be 2000
+            check(inside < 1e-3 && highest_current < 0.5 && fabs(power) < 1e-3 && heat < 1e-3, "a battery without a circuit doesn't have its field");
+        }
+
+        // A ring: a strip along a periodic domain, half of it a battery and the other half a resistor. The current goes up as 1 - exp(-t R / L) until the voltage divided by both resistances
+        {
+            const int n = max_cells / 2;
+            const double width = 0.25, conductivities[2] = {400.0, 100.0}, voltage = 3.0;
+            arena.used = start;
+            scratch.used = 0;
+            emptyScene(scene, {BOUNDARY_NEUMANN});
+            scene->edge_conditions[EDGE_LEFT] = scene->edge_conditions[EDGE_RIGHT] = sceneAddBoundaryCondition(scene, {BOUNDARY_PERIODIC, 0.0, 0.0, 0.0, 0.0, "sides"});
+            addBattery({{0.0, 0.0}, 3.0, width, 0.0}, conductivities[1], 0.0, 0.0);
+            addBattery({{0.003, 0.0}, 1.0, width, 0.0}, conductivities[0], voltage, 180.0);
+            if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+            const double resistance = (1.0 / conductivities[0] + 1.0 / conductivities[1]) / width, final_current = voltage / resistance;
+            // Between the strip and the edges there is the same flux at both sides, and half of the field of a solenoid
+            const double inductance = 0.5 * 2.0 * (0.5 * (2.0 - width) + width / 3.0 * 0.5);
+            double given = 0.0, heated = 0.0, last_power = simulationBatteryPower(simulation, pool, core_count), last_heat = simulationHeatPower(simulation, pool, core_count), last_time = 0.0, electric, magnetic;
+            simulationFieldEnergy(simulation, pool, core_count, &electric, &magnetic);
+            const double first_energy = electric + magnetic;
+            double rise_error = 0.0, balance_error = 0.0;
+            for (int i = 1; i <= 800; i++) {
+                runUntil(i * 10.0 * inductance / resistance / 800);
+                const double power = simulationBatteryPower(simulation, pool, core_count), heat = simulationHeatPower(simulation, pool, core_count);
+                given += 0.5 * (simulation->time - last_time) * (power + last_power);
+                heated += 0.5 * (simulation->time - last_time) * (heat + last_heat);
+                last_time = simulation->time, last_power = power, last_heat = heat;
+                simulationFieldEnergy(simulation, pool, core_count, &electric, &magnetic);
+                balance_error = fmax(balance_error, fabs(electric + magnetic - first_energy + heated - given));
+                simulationCurrent(simulation, pool, core_count, maps[0], n);
+                double current = 0.0;
+                for (int row = 0; row < n; row++) current -= maps[0][2 * (row * n + n / 2)] * simulation->cell_size;
+                const double exact = final_current * -expm1(-simulation->time * resistance / inductance);
+                if (simulation->time > 0.3 * inductance / resistance) rise_error = fmax(rise_error, fabs(current - exact));
+                if (i % 100 == 0) printf("ring at %.2f: current %.3f, exact %.3f. Battery %.3f, heat %.3f, energy %.4f\n", simulation->time, current, exact, power, heat, electric + magnetic);
+            }
+            simulationWriteQuantity(simulation, pool, core_count, QUANTITY_WORK, maps[0], 1.0f, maps[0], n, 0.0f);
+            double work[2] = {};
+            for (int i = 0; i < n * n; i++) work[fabs(-1.0 + (i % n + 0.5) * simulation->cell_size) < 0.5] += maps[0][i] * simulation->cell_size * simulation->cell_size;
+            const double internal = final_current * final_current / (conductivities[0] * width), external = final_current * final_current / (conductivities[1] * width);
+            printf("ring: rise error %.4f of %.2f, balance error %.1e of %.1f. Work in the battery %.3f (exact %.3f) and in the resistor %.3f (exact %.3f)\n", rise_error, final_current, balance_error, given, work[1], internal - voltage * final_current, work[0], external);
+            check(rise_error < 0.03 * final_current, "the current of a battery and a resistor is not right");
+            check(balance_error < 2e-3 * given, "a battery doesn't keep the energy");
+            // What is in the cells at their ends is divided between both
+            check(fabs(work[1] + external) < 2.0 / n * external && fabs(work[0] - external) < 2.0 / n * external && fabs(work[0] + work[1]) < 1e-3 * external, "the work in a battery is not right");
         }
         arena.used = arena_start;
         scratch.used = 0;

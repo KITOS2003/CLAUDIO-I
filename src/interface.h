@@ -27,6 +27,7 @@ enum EditorTool { // in the order of the toolbar
     TOOL_MIRROR,
     TOOL_LENS,
     TOOL_GRATING,
+    TOOL_BATTERY,
     TOOL_PULSE,
     TOOL_BEAM,
     TOOL_CHARGE,

@@ -57,12 +57,12 @@ static void testInput(Interface* i, GLFWwindow*) {
     if (f == 144) s->damping = 0.5; CHORD(147, ImGuiKey_Q, false)
     if (f == 151) { expect(!i->should_quit && ImGui::IsPopupOpen("Unsaved changes", ImGuiPopupFlags_AnyPopup), "quitting with changes asks first"); }
     TAP(152, ImGuiKey_Escape) if (f == 156) expect(!i->should_quit && i->pending_action == FILE_ACTION_NONE && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup), "Esc cancels");
-    CHORD(157, ImGuiKey_O, false) if (f == 161) { expect(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup) && i->files->count == 34, "open dialog lists the scenes"); } TAP(162, ImGuiKey_Escape)
+    CHORD(157, ImGuiKey_O, false) if (f == 161) { expect(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup) && i->files->count == 37, "open dialog lists the scenes"); } TAP(162, ImGuiKey_Escape)
     if (f == 166) { memcpy(i->saved_scene, s, sizeof(Scene)); } TAP(167, ImGuiKey_N) if (f == 171) expect(strstr(i->path, "/scenes/") != nullptr, "N opens the next scene");
     if (f == 172) { i->settings.grid_size = 256; i->cells_per_vertex = 2; i->should_restart = true; } if (f == 176) expect(i->status.cells_per_side == 512, "the resolution can change while running");
     CHORD(178, ImGuiKey_N, false) if (f == 182) expect(s->shape_count == 0 && !i->path[0] && i->status.is_valid && i->is_editing, "new scene");
     // buttons of the toolbar, by position, and a click in the view for each
-    if (f >= 184 && f < 184 + 96) { int k = (f - 184) / 16, r = (f - 184) % 16; static const float xs[6] = {133, 195, 270, 338, 394, 574}; if (r == 0) io->AddMousePosEvent(i->settings.viewport_x / io->DisplayFramebufferScale.x + xs[k], i->settings.viewport_y / io->DisplayFramebufferScale.y - 23); if (r == 2 || r == 10) DOWN; if (r == 4 || r == 12) UP;
+    if (f >= 184 && f < 184 + 96) { int k = (f - 184) / 16, r = (f - 184) % 16; static const float xs[6] = {125, 183, 253, 317, 369, 601}; if (r == 0) io->AddMousePosEvent(i->settings.viewport_x / io->DisplayFramebufferScale.x + xs[k], i->settings.viewport_y / io->DisplayFramebufferScale.y - 23); if (r == 2 || r == 10) DOWN; if (r == 4 || r == 12) UP;
         if (r == 7) { expect(i->tool == (k == 5 ? TOOL_PULSE : TOOL_CIRCLE + k), "toolbar button chooses the tool"); expect(s->shape_count + s->pulse_count == k, "and adds nothing yet"); }
         if (r == 8) MOVE(-0.6 + 0.25 * k, 0.4 - 0.2 * k); if (r == 15) expect(s->shape_count + s->pulse_count == k + 1 && i->tool == TOOL_SELECT, "a click in the view places it"); }
     if (f == 282) { printf("       %d shapes, %d pulses\n", s->shape_count, s->pulse_count); expect(s->shape_count == 5 && s->pulse_count == 1, "toolbar tools add shapes"); expect(!i->status.error[0], "the new shapes are valid");
@@ -409,7 +409,7 @@ static void testInput11(Interface* i) {
     ImGuiIO* io = &ImGui::GetIO(); Scene* s = i->scene; static int frame, n; int f = ++frame; char error[256]; i->guides_enabled = false;
     static ImVec2 menu; Biconvex b = {}; const bool is_lens = s->shape_count && s->shapes[0].form == FORM_BICONVEX && sceneIsBiconvex(s, 0) && s->shapes[0].type == SHAPE_LENS; if (is_lens) b = sceneGetBiconvex(s, 0);
     if (f == 5) { i->is_editing = true; s->shape_count = s->curve_count = s->pulse_count = 0; }
-    if (f == 6) io->AddMousePosEvent(i->settings.viewport_x / io->DisplayFramebufferScale.x + 451, i->settings.viewport_y / io->DisplayFramebufferScale.y - 23); if (f == 8) DOWN; if (f == 10) UP; if (f == 13) expect(i->tool == TOOL_LENS, "its button");
+    if (f == 6) io->AddMousePosEvent(i->settings.viewport_x / io->DisplayFramebufferScale.x + 425, i->settings.viewport_y / io->DisplayFramebufferScale.y - 23); if (f == 8) DOWN; if (f == 10) UP; if (f == 13) expect(i->tool == TOOL_LENS, "its button");
     DRAGFROM(14, -0.5, 0.6, -0.2, -0.4) if (f == 27) { expect(is_lens && NEAR(b.height, 1.0) && NEAR(b.thickness, 0.3) && NEAR(b.center.x, -0.35) && b.rotation == 0, "a lens from corner to corner"); expect(i->status.is_valid && !i->status.error[0] && fabs(s->wave_speed / s->shapes[0].wave_speed - 1.5) < 1e-12, "it is simulated, with index 1.5"); n = i->history_count; }
     DRAGFROM(28, -0.35, 0.6, -0.3, 0.5) if (f == 40) expect(is_lens && NEAR(b.height, 0.8) && NEAR(b.thickness, 0.3) && NEAR(b.center.y, 0.1) && NEAR(b.center.x, -0.35), "its ends change the height");
     DRAGFROM(41, -0.2, 0.1, -0.15, 0.3) if (f == 53) expect(is_lens && NEAR(b.thickness, 0.4) && NEAR(b.height, 0.8), "its sides change the thickness");
@@ -443,7 +443,11 @@ static void testInput11(Interface* i) {
     CHORD(254, ImGuiKey_Z, false) if (f == 258) expect(LENSES(0.25, 1, 4, 1.5625), "undo gives each one what it had");
     if (f == 259) { sceneAddCircle(s, SHAPE_OBSTACLE, 1, {0.5, 0}, 0.2); } CHORD(260, ImGuiKey_A, false)
     TYPE8(265, 257, "0.7") if (f == 279) { expect(LENSES(0.7, 0.7, 4, 1.5625) && s->shapes[2].type == SHAPE_OBSTACLE && s->shapes[2].wave_speed == 0 && sceneValidate(s, error, sizeof(error)), "with an obstacle among them, that does not change"); n = i->history_count; }
-    TYPE8(280, 356, "5") if (f == 300) { expect(s->shapes[0].conductivity == 5.0 && s->shapes[1].conductivity == 5.0 && s->shapes[2].conductivity == 0.0 && i->history_count == n + 1 && i->simulation->has_conductors && i->status.is_valid, "the lenses conduct"); printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
+    TYPE8(280, 356, "5") if (f == 300) { expect(s->shapes[0].conductivity == 5.0 && s->shapes[1].conductivity == 5.0 && s->shapes[2].conductivity == 0.0 && i->history_count == n + 1 && i->simulation->has_conductors && i->status.is_valid, "the lenses conduct"); s->shape_count = s->curve_count = s->pulse_count = 0; i->selection = SELECTION_NONE; i->tool = TOOL_BATTERY; }
+    // a battery: its voltage, and without conductivity it is not one
+    DRAGFROM(303, -0.2, -0.05, 0.2, 0.05) if (f == 317) { expect(s->shape_count == 1 && fabs(s->shapes[0].electromotive_field - 2.5) < 0.05 && s->shapes[0].conductivity > 0 && i->simulation->has_batteries && i->status.is_valid, "the battery tool places one of voltage 1"); }
+    TYPE8(318, 422, "3") if (f == 334) { printf("       field %g\n", s->shapes[0].electromotive_field); expect(fabs(s->shapes[0].electromotive_field - 7.5) < 0.15, "its voltage can be written"); }
+    TYPE8(336, 300, "0") if (f == 352) { expect(s->shapes[0].conductivity == 0.0 && s->shapes[0].electromotive_field == 0.0 && i->status.is_valid && !i->simulation->has_batteries, "without conductivity it isn't a battery"); printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
 }
 // T12: repeaters with several rows
 static void testInput12(Interface* i) {
@@ -517,7 +521,7 @@ static void testInput14(Interface* i) {
     static ImVec2 menu; Grating g = {}; const bool is_grating = s->shape_count && s->shapes[0].form == FORM_GRATING && sceneValidate(s, error, sizeof(error)); if (is_grating) g = sceneGetGrating(s, 0);
     #define IS_GRATING(slits, width, distance, total, depth) (is_grating && g.slit_count == (slits) && NEAR(g.slit_width, width) && NEAR(g.spacing, distance) && NEAR(g.length, total) && fabs(g.thickness - (depth)) < 0.01 && fabs(g.rotation) < 1e-9 && NEAR(g.center.y, 0.0))
     if (f == 5) { i->is_editing = true; s->shape_count = s->curve_count = s->pulse_count = 0; }
-    if (f == 6) io->AddMousePosEvent(i->settings.viewport_x / io->DisplayFramebufferScale.x + 511, i->settings.viewport_y / io->DisplayFramebufferScale.y - 23); if (f == 8) DOWN; if (f == 10) UP; if (f == 13) expect(i->tool == TOOL_GRATING, "its button");
+    if (f == 6) io->AddMousePosEvent(i->settings.viewport_x / io->DisplayFramebufferScale.x + 478, i->settings.viewport_y / io->DisplayFramebufferScale.y - 23); if (f == 8) DOWN; if (f == 10) UP; if (f == 13) expect(i->tool == TOOL_GRATING, "its button");
     DRAGFROM(14, -0.5, -0.6, -0.5, 0.6) if (f == 26) { expect(IS_GRATING(3, 0.05, 0.15, 1.2, 0.04) && NEAR(g.center.x, -0.5) && i->selection == SELECTION_SHAPE, "a new grating, from end to end"); n = i->history_count; }
     DRAGFROM(27, -0.5, 0.6, -0.5, 0.8) if (f == 39) { expect(IS_GRATING(3, 0.05, 0.15, 1.6, 0.04), "its ends change the length"); expect(i->history_count == n + 1, "in one change"); }
     DRAGFROM(40, -0.5, -0.175, -0.5, -0.19) if (f == 52) expect(IS_GRATING(3, 0.08, 0.15, 1.6, 0.04), "the first slit changes the width of all");
@@ -707,7 +711,7 @@ static void testInput20(Interface* i) {
     #define BROWSER_IS_OPEN ImGui::IsPopupOpen("Open scene", ImGuiPopupFlags_AnyPopup)
     #define HIGHLIGHTED (i->highlighted_file < 0 ? "" : l->entries[i->highlighted_file].name)
     if (f == 5) i->is_editing = false; CHORD(6, ImGuiKey_O, false)
-    if (f == 12) { expect(BROWSER_IS_OPEN && l->count == 34 && !strcmp(HIGHLIGHTED, "obstacles"), "it opens at the current scene"); expect(!strcmp(l->entries[0].category, "basics") && i->preview->shape_count == i->scene->shape_count && l->entries[0].description[0], "with its preview"); }
+    if (f == 12) { expect(BROWSER_IS_OPEN && l->count == 37 && !strcmp(HIGHLIGHTED, "obstacles"), "it opens at the current scene"); expect(!strcmp(l->entries[0].category, "basics") && i->preview->shape_count == i->scene->shape_count && l->entries[0].description[0], "with its preview"); }
     TAP(14, ImGuiKey_DownArrow) if (f == 18) expect(!strcmp(HIGHLIGHTED, "parabola"), "the arrows choose another");
     TAP(19, ImGuiKey_UpArrow) TAP(23, ImGuiKey_UpArrow) if (f == 27) expect(!strcmp(HIGHLIGHTED, "heart") && i->preview->shapes[0].type == SHAPE_CONTAINER, "in both directions");
     if (f == 28) io->AddInputCharactersUTF8("SMITH pur"); if (f == 34) expect(!strcmp(HIGHLIGHTED, "smith_purcell") && i->preview->pulse_count == 1 && i->preview->pulses[0].is_charge, "it finds words of the name");

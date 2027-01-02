@@ -114,6 +114,9 @@ struct Shape {
     // Of a lens: inside of it there is a current of this by the electric field. 0 is an insulator. The unit is such that what is in the electric
     // displacement decays at a rate of conductivity / slope_ratio
     double conductivity;
+    // Of a lens that conducts, 0 in the others: a battery. Besides the electric field something else pushes its charges, as if there was this one too, so the current is
+    // conductivity * (E + electromotive_field). The direction is in degrees, from the one of the shape (see sceneShapeRotation), from the negative end to the positive one
+    double electromotive_field, electromotive_direction;
     Motion motion;
 };
 
@@ -175,6 +178,7 @@ const double MIN_COLLISION_CORE = 0.125;
 const double MAX_RELATIVISTIC_SPEED = 0.9999; // the first one of dynamic charges, with charges_are_relativistic
 const double MIN_FREE_MASS = 1e-6, MAX_FREE_MASS = 1e12;
 const double MAX_CONDUCTIVITY = 1e6;
+const double MAX_ELECTROMOTIVE_FIELD = 1e4;
 const int MAX_SLITS = 60;
 const int MAX_COPIES = 2500;        // of a repeater, with the places that its pattern leaves empty
 const int MAX_TOTAL_COPIES = 10000; // of all of them
@@ -312,6 +316,8 @@ double sceneFocalDistance(const Scene* scene, int shape_index);
 // How far a wave gets into a lens that conducts until it has 1 / e of its height, and how long its charges take to go to its surface. Infinite in insulators
 double sceneSkinDepth(const Scene* scene, int shape_index, double angular_frequency);
 double sceneRelaxationTime(const Scene* scene, int shape_index);
+double sceneShapeRotation(const Scene* scene, int shape_index); // in degrees, of any form
+Vector2 sceneElectromotiveField(const Scene* scene, int shape_index); // as the electric field
 double sceneLensDensity(const Scene* scene, int shape_index); // relative to the one outside: the square of its refractive index
 bool sceneIsEllipse(const Scene* scene, int shape_index); // a single curve, that is a whole ellipse
 void sceneTurnIntoCircle(Scene* scene, int shape_index); // only for whole ellipses, keeps the area

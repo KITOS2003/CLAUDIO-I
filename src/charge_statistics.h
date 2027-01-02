@@ -41,6 +41,7 @@ enum ChargeEnergy {
     ENERGY_ELECTRIC,
     ENERGY_MAGNETIC,
     ENERGY_HEAT, // what the lenses that conduct have taken since the energy is measured. It is the sum of what they take in each update, and not exact
+    ENERGY_BATTERIES, // the opposite of what they have given since then, the same way
     ENERGY_TOTAL,
     ENERGY_COUNT,
 };
@@ -56,6 +57,7 @@ struct ChargeStatistics {
     double velocity_range; // of the points, in both directions. It doesn't follow every small change
     double energies[ENERGY_COUNT], first_energies[ENERGY_COUNT];
     bool has_energies; // the first ones
+    double battery_power; // like heat_power
     double heat_power, heat_time; // of the last update with energies. The time is NaN if it was not the previous one
 
     // In each update, in circular arrays. NaN where there is nothing

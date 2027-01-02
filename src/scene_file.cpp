@@ -103,6 +103,9 @@ bool sceneFileLoad(Scene* scene, const char* path, MemoryArena* scratch, char* e
         } else if (strcmp(keyword, "wave_speed") == 0 || strcmp(keyword, "damping") == 0 || strcmp(keyword, "collision_core") == 0 || strcmp(keyword, "rotated") == 0 || strcmp(keyword, "speed") == 0 || strcmp(keyword, "slope") == 0 || strcmp(keyword, "conductivity") == 0) {
             first_number = 1;
             min_numbers = max_numbers = 1;
+        } else if (strcmp(keyword, "electromotive") == 0) {
+            first_number = 1;
+            min_numbers = max_numbers = 2;
         } else if (strcmp(keyword, "relativistic") == 0 || strcmp(keyword, "unscreened") == 0) {
             first_number = 1;
         } else if (strcmp(keyword, "repeat") == 0) {
@@ -201,6 +204,9 @@ bool sceneFileLoad(Scene* scene, const char* path, MemoryArena* scratch, char* e
         } else if (strcmp(keyword, "conductivity") == 0) {
             if (loaded->shape_count == 0 || loaded->shapes[loaded->shape_count - 1].type != SHAPE_LENS) snprintf(message, sizeof(message), "'conductivity' must come after a lens");
             else loaded->shapes[loaded->shape_count - 1].conductivity = numbers[0];
+        } else if (strcmp(keyword, "electromotive") == 0) {
+            if (loaded->shape_count == 0 || loaded->shapes[loaded->shape_count - 1].type != SHAPE_LENS) snprintf(message, sizeof(message), "'electromotive' must come after a lens");
+            else loaded->shapes[loaded->shape_count - 1].electromotive_field = numbers[0], loaded->shapes[loaded->shape_count - 1].electromotive_direction = numbers[1];
         } else if (strcmp(keyword, "rotated") == 0) {
             if (loaded->shape_count == 0) snprintf(message, sizeof(message), "'rotated' must come after a shape");
             else loaded->shapes[loaded->shape_count - 1].rotation = numbers[0];
@@ -458,6 +464,12 @@ bool sceneFileSave(const Scene* scene, const char* path, char* error, size_t err
             if (shape->conductivity != 0.0) {
                 fputs("    conductivity", file);
                 writeNumber(file, shape->conductivity);
+                fputc('\n', file);
+            }
+            if (shape->electromotive_field != 0.0) {
+                fputs("    electromotive", file);
+                writeNumber(file, shape->electromotive_field);
+                writeNumber(file, shape->electromotive_direction);
                 fputc('\n', file);
             }
         }

@@ -52,8 +52,10 @@ struct IrregularCell {
     Real diagonal;                   // sum of all fluxes that leave the cell
     Real damping;
     Real wall_coefficient;           // the part of diagonal that goes to walls with a fixed value
+    Real wall_target;                // the same as in ConductingRun, for wall_slope
     Real wall_rate, wall_slope;      // in a lens that conducts, how fast what those walls push decays, and what it was in the last step
     bool has_squares; // it also gets the forces of some ConductingSquare
+    Real battery_force; // constant acceleration, only next to the corners of a battery. See findConductors
     Real wall_push; // acceleration for each unit of time since wall_time, only next to a moving Dirichlet boundary
 };
 
@@ -157,11 +159,13 @@ struct AbsorbingLayer {
 struct ConductingRun {
     int first_face, face_count;
     Real rate;
+    Real target; // the slope that it goes to, 0 except in batteries: the one whose electric field is the opposite of the electromotive one
 };
 // To advance them some time. The slopes are multiplied by the first one before adding what comes from the waves and the charges, as if they were not in a
 // conductor, and by the second one after it. Together it is the exact exponential, with any conductivity
 struct ConductingRunStep {
     Real before, after;
+    Real added; // after multiplying by before, to go to the target
 };
 
 // A square between the centers of four cells that the surface of a conductor crosses. The charge there makes the electric displacement across it jump, and the slopes
@@ -178,6 +182,7 @@ struct ConductingSquare {
     uint8_t corner_sides[4]; // lower left, lower right, upper left and upper right, like all the corners
     double parts[4];         // of the sides of the square, that are in the first side: bottom, top, left and right
     double stiffness[2], rates[2];
+    double pushes[2][2];     // the electromotive field of each side, as its own two states: R acts on the states plus this
     double forces[4][3];     // B
     double weights[2], mixed[2], along[2]; // W0 = [weight, mixed; mixed, along] in its own two states
 };
@@ -186,7 +191,7 @@ struct SquareForces {
     Real values[4][3]; // B with c^2, the cell size and the mass of each one
 };
 struct SquareStep {
-    Real keeps[3][3], drives[3][4];
+    Real keeps[3][3], drives[3][4], added[3];
 };
 // For the steps, to go back from the slopes to the time of the wave, and any other one
 enum ConductorDuration { CONDUCTOR_STEP, CONDUCTOR_SHOWN, CONDUCTOR_OTHER, CONDUCTOR_DURATION_COUNT };
@@ -326,6 +331,8 @@ struct Simulation {
     int* row_first_conducting_run[2];
     uint8_t* conductor_cells; // of the domain: 0 if the center doesn't conduct, and for the rest different numbers in lenses that are not equal
     double conductor_rates[MAX_SHAPES + 1], conductivities[MAX_SHAPES + 1];
+    bool has_batteries;
+    Vector2 electromotive_fields[MAX_SHAPES + 1];
     ConductingSquare* squares;
     float *square_charges, *square_lengths; // see simulationUpdateSquareCharges. The lengths are the ones of the surface in them
     SquareForces* square_forces;
@@ -352,8 +359,8 @@ enum Quantity {
     QUANTITY_ELECTRIC_FIELD,    // how strong it is. The wave is the magnetic field out of the plane
     QUANTITY_POTENTIAL,         // electric, see potential.h. The functions of the simulation don't have it
     QUANTITY_CURRENT,           // how strong it is, for each unit of length across it: the one of the lenses that conduct and the one of the moving charges
-    QUANTITY_WORK,              // E * J, what the electric field gives to the currents for each unit of area and of time: the heat of the lenses that conduct, never negative, and the work on the
-                                // charges. Without the field that each charge carries with it, see OwnField, and without the force of ChargeCores
+    QUANTITY_WORK,              // E * J, what the electric field gives to the currents for each unit of area and of time: the heat of the lenses that conduct, the work on the charges, and the
+                                // opposite of what the batteries give, that is negative in them unless they are being charged. Without the field that each charge carries with it, see OwnField, and without the force of ChargeCores
     QUANTITY_CHARGE,            // for each unit of area: div D, whatever it comes from. Without what is in the surfaces of the conductors, that has no thickness, see simulationConductorSurfaceCharge
     QUANTITY_COUNT,
 };
@@ -455,6 +462,7 @@ double simulationCoreEnergy(const Simulation* simulation, ThreadPool* pool, int 
 void simulationFieldEnergy(const Simulation* simulation, ThreadPool* pool, int thread_count, double* electric, double* magnetic);
 // Energy per unit of time that the currents of the lenses that conduct turn into heat, at this moment
 double simulationHeatPower(const Simulation* simulation, ThreadPool* pool, int thread_count);
+double simulationBatteryPower(const Simulation* simulation, ThreadPool* pool, int thread_count); // what the batteries give to the currents, negative if they are being charged
 // Electric field of every vertex at this moment, with its x and y components together. It is 0 in what the solid covers
 void simulationElectricField(const Simulation* simulation, ThreadPool* pool, int thread_count, float* electric_field, int vertices_per_side);
 void simulationCurrent(const Simulation* simulation, ThreadPool* pool, int thread_count, float* current, int vertices_per_side); // the same for the current

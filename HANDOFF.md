@@ -1,4 +1,4 @@
-# Handoff, 2027-01-01
+# Handoff, 2027-01-02
 
 2D wave simulator (cut cells, leapfrog) with a Vulkan renderer, an ImGui
 interface, scene files and a scene editor. The rules of the code are in `bible`,
@@ -487,6 +487,24 @@ ms per step with 8 threads and closed edges. The time step is also a bit smaller
 | 2048 | a circle of radius 0.1 | 1.66 | 2.85 | 4.95 |
 | 2048 | a long bar that turns and a circle | 1.67 | 4.86 | 9.01 |
 | 2048 | eight bars | 1.97 | 7.53 | 14.43 |
+
+## Circuits (branch `circuits`, 2027-01-02)
+
+Agreed with the user. Steps: 1. batteries, 2. scenes (both done), 3. AC (`E0 cos wt`) and a smooth start as an option, 4. later, switches (a conductivity that changes in time) and a tool for the
+voltage and the current across a line.
+
+- A battery is a conductor with an electromotive field: `J = sigma (E + E0)` (`Shape.electromotive_field` and `electromotive_direction`, relative to the rotation of the shape; `electromotive` in the files). Plates with a fixed
+  potential were discarded: this way the voltage of the terminals isn't fixed, and there is an internal resistance. It is there at t = 0, suddenly
+- The field is what is stored. For rectangles with the direction along a side the panel has the voltage, `E0 L`, that can be written, and the internal resistance, `L / (sigma w)`. Resizing one changes its voltage
+- In the solver the slopes decay to a target and not to 0 (`ConductingRun.target`), and in the squares R acts on the states plus `pushes`. The loop without batteries is the same, bit by bit
+- `battery_force`: in squares with three media, or in the corners of a battery, the path of E around a corner had a part of a side missing or twice. E0 in that part was a small battery in short circuit in one cell, with up
+  to half of `sigma E0`, forever. A constant force takes it away: in a battery without a circuit the current goes from 9e-2 to some 1e-6 of `sigma E0`. What that force gives is in `simulationBatteryPower`
+- Heat is `J^2 / sigma`. The map of work is `E * J`: negative in a battery that gives energy. The statistics have "Batteries", the opposite of what they gave, so that the total is constant
+- Checked in `tests.cpp`: E = -E0 without a circuit, with any angle; a ring with a battery and a resistor: final current 60.00 (exact 60), the rise `1 - exp(-t R / L)` and the energy (1e-4). The work of each half in the
+  map is 1.5% away at 128 cells and 2.7% at 64, from the cells between both
+- In 2D wires can't cross, and a loop is a slice of a solenoid: the magnetic field inside is the current for each unit of depth
+- The random scenes of the stability test don't have batteries. They only add constants to a linear system, so they can't make it unstable
+- Scenes in `scenes/circuits`: `battery_and_resistor`, `capacitor` and `oscillator`. The magnetic field inside of the first one is 1.995, 1.896 and 1.897 at 128, 256 and 512 cells
 
 ## TODO
 

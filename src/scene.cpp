@@ -328,6 +328,10 @@ bool sceneValidate(const Scene* scene, char* error, size_t error_size) {
             snprintf(error, error_size, "the conductivity of shape %d must be between 0 and %g, and only lenses have one", i + 1, MAX_CONDUCTIVITY);
             return false;
         }
+        if (!(shape->electromotive_field >= 0.0 && shape->electromotive_field <= (shape->conductivity > 0.0 ? MAX_ELECTROMOTIVE_FIELD : 0.0) && isfinite(shape->electromotive_direction))) {
+            snprintf(error, error_size, "the electromotive field of shape %d must be between 0 and %g, and only lenses that conduct have one", i + 1, MAX_ELECTROMOTIVE_FIELD);
+            return false;
+        }
         Vector2 first_offset, last_offset; // corners of the box of all of them
         repeaterBounds(&shape->repeater, 0.0, &first_offset, &last_offset);
         if (shape->form == FORM_RECTANGLE) {
@@ -420,7 +424,7 @@ void sceneSetShapeType(Scene* scene, int shape_index, ShapeType type) {
     shape->type = type;
     shape->wave_speed = type == SHAPE_LENS ? scene->wave_speed / 1.5 : 0.0;
     shape->slope_ratio = type == SHAPE_LENS ? 1.0 : 0.0;
-    shape->conductivity = 0.0;
+    shape->conductivity = shape->electromotive_field = shape->electromotive_direction = 0.0;
 }
 
 void sceneAddCurve(Scene* scene, int boundary_condition, Curve curve) {
@@ -505,6 +509,23 @@ double sceneSkinDepth(const Scene* scene, int shape_index, double angular_freque
 double sceneRelaxationTime(const Scene* scene, int shape_index) {
     const Shape* shape = &scene->shapes[shape_index];
     return shape->conductivity > 0.0 ? shape->slope_ratio / shape->conductivity : INFINITY;
+}
+
+double sceneShapeRotation(const Scene* scene, int shape_index) {
+    const Shape* shape = &scene->shapes[shape_index];
+    if (shape->form == FORM_RECTANGLE) return sceneGetRectangle(scene, shape_index).rotation;
+    if (shape->form == FORM_MIRROR) return sceneGetMirror(scene, shape_index).rotation;
+    if (shape->form == FORM_BICONVEX) return sceneGetBiconvex(scene, shape_index).rotation;
+    if (shape->form == FORM_GRATING) return sceneGetGrating(scene, shape_index).rotation;
+    if (sceneIsEllipse(scene, shape_index)) return scene->curves[shape->first_curve].parameters[4];
+    return shape->rotation;
+}
+
+Vector2 sceneElectromotiveField(const Scene* scene, int shape_index) {
+    const Shape* shape = &scene->shapes[shape_index];
+    if (shape->electromotive_field == 0.0) return {};
+    const double angle = (sceneShapeRotation(scene, shape_index) + shape->electromotive_direction) * RADIANS_PER_DEGREE;
+    return {shape->electromotive_field * cos(angle), shape->electromotive_field * sin(angle)};
 }
 
 double sceneLensDensity(const Scene* scene, int shape_index) {
@@ -751,10 +772,7 @@ double beamFocusRadius(double radius, double focus_distance, double wave_number)
 void sceneFreeForm(Scene* scene, int shape_index) {
     Shape* shape = &scene->shapes[shape_index];
     if (shape->form == FORM_GRATING) return;
-    if (shape->form == FORM_RECTANGLE) shape->rotation = sceneGetRectangle(scene, shape_index).rotation;
-    else if (shape->form == FORM_MIRROR) shape->rotation = sceneGetMirror(scene, shape_index).rotation;
-    else if (shape->form == FORM_BICONVEX) shape->rotation = sceneGetBiconvex(scene, shape_index).rotation;
-    else if (sceneIsEllipse(scene, shape_index)) shape->rotation = scene->curves[shape->first_curve].parameters[4];
+    shape->rotation = sceneShapeRotation(scene, shape_index);
     const bool has_arcs = shape->form == FORM_BICONVEX;
     shape->form = FORM_FREE;
     // Arcs can't follow the points next to them. Two Bezier curves are almost the same
@@ -993,6 +1011,8 @@ void sceneCopyItems(Scene* copy, const Scene* scene, SceneItems items) {
         copy->shapes[copy->shape_count - 1].wave_speed = shape->wave_speed;
         copy->shapes[copy->shape_count - 1].slope_ratio = shape->slope_ratio;
         copy->shapes[copy->shape_count - 1].conductivity = shape->conductivity;
+        copy->shapes[copy->shape_count - 1].electromotive_field = shape->electromotive_field;
+        copy->shapes[copy->shape_count - 1].electromotive_direction = shape->electromotive_direction;
         copy->shapes[copy->shape_count - 1].motion = shape->motion;
         for (int j = 0; j < shape->curve_count; j++) {
             const Curve* curve = &scene->curves[shape->first_curve + j];
@@ -1049,6 +1069,8 @@ bool scenePasteItems(Scene* scene, const Scene* copy, Vector2 offset, SceneItems
         scene->shapes[scene->shape_count - 1].wave_speed = shape->wave_speed;
         scene->shapes[scene->shape_count - 1].slope_ratio = shape->slope_ratio;
         scene->shapes[scene->shape_count - 1].conductivity = shape->conductivity;
+        scene->shapes[scene->shape_count - 1].electromotive_field = shape->electromotive_field;
+        scene->shapes[scene->shape_count - 1].electromotive_direction = shape->electromotive_direction;
         scene->shapes[scene->shape_count - 1].motion = shape->motion;
         for (int j = 0; j < shape->curve_count; j++) {
             const Curve* curve = &copy->curves[shape->first_curve + j];

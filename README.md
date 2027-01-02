@@ -17,6 +17,7 @@ run into: obstacles, mirrors, lenses, gratings, cavities, crystals.
   or be pushed by the waves. **Disabled for now**, while the way to compute the waves changes
 - Lenses can also conduct electricity, with any conductivity: waves get into them as far as the skin depth, the charge of their surface appears by itself, and the energy
   that they take is measured as heat
+- Batteries, that are conductors with an electromotive field, to simulate circuits with resistors, capacitors and inductors
 - Electric charges that move and radiate, along a path or pushed by the fields with the Lorentz force, also their own. Up to
   10000 of them, for plasmas and beams, and with relativity if the scene asks for it. Their collisions can be as hard as the ones of smaller charges
 - Lenses with their own permittivity and permeability, pulses, laser-like beams, and shapes repeated in patterns

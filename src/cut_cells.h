@@ -43,12 +43,14 @@ struct SegmentStiffness {
 struct SegmentMedia {
     float lower_part;      // of the fluid, that is of the first medium. 1 if there is only one, and negative if they change more than once
     float conductivity;    // mean in the fluid
+    float push;            // the same for conductivity * push
     uint8_t lower, upper;  // the first and the last one, in CutCells.media
 };
 
 // The one outside of the lenses is the first one. Lenses that are equal are the same
 struct Medium {
     double density, stiffness, conductivity;
+    Vector2 push; // the electromotive field, turned like the slopes: E is the slope turned 90 degrees clockwise
 };
 
 // Geometry of the fluid inside of every cell. Arrays have one extra cell in

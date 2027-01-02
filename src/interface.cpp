@@ -190,6 +190,7 @@ static ImU32 paletteColor(int palette, float position) {
 }
 
 static const ImU32 LENS_COLOR = IM_COL32(0, 150, 136, 255);
+static const double NEW_BATTERY_CONDUCTIVITY = 100.0;
 static const ImU32 CONDUCTOR_COLOR = IM_COL32(190, 105, 30, 255); // of the lenses that conduct
 
 static ImU32 lensColor(const Shape* shape, uint32_t alpha = 255) {
@@ -406,6 +407,38 @@ static void drawLenses(ImDrawList* draw_list, MemoryArena* scratch, const Interf
                     } else if (pass == 0) fillPath(draw_list, scratch, lensColor(shape, 45));
                     else draw_list->PathStroke(lensColor(shape), 2.0f, ImDrawFlags_Closed);
                     is_visible = true;
+                }
+            }
+            // The signs of the ends of a battery
+            if (shape->electromotive_field > 0.0) {
+                const double angle = (sceneShapeRotation(scene, i) + shape->electromotive_direction) * M_PI / 180.0;
+                const Vector2 center = sceneShapeCenter(scene, i), direction = {cos(angle), sin(angle)};
+                double lowest = 0.0, highest = 0.0;
+                for (int j = 0; j < shape->curve_count * 16; j++) {
+                    const Curve* curve = &scene->curves[shape->first_curve + j / 16];
+                    const Vector2 point = curveEvaluate(curve, curve->t_start + (curve->t_end - curve->t_start) * (j % 16) / 16.0);
+                    const double distance = (point.x - center.x) * direction.x + (point.y - center.y) * direction.y;
+                    lowest = fmin(lowest, distance), highest = fmax(highest, distance);
+                }
+                ImVec2 ends[2];
+                bool is_visible = true;
+                for (int j = 0; j < 2; j++) {
+                    const double distance = j ? highest : lowest;
+                    const Vector2 point = placementPoint(&placement, {center.x + offset.x + distance * direction.x, center.y + offset.y + distance * direction.y});
+                    float clip[4];
+                    for (int l = 0; l < 4; l++) clip[l] = view_projection->elements[0][l] * (float)point.x + view_projection->elements[1][l] * (float)point.y + view_projection->elements[3][l];
+                    is_visible = is_visible && clip[3] > 0.01f;
+                    ends[j] = ImVec2(view_position.x + (0.5f + 0.5f * clip[0] / clip[3]) * view_size.x, view_position.y + (0.5f + 0.5f * clip[1] / clip[3]) * view_size.y);
+                }
+                const float x = ends[1].x - ends[0].x, y = ends[1].y - ends[0].y, length = hypotf(x, y);
+                if (is_visible && length > 24.0f) {
+                    const float inset = fminf(12.0f, 0.25f * length) / length, size = 5.0f;
+                    for (int j = 0; j < 2; j++) {
+                        const ImVec2 place = ImVec2(ends[j].x + (j ? -inset : inset) * x, ends[j].y + (j ? -inset : inset) * y);
+                        const ImU32 color = j ? IM_COL32(200, 25, 30, 255) : IM_COL32(20, 75, 200, 255);
+                        draw_list->AddRectFilled(ImVec2(place.x - size, place.y - 1.5f), ImVec2(place.x + size, place.y + 1.5f), color);
+                        if (j) draw_list->AddRectFilled(ImVec2(place.x - 1.5f, place.y - size), ImVec2(place.x + 1.5f, place.y + size), color);
+                    }
                 }
             }
         }
@@ -1026,6 +1059,41 @@ static void lensSliders(Scene* scene, uint64_t shapes) {
             ImGui::SetItemTooltip("How far the waves of the source of the scene get into it until they are 2.7 times weaker. If it is less than\na cell, what they lose at the surface is not exact");
         }
     }
+    // Batteries
+    bool changes_field = false, changes_direction = false;
+    double field = 0.0, direction = 0.0;
+    if (lowest[3] > 0.0 && last_lens >= 0) {
+        double low_field = INFINITY, high_field = 0.0;
+        bool is_common_direction = true;
+        direction = scene->shapes[last_lens].electromotive_direction;
+        for (int i = 0; i < scene->shape_count; i++) {
+            const Shape* shape = &scene->shapes[i];
+            if (!(shapes >> i & 1) || shape->type != SHAPE_LENS) continue;
+            low_field = fmin(low_field, shape->electromotive_field);
+            high_field = fmax(high_field, shape->electromotive_field);
+            is_common_direction = is_common_direction && shape->electromotive_direction == direction;
+        }
+        const bool is_common_field = high_field - low_field <= 1e-12 * high_field;
+        field = is_common_field ? low_field : 0.5 * (low_field + high_field) * (1.0 + 1e-9);
+        changes_field = numberSlider("Electromotive field", &field, 0.0, 100.0, 0.0, MAX_ELECTROMOTIVE_FIELD, is_common_field ? "%.4g" : "different", ImGuiSliderFlags_Logarithmic, 0.0);
+        ImGui::SetItemTooltip("With it the conductor is a battery: something that is not the electric field pushes its charges towards\nthe positive end, as strong as this field would. With 0 it is not a battery");
+        if (high_field > 0.0) {
+            changes_direction = numberSlider("Battery direction", &direction, -180.0, 180.0, -360.0, 360.0, is_common_direction ? "%.4g deg" : "different", 0, 0.0);
+            ImGui::SetItemTooltip("Where its positive end is, with respect to the shape. It turns with it");
+            const Shape* shape = &scene->shapes[last_lens];
+            const double quarter = remainder(direction, 90.0);
+            if (!(shapes & (shapes - 1)) && shape->form == FORM_RECTANGLE && fabs(quarter) < 1e-6) {
+                const Rectangle rectangle = sceneGetRectangle(scene, last_lens);
+                const bool is_along = fabs(remainder(direction, 180.0)) < 1e-6;
+                const double length = is_along ? rectangle.width : rectangle.height, width = is_along ? rectangle.height : rectangle.width;
+                double voltage = field * length;
+                if (numberSlider("Voltage", &voltage, 0.0, 10.0, 0.0, MAX_ELECTROMOTIVE_FIELD * length, "%.4g", ImGuiSliderFlags_Logarithmic)) field = fmin(voltage / length, MAX_ELECTROMOTIVE_FIELD), changes_field = true;
+                ImGui::SetItemTooltip("Between its ends with nothing connected: the electromotive field by the length. A longer battery with the same field has more");
+                ImGui::TextDisabled("Internal resistance of %.3g", length / (shape->conductivity * width));
+                ImGui::SetItemTooltip("For each unit of depth: length / (conductivity * width)");
+            }
+        }
+    }
     // They use the current index of each lens, changing it later only changes the permittivity of the dielectric ones
     const bool is_only_magnetic = ImGui::Button("Magnetic");
     ImGui::SetItemTooltip("Permittivity of 1: only the permeability is different, the square of the index");
@@ -1045,6 +1113,9 @@ static void lensSliders(Scene* scene, uint64_t shapes) {
         if (was_dielectric) setDielectric(scene, shape);
         if (changes_slope) shape->slope_ratio = values[2];
         if (changes_conductivity) shape->conductivity = values[3];
+        if (changes_field) shape->electromotive_field = field;
+        if (changes_direction) shape->electromotive_direction = direction;
+        if (shape->conductivity == 0.0 || shape->electromotive_field == 0.0) shape->electromotive_field = shape->electromotive_direction = 0.0;
         if (is_only_magnetic) shape->slope_ratio = 1.0;
         if (is_dielectric) setDielectric(scene, shape);
         if (is_matched) shape->slope_ratio = fmin(fmax(index, 0.01), 100.0);
@@ -1501,7 +1572,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         ImGui::RadioButton("3D", &view_mode, VIEW_MODE_3D);
         settings->view_mode = (ViewMode)view_mode;
         ImGui::Combo("Show", &wanted_quantity, QUANTITY_NAMES, ARRAY_COUNT(QUANTITY_NAMES));
-        ImGui::SetItemTooltip("The magnetic field is out of the plane, and the electric one in it. The amplitude and the average energy\nshow beams, foci and interference without the oscillation. They start when they are chosen.\nThe current is the one of conductors and of moving charges. Work and heat is E * J, what the electric field gives to it: the heat of conductors, and the work on moving charges.\nIt is negative where a charge gives energy to the field. The field that each charge carries with it doesn't count.\nThe charge is for each unit of area, and in 2D the surfaces of conductors have theirs in a band, for each unit of length");
+        ImGui::SetItemTooltip("The magnetic field is out of the plane, and the electric one in it. The amplitude and the average energy\nshow beams, foci and interference without the oscillation. They start when they are chosen.\nThe current is the one of conductors and of moving charges. Work and heat is E * J, what the electric field gives to it: the heat of conductors, and the work on moving charges.\nIt is negative where a charge or a battery gives energy to the field. The field that each charge carries with it doesn't count.\nThe charge is for each unit of area, and in 2D the surfaces of conductors have theirs in a band, for each unit of length");
         if (settings->view_mode == VIEW_MODE_2D) {
             if (ImGui::Checkbox("Energy flow arrows", &interface->flow_arrows_enabled)) interface->field_arrows_enabled = interface->current_arrows_enabled = false;
             ImGui::SetItemTooltip("Where the energy goes, on average, over what is shown.\nTheir length grows like the amplitude of the waves that carry it");
@@ -2258,10 +2329,10 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f, 9.0f));
         ImGui::Begin("Toolbar", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus);
         ImGui::PopStyleVar();
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4.0f, 5.0f)); // everything fits in the initial window
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4.0f, 7.0f));
-        const int button_count = 12;
-        const char* const labels[button_count] = {"Select", "Draw", "+ Circle", "+ Ellipse", "+ Rectangle", "+ Blob", "+ Mirror", "+ Lens", "+ Grating", "+ Pulse", "+ Beam", "+ Charge"};
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(3.0f, 5.0f)); // everything fits in the initial window
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(2.0f, 7.0f));
+        const int button_count = 13;
+        const char* const labels[button_count] = {"Select", "Draw", "+ Circle", "+ Ellipse", "+ Rectangle", "+ Blob", "+ Mirror", "+ Lens", "+ Grating", "+ Battery", "+ Pulse", "+ Beam", "+ Charge"};
         const char* const tooltips[button_count] = {
             "Select, move and reshape.\nDrag from an empty place to select an area", "Draw a contour point by point.\nClick the first point or press Enter to close it",
             "Circle.\nClick to place it, or drag from its center to choose its radius",
@@ -2270,6 +2341,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             "Parabolic mirror.\nClick to place it, or drag towards where it opens",
             "Lens, where light has other speed.\nClick to place it, or drag from corner to corner. Any other shape can be turned into a lens",
             "Diffraction grating, a wall with slits. The panel changes how many: one, two...\nClick to place it, or drag from end to end",
+            "Battery, a conductor that pushes the charges towards its positive end.\nClick to place it, or drag from corner to corner. Close the circuit with other lenses that conduct",
             "Pulse in the initial state.\nClick to place it, or drag to choose its radius",
             "Beam of waves, like a laser.\nClick to place it, or drag towards where it goes",
             "Electric charge, that makes waves when it moves.\nClick to place it, or drag towards where it goes",
@@ -3296,6 +3368,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 Vector2 center = start;
                 Vector2 half_size = {0.25, tool == TOOL_BLOB ? 0.25 : 0.15};
                 if (tool == TOOL_LENS) half_size = {0.15, 0.5};
+                if (tool == TOOL_BATTERY) half_size = {0.15, 0.06};
                 if (has_size) {
                     if (io->KeyShift) {
                         double side = fmax(fabs(offset.x), fabs(offset.y));
@@ -3309,6 +3382,14 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                     sceneAddEllipse(scene, SHAPE_OBSTACLE, new_condition, center, half_size.x, half_size.y, 0.0);
                 } else if (tool == TOOL_RECTANGLE) {
                     sceneAddRectangle(scene, SHAPE_OBSTACLE, new_condition, {center, 2.0 * half_size.x, 2.0 * half_size.y, 0.0});
+                } else if (tool == TOOL_BATTERY) {
+                    // Its ends are in the short sides, and its voltage is 1
+                    sceneAddRectangle(scene, SHAPE_LENS, new_condition, {center, 2.0 * half_size.x, 2.0 * half_size.y, 0.0});
+                    Shape* shape = &scene->shapes[scene->shape_count - 1];
+                    shape->wave_speed = scene->wave_speed;
+                    shape->conductivity = NEW_BATTERY_CONDUCTIVITY;
+                    shape->electromotive_field = fmin(0.5 / fmax(half_size.x, half_size.y), MAX_ELECTROMOTIVE_FIELD);
+                    shape->electromotive_direction = half_size.y > half_size.x ? 90.0 : 0.0;
                 } else if (tool == TOOL_LENS) {
                     // The axis goes along the short side
                     const bool is_wide = half_size.x > half_size.y;
@@ -4083,21 +4164,21 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
 
             interface->energies_are_shown = ImGui::CollapsingHeader("Energy", ImGuiTreeNodeFlags_DefaultOpen);
             if (interface->energies_are_shown) {
-                static const char* const ENERGY_NAMES[ENERGY_COUNT] = {"Kinetic", "Electric", "Magnetic", "Heat", "Total"};
-                const ImU32 colors[ENERGY_COUNT] = {PROBE_COLORS[0], PROBE_COLORS[3], PROBE_COLORS[2], PROBE_COLORS[1], white};
+                static const char* const ENERGY_NAMES[ENERGY_COUNT] = {"Kinetic", "Electric", "Magnetic", "Heat", "Batteries", "Total"};
+                const ImU32 colors[ENERGY_COUNT] = {PROBE_COLORS[0], PROBE_COLORS[3], PROBE_COLORS[2], PROBE_COLORS[1], IM_COL32(235, 90, 80, 255), white};
                 PlotLine lines[ENERGY_COUNT];
                 int line_count = 0;
                 for (int i = 0; i < ENERGY_COUNT; i++) {
-                    if (i == ENERGY_HEAT && !interface->simulation->has_conductors) continue;
+                    if ((i == ENERGY_HEAT && !interface->simulation->has_conductors) || (i == ENERGY_BATTERIES && !interface->simulation->has_batteries)) continue;
                     float* changes = values + i * MAX_STATISTICS_SAMPLES;
                     for (int j = 0; j < sample_count; j++) changes[j] = statistics->energy_samples[i][(first_sample + j) % MAX_STATISTICS_SAMPLES];
                     lines[line_count++] = {times + first, changes + first, sample_count - first, colors[i], false, ENERGY_NAMES[i]};
                 }
                 drawPlot("time", "energy change", lines, line_count, first_time, first_time + interface->shown_statistics_time, true);
-                ImGui::SetItemTooltip("How much each one has changed since it is measured. All the charges count, and everything that there is in the fields.\nThe total only changes with waves or charges that enter or leave, damping and other sources");
+                ImGui::SetItemTooltip("How much each one has changed since it is measured. All the charges count, and everything that there is in the fields.\nThe total only changes with waves or charges that enter or leave, damping and other sources. What the batteries give is subtracted from it");
                 int shown_count = 0;
                 for (int i = 0; i < ENERGY_COUNT && statistics->has_energies; i++) {
-                    if (i == ENERGY_HEAT && !interface->simulation->has_conductors) continue;
+                    if ((i == ENERGY_HEAT && !interface->simulation->has_conductors) || (i == ENERGY_BATTERIES && !interface->simulation->has_batteries)) continue;
                     if (shown_count++ % 2) ImGui::SameLine(190.0f);
                     ImGui::TextColored(ImColor(colors[i]), "%s %.4g", ENERGY_NAMES[i], statistics->energies[i]);
                 }

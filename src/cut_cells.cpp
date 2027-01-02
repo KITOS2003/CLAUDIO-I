@@ -369,7 +369,7 @@ static void traceTask(ThreadPool* pool, int thread_index, int, void* data) {
                     const bool is_wrapped = i == 0 || i == n;
                     const double starts[2] = {is_wrapped ? n - 0.5 : i - 0.5, 0.0}, ends[2] = {is_wrapped ? (double)n : i + 0.5, 0.5};
                     SegmentMedia segment = {};
-                    double fluid_length = 0.0, lower_length = 0.0, conductivity = 0.0;
+                    double fluid_length = 0.0, lower_length = 0.0, conductivity = 0.0, push = 0.0;
                     int media_count = 0;
                     for (int part = 0; part < (is_wrapped ? 2 : 1); part++) {
                         if (is_wrapped) first_change = 0;
@@ -383,13 +383,16 @@ static void traceTask(ThreadPool* pool, int thread_index, int, void* data) {
                             if (media_count == 0 || segment.upper != material->medium) media_count++;
                             segment.upper = (uint8_t)material->medium;
                             if (media_count == 1) lower_length += length;
-                            conductivity += cells->media[material->medium].conductivity * length;
+                            const Medium* medium = &cells->media[material->medium];
+                            conductivity += medium->conductivity * length;
+                            push += medium->conductivity * (moving_axis == 0 ? medium->push.x : medium->push.y) * length;
                             fluid_length += length;
                         }
                         if (is_wrapped) first_change = 0;
                     }
                     segment.lower_part = media_count > 2 ? -1.0f : media_count < 2 ? 1.0f : (float)(lower_length / fluid_length);
                     segment.conductivity = fluid_length > 0.0 ? (float)(conductivity / fluid_length) : 0.0f;
+                    segment.push = fluid_length > 0.0 ? (float)(push / fluid_length) : 0.0f;
                     cells->segment_media[moving_axis][line_start + i * moving_stride] = segment;
                 }
 
@@ -729,13 +732,14 @@ bool cutCellsCompute(CutCells* cells, MemoryArena* arena, ThreadPool* pool, int 
         }
     }
 
-    cells->media[0] = {1.0, 1.0, 0.0};
+    cells->media[0] = {1.0, 1.0, 0.0, {}};
     int media[MAX_SHAPES] = {}, medium_count = 1; // of each shape
     for (int i = 0; i < scene->shape_count; i++) {
         if (scene->shapes[i].type != SHAPE_LENS) continue;
         const double stiffness = 1.0 / scene->shapes[i].slope_ratio, density = stiffness * sceneLensDensity(scene, i), conductivity = scene->shapes[i].conductivity;
-        while (media[i] < medium_count && (cells->media[media[i]].density != density || cells->media[media[i]].stiffness != stiffness || cells->media[media[i]].conductivity != conductivity)) media[i]++;
-        if (media[i] == medium_count) cells->media[medium_count++] = {density, stiffness, conductivity};
+        const Vector2 electromotive = sceneElectromotiveField(scene, i), push = {-electromotive.y, electromotive.x};
+        while (media[i] < medium_count && (cells->media[media[i]].density != density || cells->media[media[i]].stiffness != stiffness || cells->media[media[i]].conductivity != conductivity || cells->media[media[i]].push.x != push.x || cells->media[media[i]].push.y != push.y)) media[i]++;
+        if (media[i] == medium_count) cells->media[medium_count++] = {density, stiffness, conductivity, push};
     }
 
     // Flatten the curves. First the shapes that don't move
