@@ -9,7 +9,7 @@
 # FIELD_LINES=1 and EQUIPOTENTIALS=1 show the electric field lines and the equipotential ones.
 # STATISTICS=1 shows the statistics of the charges, FRAMES and PACE as above give them a history.
 # WINDOW_HEIGHT=1300 with SCREEN_HEIGHT=1400 makes a taller window.
-# LENSES=1 draws only the outlines of the lenses and conductors, and 2 nothing of them.
+# LENSES=1 draws only the fill of the lenses and conductors, 2 only their outlines, and 3 nothing of them.
 # ARROWS=1 shows the arrows of the energy flow, 2 the ones of the electric field, and 3 the ones of the current. DRAG=i,x,y drags shape i that far from its place.
 # Usage: [SELECT=1] [REFERENCES=0,2] [MENU=640,400] tools/screenshot.sh NAME [options of the program]
 set -euo pipefail

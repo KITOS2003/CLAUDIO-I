@@ -104,7 +104,7 @@ const float DEFAULT_AMPLITUDE_RANGE = 0.6f, DEFAULT_HEIGHT_SCALE = 0.12f, DEFAUL
 const float DEFAULT_PROBE_TIME = 2.0f, DEFAULT_STATISTICS_TIME = 10.0f, DEFAULT_SPECTRUM_TIME = 5.0f;
 
 // How lenses and conductors are drawn over the waves
-enum LensDisplay { LENSES_FILLED, LENSES_OUTLINED, LENSES_HIDDEN };
+enum LensDisplay { LENSES_FILLED_AND_OUTLINED, LENSES_FILLED, LENSES_OUTLINED, LENSES_HIDDEN };
 
 // Of the automatic range. The charge has the rounding of the sums of the slopes, up to 1e-3
 static inline float lowestRange(Quantity quantity) { return quantity == QUANTITY_CHARGE ? 0.05f : 1e-4f; }
