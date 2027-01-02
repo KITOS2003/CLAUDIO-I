@@ -5282,6 +5282,7 @@ struct WriteQuantityTask {
     float solid_value;
     float max_values[MAX_THREADS];
     float* vectors; // the electric field or the current. If it isn't null only this is written
+    bool is_displacement; // instead of the electric field
     bool is_heat, is_added; // the parts of QUANTITY_WORK: the heat or the work on the charges, that can be added to what averages has
 };
 
@@ -5478,7 +5479,7 @@ static void writeQuantityTask(ThreadPool*, int thread_index, int thread_count, v
             const Real* wave = simulationWave(simulation) + first_cell;
             const uint8_t* has_fluid = simulation->has_fluid + first_cell;
             const uint8_t* center_is_solid = simulation->center_is_solid + first_cell;
-            const bool is_work_on_charges = task->quantity == QUANTITY_WORK && !task->is_heat, is_current = task->quantity == QUANTITY_CURRENT;
+            const bool is_work_on_charges = task->quantity == QUANTITY_WORK && !task->is_heat, is_current = task->quantity == QUANTITY_CURRENT, is_charge = task->quantity == QUANTITY_CHARGE;
             const bool is_electric = task->quantity == QUANTITY_ELECTRIC_FIELD || is_current || is_work_on_charges;
             const bool is_energy = task->quantity == QUANTITY_ENERGY || task->quantity == QUANTITY_AVERAGE_ENERGY || task->is_heat;
             if (is_energy || is_electric) {
@@ -5493,7 +5494,7 @@ static void writeQuantityTask(ThreadPool*, int thread_index, int thread_count, v
                 for (int j = simulation->row_first_run[grid_row]; j < simulation->row_end_run[grid_row]; j++) {
                     const RegularRun* run = &simulation->regular_runs[j];
                     const int first = run->first_cell - first_cell;
-                    const float density = (float)mass[first], magnetic_part = task->is_heat ? 0.0f : 1.0f, coefficient = 0.5f * (float)run->coefficient, field_coefficient = field_factor * density * (float)run->coefficient;
+                    const float density = (float)mass[first], magnetic_part = task->is_heat ? 0.0f : 1.0f, coefficient = 0.5f * (float)run->coefficient, field_coefficient = field_factor * (task->is_displacement ? (float)simulation->regular_coefficient : density * (float)run->coefficient);
                     const int last = first + run->cell_count - 1;
                     for (int i = first; i <= last; i++) {
                         const float velocity = (float)v[i];
@@ -5545,6 +5546,57 @@ static void writeQuantityTask(ThreadPool*, int thread_index, int thread_count, v
                     values[i] = hypotf(horizontal[i], vertical[i]);
                 }
             }
+            if (task->is_displacement) {
+                // The ones of the runs have it already
+                for (int j = simulation->row_first_irregular[grid_row]; j < simulation->row_end_irregular[grid_row]; j++) {
+                    const IrregularCell* irregular = &simulation->irregular_cells[j];
+                    const int i = irregular->cell - first_cell;
+                    if (i < 1 || i > n) continue;
+                    const int conductor = simulation->has_conductors ? simulation->conductor_cells[(size_t)(domain_row - 1) * n + i - 1] : 0;
+                    const Real* fluxes = irregular->neighbor_coefficients;
+                    const double highest = fmax(fmax(fluxes[0], fluxes[1]), fmax(fluxes[2], fluxes[3]));
+                    const double stiffness = conductor ? simulation->conductor_rates[conductor] / simulation->conductivities[conductor] : highest > 0.0 ? simulation->mass[irregular->cell] * highest / simulation->regular_coefficient : 1.0;
+                    horizontal[i] /= (float)stiffness;
+                    vertical[i] /= (float)stiffness;
+                }
+            }
+            if (is_charge) {
+                // Around each corner of the grid, and each cell has the mean of its four. The ones with a surface or a solid have none, NaN
+                moveShownSlopes(&slopes, simulation, grid_row);
+                const float charge_factor = (float)(sqrt(simulation->regular_coefficient) / simulation->cell_size);
+                for (int side = 0; side < 2; side++) {
+                    float* corners = side ? vertical : horizontal;
+                    const int upper_row = domain_row + side == n + 1 && simulation->is_periodic[1] ? 1 : domain_row + side, lower_row = upper_row == 1 && simulation->is_periodic[1] ? n : upper_row - 1;
+                    const float *left_below = side ? slopes.left : slopes.left_below, *left = side ? slopes.left_above : slopes.left, *bottom = side ? slopes.top : slopes.bottom;
+                    for (int i = 1; i <= n + 1; i++) {
+                        const int right_column = i == n + 1 && simulation->is_periodic[0] ? 1 : i, left_column = right_column == 1 && simulation->is_periodic[0] ? n : right_column - 1;
+                        corners[i] = NAN;
+                        if (lower_row < 1 || upper_row > n || left_column < 1 || right_column > n) continue;
+                        const int cells[4] = {simulationCell(simulation, left_column - 1, lower_row - 1), simulationCell(simulation, right_column - 1, lower_row - 1), simulationCell(simulation, left_column - 1, upper_row - 1), simulationCell(simulation, right_column - 1, upper_row - 1)};
+                        bool is_inside = true;
+                        for (int cell : cells) is_inside = is_inside && simulation->has_fluid[cell] && !simulation->center_is_solid[cell];
+                        if (is_inside && simulation->has_conductors) {
+                            const uint8_t *lower = simulation->conductor_cells + (size_t)(lower_row - 1) * n - 1, *upper = simulation->conductor_cells + (size_t)(upper_row - 1) * n - 1;
+                            is_inside = lower[left_column] == lower[right_column] && lower[left_column] == upper[left_column] && lower[left_column] == upper[right_column];
+                        }
+                        if (is_inside) corners[i] = charge_factor * ((left_below[i] - left[i]) + (bottom[i] - bottom[i - 1]));
+                    }
+                    for (int j = simulation->has_conductors ? simulation->row_first_square[upper_row + simulation->first_row] : 0; simulation->has_conductors && j < simulation->row_first_square[upper_row + simulation->first_row + 1]; j++) {
+                        const int column = simulation->squares[j].column - first_column;
+                        corners[column] = NAN;
+                        if (column == 1) corners[n + 1] = NAN;
+                    }
+                }
+                for (int i = 1; i <= n; i++) {
+                    const float cell_corners[4] = {horizontal[i], horizontal[i + 1], vertical[i], vertical[i + 1]};
+                    float sum = 0.0f;
+                    int count = 0;
+                    for (float corner : cell_corners) {
+                        if (!isnan(corner)) sum += corner, count++;
+                    }
+                    values[i] = count > 0 ? sum / (float)count : 0.0f;
+                }
+            }
             if (is_current) {
                 const uint8_t* conductors = simulation->has_conductors ? simulation->conductor_cells + (size_t)(domain_row - 1) * n - 1 : nullptr;
                 for (int i = 1; i <= n; i++) {
@@ -5584,7 +5636,7 @@ static void writeQuantityTask(ThreadPool*, int thread_index, int thread_count, v
             for (int column = 0, i = 1; column < vertices_per_side; column++) {
                 for (int j = 0; j < cells_per_vertex; j++, i++) {
                     if (!has_fluid[i] || center_is_solid[i]) continue;
-                    sums[column] += is_energy || is_electric ? values[i] : (float)(wave[i] * wave[i]);
+                    sums[column] += is_energy || is_electric || is_charge ? values[i] : (float)(wave[i] * wave[i]);
                     counts[column]++;
                     if (field) field[2 * column] += horizontal[i], field[2 * column + 1] += vertical[i];
                 }
@@ -5602,7 +5654,7 @@ static void writeQuantityTask(ThreadPool*, int thread_index, int thread_count, v
             const bool is_solid = 2 * counts[column] < cells_per_vertex * cells_per_vertex;
             float value = is_solid ? 0.0f : sums[column] / (float)counts[column];
             if (task->is_added && !is_solid) value += averages[column];
-            if (task->quantity == QUANTITY_ENERGY || task->quantity == QUANTITY_ELECTRIC_FIELD || task->quantity == QUANTITY_CURRENT || task->quantity == QUANTITY_WORK) {
+            if (task->quantity == QUANTITY_ENERGY || task->quantity == QUANTITY_ELECTRIC_FIELD || task->quantity == QUANTITY_CURRENT || task->quantity == QUANTITY_WORK || task->quantity == QUANTITY_CHARGE) {
                 averages[column] = value;
             } else {
                 if (task->average_weight < 1.0f) value = averages[column] + task->average_weight * (value - averages[column]);
@@ -5621,7 +5673,7 @@ float simulationWriteQuantity(const Simulation* simulation, ThreadPool* pool, in
     if (thread_count > simulation->max_thread_count) thread_count = simulation->max_thread_count;
     if (quantity == QUANTITY_WORK || quantity == QUANTITY_CURRENT) computeChargeMoments(simulation, simulation->time, WORK_MOMENTS);
     if (quantity == QUANTITY_WORK) computeOwnFields(simulation);
-    WriteQuantityTask task = {simulation, quantity, averages, average_weight, vertices, vertices_per_side, solid_value, {}, nullptr, quantity == QUANTITY_WORK && simulation->has_conductors, false};
+    WriteQuantityTask task = {simulation, quantity, averages, average_weight, vertices, vertices_per_side, solid_value, {}, nullptr, false, quantity == QUANTITY_WORK && simulation->has_conductors, false};
     threadPoolRun(pool, thread_count, writeQuantityTask, &task);
     if (task.is_heat && simulation->charge_count > 0) {
         task.is_heat = false;
@@ -5635,15 +5687,61 @@ float simulationWriteQuantity(const Simulation* simulation, ThreadPool* pool, in
 
 void simulationElectricField(const Simulation* simulation, ThreadPool* pool, int thread_count, float* electric_field, int vertices_per_side) {
     if (thread_count > simulation->max_thread_count) thread_count = simulation->max_thread_count;
-    WriteQuantityTask task = {simulation, QUANTITY_ELECTRIC_FIELD, nullptr, 1.0f, nullptr, vertices_per_side, 0.0f, {}, electric_field, false, false};
+    WriteQuantityTask task = {simulation, QUANTITY_ELECTRIC_FIELD, nullptr, 1.0f, nullptr, vertices_per_side, 0.0f, {}, electric_field, false, false, false};
     threadPoolRun(pool, thread_count, writeQuantityTask, &task);
 }
 
 void simulationCurrent(const Simulation* simulation, ThreadPool* pool, int thread_count, float* current, int vertices_per_side) {
     if (thread_count > simulation->max_thread_count) thread_count = simulation->max_thread_count;
     computeChargeMoments(simulation, simulation->time, WORK_MOMENTS);
-    WriteQuantityTask task = {simulation, QUANTITY_CURRENT, nullptr, 1.0f, nullptr, vertices_per_side, 0.0f, {}, current, false, false};
+    WriteQuantityTask task = {simulation, QUANTITY_CURRENT, nullptr, 1.0f, nullptr, vertices_per_side, 0.0f, {}, current, false, false, false};
     threadPoolRun(pool, thread_count, writeQuantityTask, &task);
+}
+
+void simulationDisplacement(const Simulation* simulation, ThreadPool* pool, int thread_count, float* displacement, int vertices_per_side) {
+    if (thread_count > simulation->max_thread_count) thread_count = simulation->max_thread_count;
+    WriteQuantityTask task = {simulation, QUANTITY_ELECTRIC_FIELD, nullptr, 1.0f, nullptr, vertices_per_side, 0.0f, {}, displacement, true, false, false};
+    threadPoolRun(pool, thread_count, writeQuantityTask, &task);
+}
+
+float simulationSurfaceCharge(const Simulation* simulation, const float* displacement, int vertices_per_side, Vector2 point, Vector2 normal, bool is_solid) {
+    if (!(fabs(point.x) <= 1.0) || !(fabs(point.y) <= 1.0)) return NAN;
+    const int n = simulation->cells_per_side;
+    const double size = 2.0 / vertices_per_side;
+    double across[2] = {}; // at each side
+    bool has_fluid[2] = {};
+    int side_media[2] = {-1, -1};
+    for (int side = 0; side < 2; side++) {
+        // Far enough for the cells of the surface not to count, and from three places, with a parabola, to what there would be in it. With less if there is something else so close
+        double values[3];
+        int media[3];
+        int count = 0;
+        for (; count < 3; count++) {
+            const double distance = (side ? 2.0 : -2.0) * (count + 1) * size;
+            double place[2] = {point.x + distance * normal.x, point.y + distance * normal.y};
+            for (int axis = 0; axis < 2; axis++) {
+                if (simulation->is_periodic[axis]) place[axis] -= 2.0 * floor(0.5 * (place[axis] + 1.0));
+            }
+            if (!(fabs(place[0]) < 1.0) || !(fabs(place[1]) < 1.0)) break;
+            const int cell_column = (int)fmin((place[0] + 1.0) * 0.5 * n, n - 1.0), cell_row = (int)fmin((place[1] + 1.0) * 0.5 * n, n - 1.0), cell = simulationCell(simulation, cell_column, cell_row);
+            if (!simulation->has_fluid[cell] || simulation->center_is_solid[cell]) break;
+            media[count] = simulation->has_conductors ? simulation->conductor_cells[(size_t)cell_row * n + cell_column] : 0;
+            if (media[count] != media[0]) break;
+            const double column = fmin(fmax((place[0] + 1.0) / size - 0.5, 0.0), vertices_per_side - 1.0), row = fmin(fmax((place[1] + 1.0) / size - 0.5, 0.0), vertices_per_side - 1.0);
+            const int left = (int)column, bottom = (int)row, right = left + (left < vertices_per_side - 1), top = bottom + (bottom < vertices_per_side - 1);
+            const double s = column - left, t = row - bottom;
+            const float *lower = displacement + 2 * (size_t)bottom * vertices_per_side, *upper = displacement + 2 * (size_t)top * vertices_per_side;
+            double components[2];
+            for (int i = 0; i < 2; i++) components[i] = (1.0 - t) * ((1.0 - s) * lower[2 * left + i] + s * lower[2 * right + i]) + t * ((1.0 - s) * upper[2 * left + i] + s * upper[2 * right + i]);
+            values[count] = components[0] * normal.x + components[1] * normal.y;
+        }
+        has_fluid[side] = count > 0;
+        if (count > 0) side_media[side] = media[0];
+        if (count > 0) across[side] = count == 3 ? 3.0 * values[0] - 3.0 * values[1] + values[2] : count == 2 ? 2.0 * values[0] - values[1] : values[0];
+    }
+    // Index 0 is everything that doesn't conduct
+    const bool has_surface = is_solid ? has_fluid[0] || has_fluid[1] : has_fluid[0] && has_fluid[1] && side_media[0] != side_media[1];
+    return has_surface ? (float)(across[1] - across[0]) : NAN;
 }
 
 struct FieldEnergyTask {

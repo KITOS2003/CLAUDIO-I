@@ -166,8 +166,8 @@ static void setCondition(Scene* scene, uint64_t shapes, int condition) {
     }
 }
 
-static const char* const QUANTITY_NAMES[] = {"Magnetic field", "Magnetic amplitude", "Energy", "Average energy", "Energy flow", "Electric field", "Electric potential", "Current", "Work and heat"};
-static const bool QUANTITY_HAS_NEGATIVES[QUANTITY_COUNT] = {true, false, false, false, false, false, true, false, true};
+static const char* const QUANTITY_NAMES[] = {"Magnetic field", "Magnetic amplitude", "Energy", "Average energy", "Energy flow", "Electric field", "Electric potential", "Current", "Work and heat", "Charge"};
+static const bool QUANTITY_HAS_NEGATIVES[QUANTITY_COUNT] = {true, false, false, false, false, false, true, false, true, true};
 static const char* const PALETTE_NAMES[] = {"Blue and red", "Ice and fire", "Purple and green", "Gray"};
 #define PALETTE_COLOR(red, green, blue) {red, green, blue}
 static const float PALETTE_COLORS[][3] = {
@@ -292,10 +292,83 @@ static void drawCharge(ImDrawList* draw_list, ImVec2 position, double charge) {
     draw_list->AddCircleFilled(position, radius, charge >= 0.0 ? IM_COL32(215, 30, 35, 255) : IM_COL32(25, 85, 215, 255));
 }
 
+// A band over the surfaces of the conductors with their charge: the lenses that conduct, the obstacles and the closed edges
+static void drawSurfaceCharges(ImDrawList* draw_list, MemoryArena* scratch, Interface* interface, ImVec2 origin, float pixels_per_unit, ImVec2 view_position, ImVec2 view_size) {
+    const Scene* scene = interface->scene;
+    const RenderSettings* settings = &interface->settings;
+    const int vertices_per_side = (int)settings->grid_size, max_segment_count = curveSegments(scene, 256);
+    const double segment_length = 0.008;
+    bool has_conductors = false;
+    for (int i = 0; i < scene->shape_count; i++) has_conductors = has_conductors || scene->shapes[i].conductivity > 0.0;
+    const size_t scratch_start = scratch->used;
+    struct Segment {
+        Vector2 ends[2];
+        float value;
+    };
+    const int max_count = (int)fmin((double)memoryArenaAvailable(scratch) / sizeof(Segment) - 1.0, 200000.0);
+    Segment* segments = memoryArenaPushArrayUncleared<Segment>(scratch, max_count > 0 ? max_count : 0);
+    int segment_count = 0;
+    float highest = 0.0f;
+    const auto addSegment = [&](Vector2 start, Vector2 end, bool is_solid) {
+        const double length = hypot(end.x - start.x, end.y - start.y);
+        if (length == 0.0 || segment_count >= max_count) return;
+        const float value = simulationSurfaceCharge(interface->simulation, interface->displacement, vertices_per_side, {0.5 * (start.x + end.x), 0.5 * (start.y + end.y)}, {(end.y - start.y) / length, (start.x - end.x) / length}, is_solid);
+        if (isnan(value)) return;
+        segments[segment_count++] = {{start, end}, value};
+        highest = fmaxf(highest, fabsf(value));
+    };
+    for (int i = 0; i < scene->shape_count; i++) {
+        const Shape* shape = &scene->shapes[i];
+        if (shape->type == SHAPE_LENS && !has_conductors) continue;
+        // One that doesn't conduct can be a hole in another that does
+        const Placement placement = currentPlacement(interface, i);
+        for (int copy = 0; copy < repeaterPlaceCount(&shape->repeater); copy++) {
+            Vector2 offset;
+            if (!repeaterOffset(&shape->repeater, copy, &offset)) continue;
+            for (int j = 0; j < shape->curve_count; j++) {
+                const Curve* curve = &scene->curves[shape->first_curve + j];
+                if (shape->type != SHAPE_LENS && scene->boundary_conditions[curve->boundary_condition].type != BOUNDARY_NEUMANN) continue;
+                double length = 0.0;
+                Vector2 previous = curveEvaluate(curve, curve->t_start);
+                for (int k = 1; k <= 8; k++) {
+                    const Vector2 point = curveEvaluate(curve, curve->t_start + (curve->t_end - curve->t_start) * k / 8);
+                    length += hypot(point.x - previous.x, point.y - previous.y);
+                    previous = point;
+                }
+                const int count = (int)fmin(fmax(ceil(length / segment_length), 1.0), max_segment_count);
+                for (int k = 0; k <= count; k++) {
+                    Vector2 point = curveEvaluate(curve, curve->t_start + (curve->t_end - curve->t_start) * k / count);
+                    point = placementPoint(&placement, {point.x + offset.x, point.y + offset.y});
+                    if (k > 0) addSegment(previous, point, shape->type != SHAPE_LENS);
+                    previous = point;
+                }
+            }
+        }
+    }
+    for (int side = 0; side < 4; side++) {
+        if (scene->boundary_conditions[scene->edge_conditions[side]].type != BOUNDARY_NEUMANN) continue;
+        for (int i = 0; i < 256; i++) {
+            const double place = side % 2 ? 1.0 : -1.0, start = -1.0 + i / 128.0, end = start + 1.0 / 128.0;
+            if (side < 2) addSegment({place, start}, {place, end}, true);
+            else addSegment({start, place}, {end, place}, true);
+        }
+    }
+    interface->surface_range = fmaxf(fmaxf(highest, interface->surface_range * expf(-0.5f * ImGui::GetIO().DeltaTime)), 1e-4f);
+    draw_list->PushClipRect(view_position, ImVec2(view_position.x + view_size.x, view_position.y + view_size.y), true);
+    for (int i = 0; i < segment_count; i++) {
+        const float curvature = settings->color_curvature, ratio = segments[i].value / interface->surface_range;
+        const Vector2* ends = segments[i].ends;
+        draw_list->AddLine(ImVec2(origin.x + (float)ends[0].x * pixels_per_unit, origin.y - (float)ends[0].y * pixels_per_unit), ImVec2(origin.x + (float)ends[1].x * pixels_per_unit, origin.y - (float)ends[1].y * pixels_per_unit),
+            paletteColor(settings->palette, curvature > 0.0f ? asinhf(curvature * ratio) / asinhf(curvature) : ratio), 9.0f);
+    }
+    draw_list->PopClipRect();
+    scratch->used = scratch_start;
+}
+
 static void drawLenses(ImDrawList* draw_list, MemoryArena* scratch, const Interface* interface, const Matrix4* view_projection, ImVec2 view_position, ImVec2 view_size, bool has_outline) {
     const Scene* scene = interface->scene;
     draw_list->PushClipRect(view_position, ImVec2(view_position.x + view_size.x, view_position.y + view_size.y), true);
-    const int max_segment_count = curveSegments(scene, 32);
+    const int max_segment_count = curveSegments(scene, 96);
     int drawn_count = 0;
     for (int i = 0; i < scene->shape_count; i++) {
         const Shape* shape = &scene->shapes[i];
@@ -1423,7 +1496,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         ImGui::RadioButton("3D", &view_mode, VIEW_MODE_3D);
         settings->view_mode = (ViewMode)view_mode;
         ImGui::Combo("Show", &wanted_quantity, QUANTITY_NAMES, ARRAY_COUNT(QUANTITY_NAMES));
-        ImGui::SetItemTooltip("The magnetic field is out of the plane, and the electric one in it. The amplitude and the average energy\nshow beams, foci and interference without the oscillation. They start when they are chosen.\nThe current is the one of conductors and of moving charges. Work and heat is E * J, what the electric field gives to it: the heat of conductors, and the work on moving charges.\nIt is negative where a charge gives energy to the field. The field that each charge carries with it doesn't count");
+        ImGui::SetItemTooltip("The magnetic field is out of the plane, and the electric one in it. The amplitude and the average energy\nshow beams, foci and interference without the oscillation. They start when they are chosen.\nThe current is the one of conductors and of moving charges. Work and heat is E * J, what the electric field gives to it: the heat of conductors, and the work on moving charges.\nIt is negative where a charge gives energy to the field. The field that each charge carries with it doesn't count.\nThe charge is for each unit of area, and in 2D the surfaces of conductors have theirs in a band, for each unit of length");
         if (settings->view_mode == VIEW_MODE_2D) {
             if (ImGui::Checkbox("Energy flow arrows", &interface->flow_arrows_enabled)) interface->field_arrows_enabled = interface->current_arrows_enabled = false;
             ImGui::SetItemTooltip("Where the energy goes, on average, over what is shown.\nTheir length grows like the amplitude of the waves that carry it");
@@ -1490,13 +1563,13 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         // The magnetic field starts with a fixed one, and the rest with the automatic one
         if (resetButton("Color range", interface->automatic_range || (interface->quantity == QUANTITY_WAVE && settings->amplitude_range == DEFAULT_AMPLITUDE_RANGE))) {
             interface->automatic_range = interface->quantity != QUANTITY_WAVE;
-            settings->amplitude_range = interface->automatic_range ? fmaxf(settings->max_amplitude, 1e-4f) : DEFAULT_AMPLITUDE_RANGE;
+            settings->amplitude_range = interface->automatic_range ? fmaxf(settings->max_amplitude, lowestRange(interface->quantity)) : DEFAULT_AMPLITUDE_RANGE;
         }
         if (ImGui::SliderFloat("Color range", &settings->amplitude_range, 0.001f, interface->quantity == QUANTITY_WAVE || interface->quantity == QUANTITY_AVERAGE_AMPLITUDE ? 5.0f : 1e5f, "%.3g", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp)) interface->automatic_range = false;
         ImGui::SetItemTooltip("Amplitude with the most intense color");
         floatSlider("Weak fields", &interface->weak_wave_boost, 1.0f, 100.0f, "x %.3g", 1.0f);
         ImGui::SetItemTooltip("How much stronger they look, to see them next to strong ones.\nx 1 is a linear scale");
-        if (ImGui::Checkbox("Automatic range", &interface->automatic_range) && interface->automatic_range) settings->amplitude_range = fmaxf(settings->max_amplitude, 1e-4f);
+        if (ImGui::Checkbox("Automatic range", &interface->automatic_range) && interface->automatic_range) settings->amplitude_range = fmaxf(settings->max_amplitude, lowestRange(interface->quantity));
         ImGui::SetItemTooltip("Follows the strongest value");
         ImGui::SameLine();
         ImGui::Checkbox("Color bar", &interface->color_bar_enabled);
@@ -3243,6 +3316,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
 
         // Draw the scene over the simulation
         const Matrix4 view_projection = topDownViewProjection(top_down_view, view_size.x, view_size.y);
+        if (interface->quantity == QUANTITY_CHARGE && interface->has_displacement && !interface->is_editing && interface->status.is_valid) drawSurfaceCharges(draw_list, scratch, interface, origin, pixels_per_unit, view_position, view_size);
         drawLenses(draw_list, scratch, interface, &view_projection, view_position, view_size, !interface->is_editing);
         // In the simulation, where the charges are now
         for (int i = 0; i < scene->pulse_count && interface->charges_are_shown && !interface->is_editing && interface->status.is_valid; i++) {
@@ -3719,14 +3793,17 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         settings->color_curvature = curvature;
     }
 
-    if (interface->color_bar_enabled) {
-        const float curvature = settings->color_curvature, range = settings->amplitude_range;
+    // The charge has another one for the surfaces
+    const int color_bar_count = !interface->color_bar_enabled ? 0 : interface->quantity == QUANTITY_CHARGE && interface->has_displacement && settings->view_mode == VIEW_MODE_2D ? 2 : 1;
+    for (int bar = 0; bar < color_bar_count; bar++) {
+        const float curvature = settings->color_curvature, range = bar == 0 ? settings->amplitude_range : interface->surface_range, title_height = color_bar_count > 1 ? ImGui::GetTextLineHeight() + 6.0f : 0.0f;
         const bool has_negatives = QUANTITY_HAS_NEGATIVES[interface->quantity];
         const float half_height = has_negatives ? 90.0f : 180.0f, text_height = ImGui::GetTextLineHeight();
-        const ImVec2 high = ImVec2(view_position.x + view_size.x - 14.0f, view_position.y + view_size.y - 56.0f);
+        const ImVec2 high = ImVec2(view_position.x + view_size.x - 14.0f - 104.0f * (float)bar, view_position.y + view_size.y - 56.0f);
         const ImVec2 low = ImVec2(high.x - 14.0f, high.y - 180.0f);
         const float middle = has_negatives ? high.y - half_height : high.y;
-        draw_list->AddRectFilled(ImVec2(low.x - 78.0f, low.y - 12.0f), ImVec2(high.x + 8.0f, high.y + 12.0f), IM_COL32(20, 22, 28, 200), 4.0f);
+        draw_list->AddRectFilled(ImVec2(low.x - 78.0f, low.y - 12.0f - title_height), ImVec2(high.x + 8.0f, high.y + 12.0f), IM_COL32(20, 22, 28, 200), 4.0f);
+        if (color_bar_count > 1) draw_list->AddText(ImVec2(low.x - 72.0f, low.y - 10.0f - title_height), IM_COL32(230, 232, 238, 255), bar == 0 ? "Per area" : "Surfaces");
         const int slice_count = 60;
         for (int i = 0; i < slice_count; i++) {
             const float span = has_negatives ? 2.0f : 1.0f, top = 1.0f - span * (float)i / slice_count, bottom = 1.0f - span * (float)(i + 1) / slice_count;

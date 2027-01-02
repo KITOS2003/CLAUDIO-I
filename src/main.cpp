@@ -118,7 +118,7 @@ int main(int argument_count, char** arguments) {
     int max_vertices_per_side = max_cells_per_side < 2048 ? max_cells_per_side : 2048;
     if (grid_size > max_vertices_per_side) max_vertices_per_side = grid_size;
     const size_t scratch_size = simulationScratchSize(max_cells_per_side);
-    MemoryArena arena = memoryArenaCreateFromSystem(simulationArenaSize(max_cells_per_side) + scratch_size + 7 * (size_t)max_vertices_per_side * max_vertices_per_side * sizeof(float) + 450 * 1024 * 1024);
+    MemoryArena arena = memoryArenaCreateFromSystem(simulationArenaSize(max_cells_per_side) + scratch_size + 9 * (size_t)max_vertices_per_side * max_vertices_per_side * sizeof(float) + 450 * 1024 * 1024);
     MemoryArena scratch = memoryArenaSplit(&arena, scratch_size);
     ThreadPool* pool = memoryArenaPushArray<ThreadPool>(&arena, 1);
     threadPoolInitialize(pool, &arena, max_thread_count);
@@ -185,6 +185,7 @@ int main(int argument_count, char** arguments) {
     float* averages = memoryArenaPushArrayUncleared<float>(&arena, (size_t)max_vertices_per_side * max_vertices_per_side);
     float* flows = memoryArenaPushArrayUncleared<float>(&arena, 2 * (size_t)max_vertices_per_side * max_vertices_per_side);
     float* electric_field = memoryArenaPushArrayUncleared<float>(&arena, 2 * (size_t)max_vertices_per_side * max_vertices_per_side);
+    float* displacement = memoryArenaPushArrayUncleared<float>(&arena, 2 * (size_t)max_vertices_per_side * max_vertices_per_side);
     double average_start_time = 0.0, average_last_time = 0.0, flow_start_time = 0.0, flow_last_time = 0.0;
     Quantity last_quantity = interface->quantity;
     Simulation* simulation = memoryArenaPushArray<Simulation>(&arena, 1);
@@ -192,6 +193,7 @@ int main(int argument_count, char** arguments) {
     interface->averages = averages;
     interface->flows = flows;
     interface->electric_field = electric_field;
+    interface->displacement = displacement;
     Potential* potential = memoryArenaPushArray<Potential>(&arena, 1);
     potentialInitialize(potential, &arena);
     ElectricLines* electric_lines = memoryArenaPushArray<ElectricLines>(&arena, 1);
@@ -379,7 +381,7 @@ int main(int argument_count, char** arguments) {
         const bool needs_correction = interface->is_paused && simulation->uncorrected_charge_count > 0;
         if (status->is_valid && (outdated_frame_count > 0 || needs_correction) && !gpu->has_started) {
             const bool has_vectors = interface->settings.view_mode == VIEW_MODE_2D && !interface->is_editing && (interface->flow_arrows_enabled || interface->field_arrows_enabled || interface->current_arrows_enabled || interface->has_profile);
-            if (has_vectors || has_energies || interface->settings.field_lines_enabled || interface->quantity == QUANTITY_ENERGY || interface->quantity == QUANTITY_AVERAGE_ENERGY || interface->quantity == QUANTITY_ENERGY_FLOW || interface->quantity == QUANTITY_ELECTRIC_FIELD || interface->quantity == QUANTITY_CURRENT || interface->quantity == QUANTITY_WORK
+            if (has_vectors || has_energies || interface->settings.field_lines_enabled || interface->quantity == QUANTITY_ENERGY || interface->quantity == QUANTITY_AVERAGE_ENERGY || interface->quantity == QUANTITY_ENERGY_FLOW || interface->quantity == QUANTITY_ELECTRIC_FIELD || interface->quantity == QUANTITY_CURRENT || interface->quantity == QUANTITY_WORK || interface->quantity == QUANTITY_CHARGE
                 || (simulation->has_conductors && (interface->settings.equipotentials_enabled || interface->quantity == QUANTITY_POTENTIAL))) {
                 simulationUpdateStaticField(simulation, pool, interface->thread_count, interface->is_paused);
                 if (needs_correction) outdated_frame_count = MAX_FRAMES_IN_FLIGHT;
@@ -463,6 +465,14 @@ int main(int argument_count, char** arguments) {
             interface->has_electric_field = needs_field;
             interface->has_current = needs_current;
         }
+        {
+            const bool is_needed = status->is_valid && !interface->is_editing && interface->settings.view_mode == VIEW_MODE_2D && interface->quantity == QUANTITY_CHARGE;
+            if (is_needed && (outdated_frame_count > 0 || !interface->has_displacement)) {
+                simulationDisplacement(simulation, pool, interface->thread_count, displacement, (int)interface->settings.grid_size);
+                last_change_time = glfwGetTime(); // the surfaces are drawn in the next frame
+            }
+            interface->has_displacement = is_needed;
+        }
         if (outdated_frame_count > 0 && boundary_is_outdated && status->is_valid) {
             const size_t scratch_start = scratch.used;
             simulationUpdateBoundaryPoints(simulation);
@@ -480,13 +490,13 @@ int main(int argument_count, char** arguments) {
             gpu->frame_versions[renderer->frame_index] = -1; // these are the ones of the start
             // It grows at once and decreases slowly, or the colors would blink with every oscillation
             RenderSettings* settings = &interface->settings;
-            if (interface->automatic_range) settings->amplitude_range = fmaxf(fmaxf(settings->max_amplitude, settings->amplitude_range * expf(-0.5f * (float)elapsed)), 1e-4f);
+            if (interface->automatic_range) settings->amplitude_range = fmaxf(fmaxf(settings->max_amplitude, settings->amplitude_range * expf(-0.5f * (float)elapsed)), lowestRange(interface->quantity));
         }
         // The ones of the last time that these amplitudes were written
         else if (gpu->has_started && gpu->has_max_amplitude[renderer->frame_index]) {
             RenderSettings* settings = &interface->settings;
             settings->max_amplitude = *(const float*)gpu->max_amplitudes[renderer->frame_index].data;
-            if (interface->automatic_range) settings->amplitude_range = fmaxf(fmaxf(settings->max_amplitude, settings->amplitude_range * expf(-0.5f * (float)elapsed)), 1e-4f);
+            if (interface->automatic_range) settings->amplitude_range = fmaxf(fmaxf(settings->max_amplitude, settings->amplitude_range * expf(-0.5f * (float)elapsed)), lowestRange(interface->quantity));
         }
         CapturedImage image;
         const bool saves_image = interface->image_countdown > 0 && --interface->image_countdown == 0, captures = saves_image || interface->is_recording;

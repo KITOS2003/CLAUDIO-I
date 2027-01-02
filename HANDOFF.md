@@ -16,7 +16,7 @@ card. The rest of what was asked for is finished, except the TODOs. The git repo
     build/tests_release
     build/gpu_tests_release       # the graphics card against the processor
 
-Lenses that conduct are in the branch `ohmic-conductors`, and the absorbing edges without a static field left in `absorbing-layers`, that starts from it. The maps of the current and of its work are in `work-and-heat`, that starts from the last one. None of them is merged yet. `main` has everything else, `maxwell-prototype` was merged on 2027-01-01. The images of the README are made with `tools/screenshot.sh`. The user decides when to push to GitHub (`origin`).
+Lenses that conduct are in the branch `ohmic-conductors`, and the absorbing edges without a static field left in `absorbing-layers`, that starts from it. The maps of the current and of its work are in `work-and-heat`, that starts from the last one, and the map of the charge in `charge-density`, that starts from that. None of them is merged yet. `main` has everything else, `maxwell-prototype` was merged on 2027-01-01. The images of the README are made with `tools/screenshot.sh`. The user decides when to push to GitHub (`origin`).
 
 ## The main loop, a leapfrog (2026-12-31)
 
@@ -186,6 +186,18 @@ It is `Shape.conductivity` of a lens (`conductivity` in the files). Branch `ohmi
   highest value of the own field after 31 radii / c and 11% after 61, at 0.4 c it is 2% after 34. Charges faster than the waves of their medium (`cherenkov`) have all their field, since they carry none. "Electric field" and the energies have it all, as before
 - Not there: the force of `ChargeCores`, that is not a field, the currents of beams and pulses, and the damping
 - ms per frame with 8 threads, only while it is shown, at 1024 and 2048: current 1.8 and 6.8, work 3.5 and 13 in `plasma` (168 charges). With 5000 charges current 8 and 21, work 19 and 58. The electric field has 2.3 and 9.6
+
+### Charge in the map (branch `charge-density`)
+
+- `QUANTITY_CHARGE` is the free charge for each unit of area, div D. It is read from the slopes around each corner of the cells, not from the charges of the scene, so it also shows what is inside of conductors and what other
+  initial conditions leave (the user asked not to discard that, see the TODO list). Bound charge, of the dielectrics, is not there
+- The charge in the surface of a conductor has no thickness, in the map it would be sigma / cell size and depend on the resolution. So the corners with a surface or a solid don't count, and in 2D there is a band over the outlines
+  (`drawSurfaceCharges`) with its own range and color bar, for each unit of length: conductors, holes in them, obstacles and edges that reflect with `neumann`. In 3D there is no band
+- `simulationSurfaceCharge` is the jump of D across the surface, extrapolated with a parabola from 2, 4 and 6 vertices at each side. Round conductor next to a charge against the exact one: error 33% of the highest value at 64 cells,
+  6% at 128 and 3% at 256. What is thinner than some cells has less points, and a conductor of less than 2 cells has no band
+- Charge inside of a conductor goes to its surface as exp(-sigma t / epsilon): 0.2466 left at 1.4 time constants, exact 0.2466, and 0.7535 in the surface
+- The rounding of div D in scenes without charges is up to 1e-3, and grows with the resolution. So the automatic range doesn't go below 0.05 (`lowestRange`): charges weaker than that need the range by hand
+- ms per frame with 8 threads, only while it is shown: 3.4 at 1024 and 14 at 2048 for the map, and about the same as the electric field for the band (1.2 and 5)
 
 ## Statistics of the charges (2027-01-01)
 
@@ -557,6 +569,8 @@ is for later, and the version for the processor stays. See Speed.
    - Each row looks at all the charges, and the current has it too (8 and 21 ms). A list by rows, like `findRowCharges`, that can't be used as it is: its table is the one of `SHOWN_MOMENTS`, and is empty before the first step
    - `computeChargeMoments` and `computeOwnFields` use a single thread
    - The own field takes more than half. Its exponentials are computed again in each row, the cells in the corners of its square don't matter, and slow charges could share a table of the field of Coulomb for each radius
+12. **More general initial conditions of the fields. A TODO of the user, told on 2027-01-01, still without details: ask before starting.** What is known: div D doesn't have to be 0 at the start, so conductors can have charge inside, that goes to the
+   surface at a rate of sigma / epsilon, and in the rest of places it stays. What shows the charge has to read it from the field (div D), not from the charges of the scene
 
 The user has more minor fixes, for a new session.
 

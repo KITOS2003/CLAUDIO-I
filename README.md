@@ -96,7 +96,7 @@ in their names and descriptions, choose with the arrows and open with Enter, or 
 | Ctrl+O | Choose a scene |
 | N | Next scene |
 | Tab | Change between 2D and 3D |
-| V | Show the magnetic field, its average amplitude, the energy, its average, its flow, the electric field, its potential, the current, or its work and heat (E * J) |
+| V | Show the magnetic field, its average amplitude, the energy, its average, its flow, the electric field, its potential, the current, its work and heat (E * J), or the charge |
 | C | Next palette |
 | P | Save an image of the view |
 | Wheel, drag | Zoom and move the view in 2D |
