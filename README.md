@@ -160,3 +160,7 @@ including how to align things with each other.
 Scenes are text files that can also be written by hand. The format is described in
 [`src/scene_file.h`](src/scene_file.h), and [`scenes`](scenes) has examples. The directories inside of it are the
 categories of the menu, and the comment at the start of a file is its description. New directories and files appear there too.
+
+## License
+
+[MIT](LICENSE). The dependencies that `vendor.sh` downloads have their own licenses.
