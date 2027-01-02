@@ -162,6 +162,9 @@ struct ConductingRun {
     Real rate;
     Real target; // the slope that it goes to, 0 except in batteries: the one whose electric field is the opposite of the electromotive one. It is multiplied by the factor of its medium
     int medium;  // of the target, see BatteryFactors
+    // Of the switch that is in the face, and the rest: the rate, and the target multiplied by it. Only if switch_medium is not 0
+    int switch_medium;
+    Real switch_rate, other_rate, switch_push, other_push;
 };
 // To advance them some time. The slopes are multiplied by the first one before adding what comes from the waves and the charges, as if they were not in a
 // conductor, and by the second one after it. Together it is the exact exponential, with any conductivity
@@ -343,6 +346,12 @@ struct Simulation {
     Vector2 electromotive_fields[MAX_SHAPES + 1]; // without the factors
     // Of each medium: how its electromotive field changes in time, see Shape
     int medium_count;
+    int medium_switches[MAX_SHAPES + 1]; // one more than the index of the shape, 0 if it is not a switch
+    double closed_rates[MAX_SHAPES + 1], closed_conductivities[MAX_SHAPES + 1];
+    uint8_t* conductor_shapes; // of the cells in conductor_cells, one more than the index of the shape that is over the others
+    // Of the shapes. The next step has the ones of closed_switches, see simulationSetSwitch. The times are INFINITY without one
+    uint64_t switches, closed_switches, applied_switches;
+    double switch_times[MAX_SHAPES];
     struct BatteryWave { double frequency, phase, rise_time; } battery_waves[MAX_SHAPES + 1];
     BatteryFactors battery_factors;       // at the instant of the wave
     BatteryFactors shown_battery_factors; // between it and the one of the slopes
@@ -479,6 +488,14 @@ double simulationBatteryPower(const Simulation* simulation, ThreadPool* pool, in
 // Electric field of every vertex at this moment, with its x and y components together. It is 0 in what the solid covers
 void simulationElectricField(const Simulation* simulation, ThreadPool* pool, int thread_count, float* electric_field, int vertices_per_side);
 void simulationCurrent(const Simulation* simulation, ThreadPool* pool, int thread_count, float* current, int vertices_per_side); // the same for the current
+// What each shape that conducts turns into heat, and what it gives if it is a battery, in each unit of time. Both have MAX_SHAPES
+void simulationElementPowers(const Simulation* simulation, ThreadPool* pool, int thread_count, double* heats, double* batteries);
+// Charge in a rectangle between two corners: what comes out of it of the electric displacement. Its sides can't cross solids. The corners go to the closest centers of cells
+double simulationAreaCharge(const Simulation* simulation, Vector2 corner, Vector2 opposite);
+// Magnetic flux across it. What it decreases in each unit of time is the voltage around it, counterclockwise
+double simulationAreaFlux(const Simulation* simulation, Vector2 corner, Vector2 opposite);
+// From the next step on. Nothing happens if the shape is not a switch
+void simulationSetSwitch(Simulation* simulation, int shape, bool is_closed);
 // Integral of the electric field from start to end, through the faces of the cells that are closest to the line: what a voltmeter shows with the first end in start. If the magnetic
 // field changes it depends on the path. The ends go to the closest corner of a cell
 double simulationVoltage(const Simulation* simulation, Vector2 start, Vector2 end);

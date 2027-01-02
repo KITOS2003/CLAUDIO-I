@@ -4100,6 +4100,89 @@ int main() {
             check(fabs(voltages[0] - 0.48) < 2e-3 && fabs(voltages[1] - 0.48) < 2e-3 && fabs(voltages[2] - 0.48) < 2e-3, "the capacitor doesn't have the voltage of the battery");
         }
 
+        // A switch in the circuit of a capacitor, in a closed domain: with any speed of light the charge of a plate is all the current that has crossed its wire, the voltage around
+        // a rectangle is what its flux decreases, the energy is all there, and the powers of the elements add up. The battery is a switch too
+        double switch_wave = 0.0;
+        for (int test = 0; test < 3; test++) {
+            const int n = 128;
+            const double speed = test == 1 ? 2.0 : 1.0, open_time = 3.0 / speed;
+            arena.used = start;
+            scratch.used = 0;
+            if (!sceneFileLoad(scene, "scenes/circuits/capacitor.scene", &scratch, error, sizeof(error))) fatalError("%s", error);
+            scratch.used = 0;
+            const int closed_edge = sceneAddBoundaryCondition(scene, {BOUNDARY_NEUMANN, 0.0, 0.0, 0.0, 0.0, "closed"});
+            for (int& condition : scene->edge_conditions) condition = closed_edge;
+            scene->wave_speed *= speed;
+            int battery = -1;
+            for (int i = 0; i < scene->shape_count; i++) {
+                scene->shapes[i].wave_speed *= speed;
+                if (scene->shapes[i].electromotive_field > 0.0) battery = i;
+            }
+            scene->shapes[battery].electromotive_rise_time = 0.5;
+            scene->shapes[battery].is_switch = 1;
+            if (test < 2) scene->shapes[battery].switch_time = open_time; // the third one by hand
+            if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+            const Vector2 plate[2] = {{0.3, 0.75}, {0.99, 0.0}}, corners[5] = {{-0.5, -0.5}, {0.5, -0.5}, {0.5, 0.5}, {-0.5, 0.5}, {-0.5, -0.5}};
+            double charge = 0.0, voltage_sum = 0.0, work = 0.0, previous[3] = {}, worst[4] = {}, largest[4] = {}, total_error = 0.0;
+            bool was_right = true;
+            const double time_step = 0.5 * simulation->time_step; // the error of the energy is from the start of the battery, and smaller with shorter steps
+            for (int step = 0; simulation->time < 2.0 * open_time; step++) {
+                const double before = simulation->time;
+                if (test == 2 && before + 0.5 * time_step >= open_time) simulationSetSwitch(simulation, battery, false);
+                simulationAdvance(simulation, pool, core_count, time_step, 1, INFINITY);
+                const double duration = simulation->time - before, heat = simulationHeatPower(simulation, pool, core_count), given = simulationBatteryPower(simulation, pool, core_count);
+                double total, values[3] = {simulationLineCurrent(simulation, {0.3, 0.75}, {0.3, 0.0}, &total), 0.0, given - heat};
+                for (int i = 0; i < 4; i++) values[1] += simulationVoltage(simulation, corners[i], corners[i + 1]);
+                charge += 0.5 * duration * (previous[0] + values[0]), voltage_sum += 0.5 * duration * (previous[1] + values[1]), work += 0.5 * duration * (previous[2] + values[2]);
+                memcpy(previous, values, sizeof(previous));
+                was_right = was_right && ((simulation->closed_switches >> battery & 1) != 0) == (simulation->time < open_time + 0.5 * time_step) && ((given == 0.0) == !(simulation->closed_switches >> battery & 1));
+                if (step % 20 != 0) continue;
+                double electric, magnetic, heats[MAX_SHAPES], batteries[MAX_SHAPES], sums[2] = {};
+                simulationFieldEnergy(simulation, pool, core_count, &electric, &magnetic);
+                simulationElementPowers(simulation, pool, core_count, heats, batteries);
+                for (int i = 0; i < MAX_SHAPES; i++) sums[0] += heats[i], sums[1] += batteries[i];
+                was_right = was_right && fabs(batteries[battery] - sums[1]) < 1e-9;
+                const double pairs[4][2] = {{simulationAreaCharge(simulation, plate[0], plate[1]), charge}, {simulationAreaFlux(simulation, corners[0], corners[2]), -voltage_sum}, {electric + magnetic, work}, {sums[0] - sums[1], heat - given}};
+                for (int i = 0; i < 4; i++) worst[i] = fmax(worst[i], fabs(pairs[i][0] - pairs[i][1])), largest[i] = fmax(largest[i], fabs(pairs[i][0]));
+                if (simulation->time > 1.8 * open_time) total_error = fmax(total_error, fabs(total - values[0]));
+            }
+            printf("switch%s: errors of the charge %.1e of %.3f, of the flux %.1e of %.3f, of the energy %.1e of %.3f and of the elements %.1e of %.3f. Displacement current up to %.3f\n", test == 1 ? " with light twice as fast" : test == 2 ? " by hand" : "",
+                worst[0], largest[0], worst[1], largest[1], worst[2], largest[2], worst[3], largest[3], total_error);
+            check(was_right, "a switch doesn't open when it should");
+            check(worst[0] < 5e-3 * largest[0], "the charge of a plate is not the current that gets to it");
+            check(worst[1] < 5e-3 * largest[1], "the voltage around a circuit is not the change of its flux");
+            check(worst[2] < 5e-3 * largest[2], "energy is lost when a switch opens");
+            check(worst[3] < 1e-5 * largest[3], "the powers of the elements don't add up to the whole one");
+            const double wave = (double)simulationWave(simulation)[simulationCell(simulation, n / 2, n / 2)];
+            if (test == 0) switch_wave = wave;
+            if (test == 2) check(wave == switch_wave, "a switch opened by hand is not the same as one that opens by itself");
+        }
+
+        // With light at another speed the current and the one that the magnetic field measures are still the same
+        {
+            arena.used = start;
+            scratch.used = 0;
+            if (!sceneFileLoad(scene, "scenes/circuits/battery_and_resistor.scene", &scratch, error, sizeof(error))) fatalError("%s", error);
+            scratch.used = 0;
+            scene->wave_speed *= 2.0;
+            for (int i = 0; i < scene->shape_count; i++) scene->shapes[i].wave_speed *= 2.0;
+            // And an open switch outside of the circuit, that has to do nothing
+            sceneAddRectangle(scene, SHAPE_LENS, 0, {{0.0, 0.0}, 0.3, 0.2, 20.0});
+            Shape* shape = &scene->shapes[scene->shape_count - 1];
+            shape->wave_speed = scene->wave_speed, shape->slope_ratio = 1.0, shape->conductivity = 500.0, shape->is_switch = shape->starts_open = 1;
+            if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, 128, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+            runUntil(20.0);
+            double total, heats[MAX_SHAPES], batteries[MAX_SHAPES];
+            const double current = simulationLineCurrent(simulation, {0.0, 0.75}, {0.0, 0.3}, &total);
+            simulationElementPowers(simulation, pool, core_count, heats, batteries);
+            printf("with light twice as fast: current %.4f, and %.4f from the magnetic field. Heat in an open switch %.1e\n", current, total, heats[scene->shape_count - 1]);
+            check(fabs(current - total) < 0.01 * fabs(current) && fabs(current) > 1.0, "the displacement current is wrong with another speed of light");
+            check(heats[scene->shape_count - 1] < 1e-12, "an open switch conducts");
+            simulationSetSwitch(simulation, scene->shape_count - 1, true);
+            runUntil(20.2);
+            check(simulation->closed_switches == simulation->switches && isfinite((double)simulationWave(simulation)[simulationCell(simulation, 64, 64)]), "a switch can't be closed");
+        }
+
         // All the charge that crosses a line, added up in time
         {
             arena.used = start;

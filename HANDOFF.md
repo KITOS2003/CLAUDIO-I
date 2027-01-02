@@ -490,9 +490,8 @@ ms per step with 8 threads and closed edges. The time step is also a bit smaller
 
 ## Circuits (branch `circuits`, 2027-01-02)
 
-Agreed with the user. Steps: 1. batteries, 2. scenes, 3. AC (`E0 cos wt`) and a smooth start as an option, and meters of voltage and of current. All done. Later, if the user wants, switches (a
-conductivity that changes in time). Other ideas were told to the user, don't build them without an answer: impedance and phase, mean and effective values, charge in an area, magnetic flux through a
-loop, power of each element.
+Agreed with the user. Steps: 1. batteries, 2. scenes, 3. AC (`E0 cos wt`) and a smooth start as an option, and meters of voltage and of current. All done. And then, also
+asked for by the user: switches, the power of each element, readings of AC, and meters of charge and of magnetic flux. All done too, in the same branch.
 
 - A battery is a conductor with an electromotive field: `J = sigma (E + E0)` (`Shape.electromotive_field` and `electromotive_direction`, relative to the rotation of the shape; `electromotive` in the files). Plates with a fixed
   potential were discarded: this way the voltage of the terminals isn't fixed, and there is an internal resistance. It is there at t = 0, suddenly
@@ -515,8 +514,17 @@ loop, power of each element.
 - Meters: `simulationVoltage` and `simulationLineCurrent` read the faces and the squares of the solver and not the map, that is wrong by half of a cell next to a metal. They go in steps along the cells, so the ends move up
   to half of a cell. In a ring: 59.9996 (exact 60) and 1.80001 (exact 1.8). The voltage depends on the path while the magnetic field changes. The current is positive towards the left of who goes from the first end to
   the second one. "total" has the displacement current and is the difference of the magnetic field between the ends, wrong if the line crosses an obstacle. Up to 6 meters, they aren't saved in the scene
-- "Batteries" in the energy of the statistics can't be seen in circuits: that window is only for scenes with charges that the fields push
-- Scenes in `scenes/circuits`: `battery_and_resistor`, `capacitor`, `oscillator`, `resonance` (0.3 in the battery and up to 2.2 in the capacitor, the highest at a frequency of 0.39 with 128 cells) and `induction`. The
+- "Batteries" in the energy of the statistics can't be seen in circuits: that window is only for scenes with charges that the fields push. "Power of each element" is the one for circuits
+- Switches: `switch closed|open [time]` in the files. Each one is a medium of its own (`Medium.switch_shape`), and open it conducts `OPEN_SWITCH_SHARE`, 1e-20, so that nothing is divided by 0. `simulationSetSwitch` only asks
+  for it: `applySwitches` changes the rates of the runs and the squares before the next step, and the steps are calculated again. The ones with a time change between the two closest steps. No energy is lost when one opens.
+  An open one still has some capacitance, so while the voltage across it changes a small current goes on. The field lines have a cut in its sides, as if it was still a conductor
+- Power of each element: `simulationElementPowers`, with the shape of each cell (`conductor_shapes`). The sum is the same as `simulationHeatPower` and `simulationBatteryPower`. It takes three times what the energy takes, in each
+  frame, only while it is shown
+- Charge in a rectangle: what comes out of it of D. It is the sum of the current that got in, 1e-3 away. Flux: what it decreases is the voltage around the rectangle, 2e-4 away
+- Readings of AC (`findOscillation` in `interface.cpp`): from the samples of each frame in the time shown, at least two periods with 12 samples in each. So with a lot of speed they can be missing. "Compare" gives the
+  impedance, the capacitance or the inductance: 1.008 in `resonance`, and its area is 0.99
+- "total" of the currents was wrong if the speed of light is not 1, fixed: the wave has to be multiplied by it to be H
+- Scenes in `scenes/circuits`: `battery_and_resistor`, `capacitor`, `oscillator`, `switches` (the capacitor charges, keeps it and loses it through the resistor), `resonance` (0.3 in the battery and up to 2.2 in the capacitor, the highest at a frequency of 0.39 with 128 cells) and `induction`. The
   magnetic field inside of the first one is 1.914, 1.916 and 1.917 at 128, 256 and 512 cells
 
 ## TODO

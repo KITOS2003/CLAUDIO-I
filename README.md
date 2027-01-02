@@ -18,7 +18,7 @@ run into: obstacles, mirrors, lenses, gratings, cavities, crystals.
 - Lenses can also conduct electricity, with any conductivity: waves get into them as far as the skin depth, the charge of their surface appears by itself, and the energy
   that they take is measured as heat
 - Batteries, that are conductors with an electromotive field, to simulate circuits with resistors, capacitors and inductors. They can
-  alternate and start little by little, and there are meters of voltage and of current
+  alternate and start little by little, there are switches, and meters of voltage, current, charge, magnetic flux and power
 - Electric charges that move and radiate, along a path or pushed by the fields with the Lorentz force, also their own. Up to
   10000 of them, for plasmas and beams, and with relativity if the scene asks for it. Their collisions can be as hard as the ones of smaller charges
 - Lenses with their own permittivity and permeability, pulses, laser-like beams, and shapes repeated in patterns
@@ -115,7 +115,10 @@ positive ones and blue the negative ones, and "Charges" hides them.
 
 In 2D, "Probe" plots the magnetic field at a point, and "Profile" what is shown along a line. Both can be
 dragged later. "Voltage" measures the one between the two ends of a line, and "Current" all the current that
-crosses it, both plotted in time: put the ends of a meter together to take it away. "Save data" writes them as text files. "Weak fields" makes the scale of the colors
+crosses it. "Charge" and "Flux" measure the charge and the magnetic flux in a rectangle. All are plotted in time: put the ends
+of a meter together to take it away. If they alternate there are also their effective value and frequency, and "Compare" gives the
+impedance, the capacitance or the inductance from two of them. "Power of each element" shows what each battery gives and what each
+conductor turns into heat. A click on a switch opens or closes it. "Save data" writes them as text files. "Weak fields" makes the scale of the colors
 logarithmic for the strong ones, to see both at the same time.
 
 In scenes with charges that the fields push, "Statistics of the charges" shows how many go at each speed, next to the

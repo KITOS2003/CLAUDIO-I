@@ -4,7 +4,7 @@
 # REFERENCES=i,j are the shapes that the selected one is aligned with.
 # QUANTITY and PALETTE are indices, BOOST is "Weak waves" and AUTOMATIC=1 the automatic range.
 # MEASURES=1 adds two probes and a profile, and PROFILE=x0,y0,x1,y1 only that one.
-# METERS="V-0.5,0.2,-0.5,-0.2 A0.2,0.3,0.2,0.7" adds meters of voltage and of current.
+# METERS="V-0.5,0.2,-0.5,-0.2 A0.2,0.3,0.2,0.7" adds meters of voltage and of current, Q and F the ones of charge and flux. POWERS=1 shows the power of each element.
 # BROWSER=text opens the scene browser and searches for that, that can be empty.
 # FRAMES=200 PACE=0.016667 saves a later frame, for the frames per second of a paused program in a screen of 60 Hz.
 # FIELD_LINES=1 and EQUIPOTENTIALS=1 show the electric field lines and the equipotential ones.

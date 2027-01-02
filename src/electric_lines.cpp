@@ -351,7 +351,7 @@ void electricLinesUpdate(ElectricLines* lines, ThreadPool* pool, int thread_coun
             if (!section->is_root) continue;
             const double exponent = simulation->has_conductors ? duration * simulation->conductor_rates[simulation->conductor_cells[(size_t)section->first_row * n + column]] : 0.0;
             double wave = (double)simulationWave(simulation)[simulationCell(simulation, column, section->first_row)];
-            if (simulation->has_batteries && exponent == 0.0) {
+            if (simulation->has_batteries && exponent < 1e-12) { // also in an open switch
                 const LineRegion* region = &lines->regions[section->region];
                 wave = region->sample_count > 0 ? wave - region->wave_sum / region->sample_count : 0.0;
             }

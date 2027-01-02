@@ -236,7 +236,7 @@ int main(int argument_count, char** arguments) {
 
         // The graphics device only has the waves. What is asked for later moves the simulation to the processor
         {
-            const bool needs_processor = interface->dragged_shape >= 0 || interface->quantity != QUANTITY_WAVE || interface->probe_count > 0 || interface->has_profile || interface->meter_count > 0 || interface->flow_arrows_enabled || interface->field_arrows_enabled || interface->current_arrows_enabled
+            const bool needs_processor = interface->dragged_shape >= 0 || interface->quantity != QUANTITY_WAVE || interface->probe_count > 0 || interface->has_profile || interface->meter_count > 0 || interface->powers_are_shown || interface->flow_arrows_enabled || interface->field_arrows_enabled || interface->current_arrows_enabled
                 || interface->settings.field_lines_enabled || interface->settings.equipotentials_enabled;
             const bool is_slow = interface->simulation_device == SIMULATION_DEVICE_AUTOMATIC && gpuSimulationIsSlow(gpu);
             if (interface->simulation_device != last_simulation_device) {
@@ -286,6 +286,11 @@ int main(int argument_count, char** arguments) {
             simulationReleaseShapes(simulation);
         }
 
+        for (int i = 0; i < MAX_SHAPES && status->is_valid; i++) {
+            if (interface->toggled_switches >> i & 1) simulationSetSwitch(simulation, i, !(simulation->closed_switches >> i & 1));
+        }
+        interface->toggled_switches = 0;
+
         // A scene with errors leaves the previous simulation as it was
         if (interface->should_restart) {
             const Scene* scene = &interface->history[interface->history_position];
@@ -293,7 +298,7 @@ int main(int argument_count, char** arguments) {
             pending_time = 0.0;
             interface->should_restart_average = true;
             interface->probe_samples->count = 0;
-            interface->meter_samples->count = 0;
+            interface->meter_samples->count = interface->power_samples->count = 0;
             status->error[0] = '\0';
             bool resolution_changed = status->cells_per_side != (int)interface->settings.grid_size * interface->cells_per_vertex;
             if (sceneValidate(scene, status->error, sizeof(status->error)) || resolution_changed) {
@@ -306,6 +311,7 @@ int main(int argument_count, char** arguments) {
                     potentialStart(potential, &scratch, pool, interface->thread_count, simulation, scene);
                     electricLinesStart(electric_lines, &scratch, simulation);
                     chargeStatisticsStart(statistics, simulation);
+                    interfaceStartMeasures(interface);
                 }
                 status->time_step = simulation->time_step;
                 status->speed_ratio = 1.0;
@@ -322,7 +328,7 @@ int main(int argument_count, char** arguments) {
             last_change_time = glfwGetTime();
         } else if (status->is_valid && interface->should_step) {
             simulationAdvance(simulation, pool, interface->thread_count, simulation->time_step, 1, INFINITY);
-            interfaceSampleProbes(interface);
+            interfaceSampleProbes(interface, pool);
             boundary_is_outdated = boundary_is_outdated || simulation->movement_count != last_movement_count;
             last_movement_count = simulation->movement_count;
             last_change_time = glfwGetTime();
@@ -339,7 +345,7 @@ int main(int argument_count, char** arguments) {
             if (wanted_steps > 0) {
                 int step_count = gpu->has_started ? gpuSimulationRequest(gpu, wanted_steps)
                     : simulationAdvance(simulation, pool, interface->thread_count, simulation->time_step, wanted_steps, max_seconds_per_frame);
-                if (!gpu->has_started) interfaceSampleProbes(interface);
+                if (!gpu->has_started) interfaceSampleProbes(interface, pool);
                 boundary_is_outdated = boundary_is_outdated || simulation->movement_count != last_movement_count;
                 last_movement_count = simulation->movement_count;
                 if (!gpu->has_started) outdated_frame_count = MAX_FRAMES_IN_FLIGHT;

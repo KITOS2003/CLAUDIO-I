@@ -1,0 +1,89 @@
+# A capacitor in the middle, a battery at the left and a resistor at the right, each one with its switch. The left one is closed while the capacitor charges and opens at 20. Its
+# charge stays, until the right one closes at 25 and it goes through the resistor. Click the switches to do it again. Measure the plate with "Charge" and show the charge.
+wave_speed 1
+damping 0
+
+boundary absorbing absorbing
+
+edges absorbing absorbing absorbing absorbing
+
+shape lens rectangle
+    speed 1
+    conductivity 1000
+    line absorbing -0.8 -0.6 0.8 -0.6
+    line absorbing 0.8 -0.6 0.8 0.6
+    line absorbing 0.8 0.6 -0.8 0.6
+    line absorbing -0.8 0.6 -0.8 -0.6
+
+shape lens rectangle
+    speed 1
+    line absorbing -0.7 -0.5 0.7 -0.5
+    line absorbing 0.7 -0.5 0.7 0.5
+    line absorbing 0.7 0.5 -0.7 0.5
+    line absorbing -0.7 0.5 -0.7 -0.5
+
+shape lens rectangle
+    speed 1
+    conductivity 1000
+    line absorbing -0.05 -0.5 0.05 -0.5
+    line absorbing 0.05 -0.5 0.05 0.5
+    line absorbing 0.05 0.5 -0.05 0.5
+    line absorbing -0.05 0.5 -0.05 -0.5
+
+shape lens rectangle
+    speed 1
+    conductivity 8
+    electromotive 1.6 90
+    line absorbing -0.8 -0.15 -0.7 -0.15
+    line absorbing -0.7 -0.15 -0.7 0.15
+    line absorbing -0.7 0.15 -0.8 0.15
+    line absorbing -0.8 0.15 -0.8 -0.15
+
+shape lens rectangle
+    speed 1
+    conductivity 6
+    line absorbing 0.7 -0.15 0.8 -0.15
+    line absorbing 0.8 -0.15 0.8 0.15
+    line absorbing 0.8 0.15 0.7 0.15
+    line absorbing 0.7 0.15 0.7 -0.15
+
+shape lens rectangle
+    speed 1
+    conductivity 1000
+    switch closed 20
+    line absorbing -0.5 0.5 -0.3 0.5
+    line absorbing -0.3 0.5 -0.3 0.6
+    line absorbing -0.3 0.6 -0.5 0.6
+    line absorbing -0.5 0.6 -0.5 0.5
+
+shape lens rectangle
+    speed 1
+    conductivity 1000
+    switch open 25
+    line absorbing 0.3 0.5 0.5 0.5
+    line absorbing 0.5 0.5 0.5 0.6
+    line absorbing 0.5 0.6 0.3 0.6
+    line absorbing 0.3 0.6 0.3 0.5
+
+shape lens rectangle
+    speed 1
+    conductivity 1000
+    line absorbing -0.25 0.02 0.25 0.02
+    line absorbing 0.25 0.02 0.25 0.08
+    line absorbing 0.25 0.08 -0.25 0.08
+    line absorbing -0.25 0.08 -0.25 0.02
+
+shape lens rectangle
+    speed 1
+    conductivity 1000
+    line absorbing -0.25 -0.08 0.25 -0.08
+    line absorbing 0.25 -0.08 0.25 -0.02
+    line absorbing 0.25 -0.02 -0.25 -0.02
+    line absorbing -0.25 -0.02 -0.25 -0.08
+
+shape lens rectangle
+    speed 1
+    line absorbing -0.25 -0.02 0.25 -0.02
+    line absorbing 0.25 -0.02 0.25 0.02
+    line absorbing 0.25 0.02 -0.25 0.02
+    line absorbing -0.25 0.02 -0.25 -0.02

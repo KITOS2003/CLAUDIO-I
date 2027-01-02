@@ -71,8 +71,11 @@ enum MeasureTool {
     MEASURE_NONE,
     MEASURE_PROBE,
     MEASURE_PROFILE,
-    MEASURE_VOLTAGE,
+    MEASURE_METER, // the first one of each MeterType, in the same order
+    MEASURE_VOLTAGE = MEASURE_METER,
     MEASURE_CURRENT,
+    MEASURE_CHARGE,
+    MEASURE_FLUX,
 };
 
 const int MAX_PROBES = 4;
@@ -85,12 +88,19 @@ struct ProbeSamples {
     int64_t count; // since the start, only the last ones are kept
 };
 
-// Between two points: the voltage from the first one to the second one, or the current that crosses the line
+// Between two points: the voltage from the first one to the second one, the current that crosses the line, or the charge or the magnetic flux in the rectangle between them
+enum MeterType {
+    METER_VOLTAGE,
+    METER_CURRENT,
+    METER_CHARGE,
+    METER_FLUX,
+    METER_TYPE_COUNT,
+};
 struct Meter {
-    bool is_current;
+    MeterType type;
     Vector2 ends[2];
 };
-const int MAX_METERS = 6;
+const int MAX_METERS = 8;
 
 // Like ProbeSamples
 struct MeterSamples {
@@ -98,6 +108,14 @@ struct MeterSamples {
     float values[MAX_METERS][MAX_PROBE_SAMPLES];
     float totals[MAX_METERS][MAX_PROBE_SAMPLES]; // of the currents, with the displacement one
     int64_t count;
+};
+
+// Energy that the batteries give and that turns into heat in each unit of time, see simulationElementPowers. Like ProbeSamples
+struct PowerSamples {
+    float times[MAX_PROBE_SAMPLES];
+    float batteries[MAX_PROBE_SAMPLES], heats[MAX_PROBE_SAMPLES]; // of everything
+    int64_t count;
+    double element_batteries[MAX_SHAPES], element_heats[MAX_SHAPES]; // of the last time
 };
 
 struct SimulationStatus {
@@ -200,6 +218,14 @@ struct Interface {
     Meter meters[MAX_METERS];
     int meter_count;
     MeterSamples* meter_samples;
+    int compared_meters[2]; // -1 for the ones that are chosen without asking
+    float measures_height; // of its window in the last frame
+    bool powers_are_shown;
+    PowerSamples* power_samples;
+    // Of each shape that conducts, where its name goes. Without cells it can't be seen
+    Vector2 element_places[MAX_SHAPES];
+    int element_cell_counts[MAX_SHAPES];
+    uint64_t toggled_switches; // the main program opens or closes them
     bool has_profile;
     Vector2 profile_ends[2];
     // Of the charges that the fields push. The main program only computes them while they are shown
@@ -279,7 +305,8 @@ void interfaceInitialize(Interface* interface, MemoryArena* arena, GLFWwindow* w
 // Returns false, leaving the scene as it was, and sets file_error if it fails.
 bool interfaceOpenScene(Interface* interface, const char* path, MemoryArena* scratch);
 // Saves the current amplitudes at the probes, call it when the simulation advances.
-void interfaceSampleProbes(Interface* interface);
+void interfaceSampleProbes(Interface* interface, ThreadPool* pool);
+void interfaceStartMeasures(Interface* interface); // after the simulation starts
 // Path of a new file or directory for what is saved, with a number that no other one has.
 void interfaceCapturePath(const Interface* interface, const char* suffix, char* path, size_t path_size);
 // Builds the whole interface of a frame, call it once per frame.

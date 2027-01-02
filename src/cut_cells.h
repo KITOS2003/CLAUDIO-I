@@ -45,6 +45,9 @@ struct SegmentMedia {
     float conductivity;    // mean in the fluid
     float push;            // the same for conductivity * push
     uint8_t lower, upper;  // the first and the last one, in CutCells.media
+    uint8_t lower_shape, upper_shape; // of the scene, for those two. 0 outside of the lenses
+    uint8_t switch_medium; // if there is a switch, or the one that conducts the most of them, 0 without any. And what it has of the means
+    float switch_conductivity, switch_push;
     uint8_t push_medium;   // the one of push. If there are batteries that change in time in another way, only the strongest one counts
 };
 
@@ -53,6 +56,7 @@ struct Medium {
     double density, stiffness, conductivity;
     Vector2 push; // the electromotive field, turned like the slopes: E is the slope turned 90 degrees clockwise
     double frequency, phase, rise_time; // of push in time, see Shape. The phase is in radians
+    int switch_shape; // one more than its index if it is a switch. Each one is another medium, they don't change together
 };
 
 static inline bool mediaChangeTogether(const Medium* a, const Medium* b) {

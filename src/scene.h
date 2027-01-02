@@ -120,6 +120,10 @@ struct Shape {
     // It is multiplied by cos(frequency * time + phase), with the phase in degrees, and while it starts also by something that goes up smoothly from 0 to 1. With 0 in all
     // of them it is always there, from the start
     double electromotive_frequency, electromotive_phase, electromotive_rise_time;
+    // Of a lens that conducts. While a switch is open it doesn't: it is an insulator with the same permittivity. It can be opened and closed at any moment, see
+    // simulationSetSwitch. And if switch_time is more than 0 it changes by itself then
+    int is_switch, starts_open; // 0 or 1
+    double switch_time;
     Motion motion;
 };
 

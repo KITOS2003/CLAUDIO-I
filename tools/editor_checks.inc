@@ -57,7 +57,7 @@ static void testInput(Interface* i, GLFWwindow*) {
     if (f == 144) s->damping = 0.5; CHORD(147, ImGuiKey_Q, false)
     if (f == 151) { expect(!i->should_quit && ImGui::IsPopupOpen("Unsaved changes", ImGuiPopupFlags_AnyPopup), "quitting with changes asks first"); }
     TAP(152, ImGuiKey_Escape) if (f == 156) expect(!i->should_quit && i->pending_action == FILE_ACTION_NONE && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup), "Esc cancels");
-    CHORD(157, ImGuiKey_O, false) if (f == 161) { expect(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup) && i->files->count == 39, "open dialog lists the scenes"); } TAP(162, ImGuiKey_Escape)
+    CHORD(157, ImGuiKey_O, false) if (f == 161) { expect(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup) && i->files->count == 40, "open dialog lists the scenes"); } TAP(162, ImGuiKey_Escape)
     if (f == 166) { memcpy(i->saved_scene, s, sizeof(Scene)); } TAP(167, ImGuiKey_N) if (f == 171) expect(strstr(i->path, "/scenes/") != nullptr, "N opens the next scene");
     if (f == 172) { i->settings.grid_size = 256; i->cells_per_vertex = 2; i->should_restart = true; } if (f == 176) expect(i->status.cells_per_side == 512, "the resolution can change while running");
     CHORD(178, ImGuiKey_N, false) if (f == 182) expect(s->shape_count == 0 && !i->path[0] && i->status.is_valid && i->is_editing, "new scene");
@@ -711,7 +711,7 @@ static void testInput20(Interface* i) {
     #define BROWSER_IS_OPEN ImGui::IsPopupOpen("Open scene", ImGuiPopupFlags_AnyPopup)
     #define HIGHLIGHTED (i->highlighted_file < 0 ? "" : l->entries[i->highlighted_file].name)
     if (f == 5) i->is_editing = false; CHORD(6, ImGuiKey_O, false)
-    if (f == 12) { expect(BROWSER_IS_OPEN && l->count == 39 && !strcmp(HIGHLIGHTED, "obstacles"), "it opens at the current scene"); expect(!strcmp(l->entries[0].category, "basics") && i->preview->shape_count == i->scene->shape_count && l->entries[0].description[0], "with its preview"); }
+    if (f == 12) { expect(BROWSER_IS_OPEN && l->count == 40 && !strcmp(HIGHLIGHTED, "obstacles"), "it opens at the current scene"); expect(!strcmp(l->entries[0].category, "basics") && i->preview->shape_count == i->scene->shape_count && l->entries[0].description[0], "with its preview"); }
     TAP(14, ImGuiKey_DownArrow) if (f == 18) expect(!strcmp(HIGHLIGHTED, "parabola"), "the arrows choose another");
     TAP(19, ImGuiKey_UpArrow) TAP(23, ImGuiKey_UpArrow) if (f == 27) expect(!strcmp(HIGHLIGHTED, "heart") && i->preview->shapes[0].type == SHAPE_CONTAINER, "in both directions");
     if (f == 28) io->AddInputCharactersUTF8("SMITH pur"); if (f == 34) expect(!strcmp(HIGHLIGHTED, "smith_purcell") && i->preview->pulse_count == 1 && i->preview->pulses[0].is_charge, "it finds words of the name");
@@ -734,15 +734,34 @@ static void testInput21(Interface* i) {
     ImGuiIO* io = &ImGui::GetIO(); static int frame; int f = ++frame; const MeterSamples* m = i->meter_samples; const Simulation* s = i->simulation; static int64_t count; double total;
     if (f == 1) i->is_editing = false;
     if (f == 5) i->measure_tool = MEASURE_VOLTAGE; DRAGFROM(5, -0.6, 0.7, 0.4, 0.5)
-    if (f == 20) { expect(i->meter_count == 1 && !i->meters[0].is_current && NEAR(i->meters[0].ends[0].x, -0.6) && NEAR(i->meters[0].ends[0].y, 0.7) && NEAR(i->meters[0].ends[1].x, 0.4) && NEAR(i->meters[0].ends[1].y, 0.5) && i->measure_tool == MEASURE_NONE, "a drag places a meter of voltage"); i->measure_tool = MEASURE_CURRENT; }
-    DRAGFROM(20, 0.5, -0.2, 0.5, -0.7) if (f == 36) { expect(i->meter_count == 2 && i->meters[1].is_current && NEAR(i->meters[1].ends[1].y, -0.7), "and one of current"); char a[8], b[8]; meterName(i, 0, a, 8); meterName(i, 1, b, 8); expect(!strcmp(a, "V1") && !strcmp(b, "A1"), "each kind has its numbers"); count = m->count; }
+    if (f == 20) { expect(i->meter_count == 1 && i->meters[0].type == METER_VOLTAGE && NEAR(i->meters[0].ends[0].x, -0.6) && NEAR(i->meters[0].ends[0].y, 0.7) && NEAR(i->meters[0].ends[1].x, 0.4) && NEAR(i->meters[0].ends[1].y, 0.5) && i->measure_tool == MEASURE_NONE, "a drag places a meter of voltage"); i->measure_tool = MEASURE_CURRENT; }
+    DRAGFROM(20, 0.5, -0.2, 0.5, -0.7) if (f == 36) { expect(i->meter_count == 2 && i->meters[1].type == METER_CURRENT && NEAR(i->meters[1].ends[1].y, -0.7), "and one of current"); char a[8], b[8]; meterName(i, 0, a, 8); meterName(i, 1, b, 8); expect(!strcmp(a, "V1") && !strcmp(b, "A1"), "each kind has its numbers"); count = m->count; }
     if (f == 50) { int last = (m->count - 1) % MAX_PROBE_SAMPLES; expect(m->count > count && m->times[last] == (float)s->time && m->values[0][last] == (float)simulationVoltage(s, i->meters[0].ends[0], i->meters[0].ends[1]), "they are sampled");
         expect(m->values[1][last] == (float)simulationLineCurrent(s, i->meters[1].ends[0], i->meters[1].ends[1], &total) && m->totals[1][last] == (float)total && isnan(m->totals[0][last]) && isnan(m->values[2][last]), "the current with the displacement too"); }
     DRAGFROM(52, 0.4, 0.5, 0.3, 0.2) if (f == 64) { expect(i->meter_count == 2 && NEAR(i->meters[0].ends[1].x, 0.3) && NEAR(i->meters[0].ends[1].y, 0.2) && NEAR(i->meters[0].ends[0].x, -0.6) && i->settings.top_down_view.center_x == 0, "an end can be dragged, and the view doesn't move"); expect(isnan(m->values[0][0]) && !isnan(m->values[1][(m->count - 1) % MAX_PROBE_SAMPLES]), "only what that one measured is forgotten"); }
     if (f == 66) { i->measure_tool = MEASURE_VOLTAGE; MOVE(-0.2, -0.5); } if (f == 68) DOWN; if (f == 70) UP; if (f == 73) { expect(i->meter_count == 2, "a click doesn't place one"); i->measure_tool = MEASURE_NONE; }
-    DRAGFROM(74, 0.3, 0.2, -0.6, 0.7) if (f == 86) expect(i->meter_count == 1 && i->meters[0].is_current && NEAR(i->meters[0].ends[1].y, -0.7) && !isnan(m->totals[0][(m->count - 1) % MAX_PROBE_SAMPLES]), "one is taken away with its ends together, and the others keep what they measured");
+    DRAGFROM(74, 0.3, 0.2, -0.6, 0.7) if (f == 86) expect(i->meter_count == 1 && i->meters[0].type == METER_CURRENT && NEAR(i->meters[0].ends[1].y, -0.7) && !isnan(m->totals[0][(m->count - 1) % MAX_PROBE_SAMPLES]), "one is taken away with its ends together, and the others keep what they measured");
     if (f == 88) { count = m->count; i->should_restart = true; } if (f == 94) { expect(m->count < count && i->meter_count == 1, "a restart keeps them and starts again"); }
     if (f == 96) test_saves_data = true; if (f == 100) { expect(saved(i, "_meters.csv"), "their data is saved");
         char line[512] = "", values[512] = ""; FILE* file = fopen(i->saved_message + 6, "r"); if (file) { fgets(line, 512, file); fgets(values, 512, file); fclose(file); } float a, b, c; expect(!strncmp(line, "time,A1 (", 9) && strstr(line, ",A1 with displacement") && sscanf(values, "%f,%f,%f", &a, &b, &c) == 3, "with a column for each value"); remove(i->saved_message + 6); }
     if (f == 102) { printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
+}
+
+// T22: switches, the power of the elements, and the meters of charge and flux
+static void testInput22(Interface* i) {
+    ImGuiIO* io = &ImGui::GetIO(); static int frame; int f = ++frame; Scene* s = i->scene; const Simulation* m = i->simulation; const Shape* shape = &s->shapes[1];
+    if (f == 5) { i->is_editing = true; s->shape_count = s->curve_count = s->pulse_count = 0; for (int k = 0; k < 2; k++) { sceneAddRectangle(s, SHAPE_LENS, 0, {{k ? 0.5 : -0.5, 0.2}, 0.3, 0.2, 0.0}); s->shapes[k].wave_speed = s->wave_speed; s->shapes[k].slope_ratio = 1.0; s->shapes[k].conductivity = 50.0; }
+        s->shapes[0].electromotive_field = 2.0; s->shapes[1].is_switch = s->shapes[1].starts_open = 1; i->should_restart = true; selectItems(i, {2, 0}); }
+    CHORD(8, ImGuiKey_D, false) if (f == 12) expect(s->shape_count == 3 && s->shapes[2].is_switch && s->shapes[2].starts_open, "the copy of a switch is one"); CHORD(13, ImGuiKey_Z, false)
+    if (f == 18) { i->is_editing = false; expect(i->status.is_valid && m->switches == 2 && m->closed_switches == 0, "a switch starts open"); }
+    CLICK(20, 0.5, 0.2) if (f == 26) { expect(m->closed_switches == 2 && i->settings.top_down_view.center_x == 0, "a click closes it"); expect(shape->starts_open && i->history_count > 0, "without changing the scene"); }
+    CLICK(28, 0.5, 0.2) if (f == 34) expect(m->closed_switches == 0, "and another one opens it"); CLICK(36, -0.5, 0.2) if (f == 42) { expect(m->closed_switches == 0, "nothing happens in other places"); i->toggled_switches = 2; }
+    if (f == 45) { expect(m->closed_switches == 2, "the panel does the same"); i->should_restart = true; } if (f == 50) { expect(m->closed_switches == 0, "a restart leaves it as it starts"); i->powers_are_shown = true; }
+    if (f == 60) { const PowerSamples* p = i->power_samples; int last = (p->count - 1) % MAX_PROBE_SAMPLES; expect(p->count > 3 && p->element_heats[0] > 0.0 && p->element_heats[1] < 1e-15 && p->batteries[last] == (float)p->element_batteries[0], "the power of each element is measured");
+        char a[8], b[8]; elementName(s, 0, a, 8); elementName(s, 1, b, 8); expect(!strcmp(a, "B1") && !strcmp(b, "S1") && NEAR(round(i->element_places[1].x * 10), 5) && i->element_cell_counts[0] > 0, "with their names and places"); i->powers_are_shown = false; i->measure_tool = MEASURE_CHARGE; }
+    DRAGFROM(61, -0.9, 0.5, -0.5, -0.1) if (f == 76) { expect(i->meter_count == 1 && i->meters[0].type == METER_CHARGE && m->closed_switches == 0, "a meter of charge"); i->measure_tool = MEASURE_FLUX; }
+    DRAGFROM(77, 0.2, -0.2, 0.5, 0.2) if (f == 92) { expect(i->meter_count == 2 && i->meters[1].type == METER_FLUX && m->closed_switches == 0, "one of flux, also over a switch"); double total; expect(meterValue(i, 0, &total) < 0.0 && meterValue(i, 0, &total) == simulationAreaCharge(m, i->meters[0].ends[0], i->meters[0].ends[1]), "the charge goes to the ends of a battery"); char a[8]; meterName(i, 1, a, 8); expect(!strcmp(a, "F1"), "with its name"); }
+    if (f == 93) { static float times[1000], values[1000], others[1000]; for (int k = 0; k < 1000; k++) { times[k] = 0.02f * k; values[k] = 0.5f + 3.0f * cosf(2.0f * times[k] + 0.3f); others[k] = k < 300 ? NAN : 0.01f * times[k]; }
+        Oscillation o = findOscillation(times, values, 1000); printf("       %f %f %f\n", o.frequency, o.effective, o.mean); expect(o.is_periodic && fabs(o.frequency - 2.0) < 1e-3 && fabs(o.effective - sqrt(4.75)) < 3e-3 && fabs(o.mean - 0.5) < 2e-3 && fabs(atan2(-o.sine, o.cosine) - 0.3) < 1e-2, "an oscillation is measured"); expect(!findOscillation(times, others, 1000).is_periodic && !findOscillation(times, others, 200).is_periodic && !findOscillation(times, values, 300).is_periodic, "only if it is one"); }
+    if (f == 94) { i->is_editing = true; selectItems(i, {2, 0}); s->shapes[1].conductivity = 0.0; } if (f == 97) { s->shapes[1].is_switch = s->shapes[1].starts_open = 0; } if (f == 100) { printf("%d failures\n", test_failures); fflush(stdout); _exit(0); }
 }

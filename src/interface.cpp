@@ -409,6 +409,34 @@ static void drawLenses(ImDrawList* draw_list, MemoryArena* scratch, const Interf
                     is_visible = true;
                 }
             }
+            // A switch: two points and what joins them, along its longest side
+            if (shape->is_switch) {
+                const double rotation = sceneShapeRotation(scene, i) * M_PI / 180.0;
+                const Vector2 center = sceneShapeCenter(scene, i);
+                double lengths[2] = {};
+                for (int j = 0; j < shape->curve_count * 16; j++) {
+                    const Curve* curve = &scene->curves[shape->first_curve + j / 16];
+                    const Vector2 point = curveEvaluate(curve, curve->t_start + (curve->t_end - curve->t_start) * (j % 16) / 16.0);
+                    for (int axis = 0; axis < 2; axis++) lengths[axis] = fmax(lengths[axis], fabs((point.x - center.x) * cos(rotation + 0.5 * M_PI * axis) + (point.y - center.y) * sin(rotation + 0.5 * M_PI * axis)));
+                }
+                const double angle = lengths[1] > lengths[0] ? rotation + 0.5 * M_PI : rotation, half_length = 0.6 * fmax(lengths[0], lengths[1]);
+                const bool is_open = interface->is_editing || !interface->status.is_valid ? shape->starts_open != 0 : !(interface->simulation->closed_switches >> i & 1);
+                const Vector2 ends[3] = {{-half_length, 0.0}, {half_length, 0.0}, {half_length * (2.0 * cos(0.6) - 1.0), 2.0 * half_length * sin(0.6)}};
+                ImVec2 places[3];
+                bool is_visible = true;
+                for (int j = 0; j < 3; j++) {
+                    const Vector2 point = placementPoint(&placement, {center.x + offset.x + ends[j].x * cos(angle) - ends[j].y * sin(angle), center.y + offset.y + ends[j].x * sin(angle) + ends[j].y * cos(angle)});
+                    float clip[4];
+                    for (int l = 0; l < 4; l++) clip[l] = view_projection->elements[0][l] * (float)point.x + view_projection->elements[1][l] * (float)point.y + view_projection->elements[3][l];
+                    is_visible = is_visible && clip[3] > 0.01f;
+                    places[j] = ImVec2(view_position.x + (0.5f + 0.5f * clip[0] / clip[3]) * view_size.x, view_position.y + (0.5f + 0.5f * clip[1] / clip[3]) * view_size.y);
+                }
+                for (int pass = 0; pass < 2 && is_visible; pass++) {
+                    const ImU32 color = pass == 0 ? IM_COL32(255, 255, 255, 230) : IM_COL32(25, 27, 33, 255);
+                    draw_list->AddLine(places[0], places[is_open ? 2 : 1], color, pass == 0 ? 6.0f : 3.0f);
+                    for (int j = 0; j < 2; j++) draw_list->AddCircleFilled(places[j], pass == 0 ? 6.0f : 4.5f, color);
+                }
+            }
             // The signs of the ends of a battery
             if (shape->electromotive_field > 0.0) {
                 const double angle = (sceneShapeRotation(scene, i) + shape->electromotive_direction) * M_PI / 180.0;
@@ -547,7 +575,7 @@ static void drawPreview(ImDrawList* draw_list, MemoryArena* scratch, const Scene
     draw_list->PopClipRect();
 }
 
-static const ImU32 METER_COLORS[MAX_METERS] = {IM_COL32(255, 205, 80, 255), IM_COL32(95, 215, 255, 255), IM_COL32(140, 230, 120, 255), IM_COL32(255, 130, 170, 255), IM_COL32(190, 150, 255, 255), IM_COL32(255, 160, 90, 255)};
+static const ImU32 METER_COLORS[MAX_METERS] = {IM_COL32(255, 205, 80, 255), IM_COL32(95, 215, 255, 255), IM_COL32(140, 230, 120, 255), IM_COL32(255, 130, 170, 255), IM_COL32(190, 150, 255, 255), IM_COL32(255, 160, 90, 255), IM_COL32(120, 160, 255, 255), IM_COL32(215, 220, 130, 255)};
 static const ImU32 PROBE_COLORS[MAX_PROBES] = {IM_COL32(255, 176, 32, 255), IM_COL32(64, 200, 120, 255), IM_COL32(220, 110, 255, 255), IM_COL32(60, 190, 255, 255)};
 
 // What is shown at a point. NaN in the solid and out of the grid.
@@ -610,17 +638,145 @@ static double meterValue(const Interface* interface, int index, double* total) {
     const Meter* meter = &interface->meters[index];
     *total = NAN;
     if (!interface->status.is_valid) return NAN;
-    return meter->is_current ? simulationLineCurrent(interface->simulation, meter->ends[0], meter->ends[1], total) : simulationVoltage(interface->simulation, meter->ends[0], meter->ends[1]);
+    const Simulation* simulation = interface->simulation;
+    switch (meter->type) {
+        case METER_VOLTAGE: return simulationVoltage(simulation, meter->ends[0], meter->ends[1]);
+        case METER_CURRENT: return simulationLineCurrent(simulation, meter->ends[0], meter->ends[1], total);
+        case METER_CHARGE: return simulationAreaCharge(simulation, meter->ends[0], meter->ends[1]);
+        default: return simulationAreaFlux(simulation, meter->ends[0], meter->ends[1]);
+    }
 }
 
 // V1, V2, A1... each kind has its own numbers
 static void meterName(const Interface* interface, int index, char* name, size_t name_size) {
     int number = 1;
-    for (int i = 0; i < index; i++) number += interface->meters[i].is_current == interface->meters[index].is_current;
-    snprintf(name, name_size, "%c%d", interface->meters[index].is_current ? 'A' : 'V', number);
+    for (int i = 0; i < index; i++) number += interface->meters[i].type == interface->meters[index].type;
+    snprintf(name, name_size, "%c%d", "VAQF"[interface->meters[index].type], number);
 }
 
-void interfaceSampleProbes(Interface* interface) {
+// B1 a battery, S1 a switch, and R1 the other ones that conduct, also the wires
+static void elementName(const Scene* scene, int index, char* name, size_t name_size) {
+    const auto kindOf = [=](const Shape* shape) { return shape->conductivity == 0.0 ? ' ' : shape->electromotive_field > 0.0 ? 'B' : shape->is_switch ? 'S' : 'R'; };
+    int number = 1;
+    for (int i = 0; i < index; i++) number += kindOf(&scene->shapes[i]) == kindOf(&scene->shapes[index]);
+    snprintf(name, name_size, "%c%d", kindOf(&scene->shapes[index]), number);
+}
+
+// The switch at a point or closer to it than reach. -1 if there is none
+static int switchAt(const Simulation* simulation, Vector2 point, double reach) {
+    const int n = simulation->cells_per_side;
+    for (int i = 0; i < 9 && simulation->switches != 0; i++) {
+        const double angle = 0.25 * M_PI * i, distance = i == 0 ? 0.0 : reach;
+        const double x = (point.x + distance * cos(angle) + 1.0) / simulation->cell_size, y = (point.y + distance * sin(angle) + 1.0) / simulation->cell_size;
+        if (!(x >= 0.0 && x < n && y >= 0.0 && y < n)) continue;
+        const int shape = simulation->conductor_shapes[(size_t)y * n + (size_t)x];
+        if (shape > 0 && (simulation->switches >> (shape - 1) & 1)) return shape - 1;
+    }
+    return -1;
+}
+
+void interfaceStartMeasures(Interface* interface) {
+    const Simulation* simulation = interface->simulation;
+    const int n = simulation->cells_per_side, step = (n + 255) / 256;
+    memset(interface->element_cell_counts, 0, sizeof(interface->element_cell_counts));
+    if (!simulation->has_conductors) return;
+    Vector2 centers[MAX_SHAPES] = {};
+    double closest[MAX_SHAPES];
+    for (double& distance : closest) distance = INFINITY;
+    const auto positionOf = [=](int i) { return (i + 0.5) * simulation->cell_size - 1.0; };
+    // The cell that is closest to the mean of all of them, and not at its border if there is any other
+    for (int pass = 0; pass < 2; pass++) {
+        for (int row = step / 2; row < n; row += step) {
+            for (int column = step / 2; column < n; column += step) {
+                const uint8_t* shape = &simulation->conductor_shapes[(size_t)row * n + column];
+                if (*shape == 0) continue;
+                const int index = *shape - 1;
+                const double x = positionOf(column), y = positionOf(row);
+                if (pass == 0) {
+                    centers[index] = {centers[index].x + x, centers[index].y + y};
+                    interface->element_cell_counts[index]++;
+                    continue;
+                }
+                const int margin = n / 50, count = interface->element_cell_counts[index];
+                const bool is_inside = column >= margin && column + margin < n && row >= margin && row + margin < n && shape[-margin] == *shape && shape[margin] == *shape
+                    && shape[-(ptrdiff_t)margin * n] == *shape && shape[(ptrdiff_t)margin * n] == *shape;
+                const double distance = hypot(x - centers[index].x / count, y - centers[index].y / count) + (is_inside ? 0.0 : 10.0);
+                if (distance < closest[index]) closest[index] = distance, interface->element_places[index] = {x, y};
+            }
+        }
+    }
+}
+
+// What alternates in the samples of a meter, if it does. NaN at the start is skipped
+struct Oscillation {
+    bool is_periodic;
+    double frequency;    // angular
+    double start, end;   // a whole number of periods
+    double effective;    // square root of the mean of the square
+    double mean;
+    double cosine, sine; // of the time. Both are the whole wave
+};
+
+// Between two times, with a frequency
+static void fitOscillation(const float* times, const float* values, int count, double start, double end, double frequency, Oscillation* result) {
+    double sums[4] = {};
+    for (int i = 0; i + 1 < count; i++) {
+        const double first_time = times[i], last_time = times[i + 1], low = fmax(first_time, start), high = fmin(last_time, end);
+        if (!(high > low) || isnan(values[i]) || isnan(values[i + 1])) continue;
+        // Simpson in each interval, with the values in a line
+        for (int j = 0; j < 3; j++) {
+            const double time = low + 0.5 * j * (high - low), weight = (j == 1 ? 4.0 : 1.0) / 6.0 * (high - low) / (end - start);
+            const double value = values[i] + ((double)values[i + 1] - (double)values[i]) * (time - first_time) / (last_time - first_time);
+            sums[0] += weight * value;
+            sums[1] += weight * value * value;
+            sums[2] += 2.0 * weight * value * cos(frequency * time);
+            sums[3] += 2.0 * weight * value * sin(frequency * time);
+        }
+    }
+    *result = {true, frequency, start, end, sqrt(sums[1]), sums[0], sums[2], sums[3]};
+}
+
+// The frequency is the one of the times that it goes up through its middle
+static Oscillation findOscillation(const float* times, const float* values, int count) {
+    Oscillation result = {};
+    double lowest = INFINITY, highest = -INFINITY;
+    for (int i = 0; i < count; i++) {
+        if (isnan(values[i])) continue;
+        lowest = fmin(lowest, (double)values[i]), highest = fmax(highest, (double)values[i]);
+    }
+    const double middle = 0.5 * (lowest + highest), margin = 0.15 * (highest - lowest);
+    if (!(margin > 1e-5 * fabs(middle)) || !(margin > 0.0)) return result;
+    bool was_low = false;
+    double crossing = 0.0, first = 0.0, last = 0.0, shortest = INFINITY, longest = 0.0;
+    int crossing_count = 0, sample_count = 0;
+    for (int i = 1; i < count; i++) {
+        if (isnan(values[i]) || isnan(values[i - 1])) continue;
+        sample_count += crossing_count > 0;
+        const double before = values[i - 1], value = values[i];
+        if (before < middle && value >= middle) crossing = times[i - 1] + (middle - before) / (value - before) * ((double)times[i] - (double)times[i - 1]);
+        was_low = was_low || value < middle - margin;
+        if (!was_low || value < middle + margin) continue;
+        was_low = false;
+        if (crossing_count++ == 0) first = crossing;
+        else shortest = fmin(shortest, crossing - last), longest = fmax(longest, crossing - last);
+        last = crossing;
+    }
+    if (crossing_count < 3 || longest > 1.15 * shortest || sample_count < 12 * (crossing_count - 1)) return result;
+    fitOscillation(times, values, count, first, last, 2.0 * M_PI * (crossing_count - 1) / (last - first), &result);
+    return result;
+}
+
+void interfaceSampleProbes(Interface* interface, ThreadPool* pool) {
+    if (interface->powers_are_shown && interface->simulation->has_conductors) {
+        PowerSamples* samples = interface->power_samples;
+        simulationElementPowers(interface->simulation, pool, interface->thread_count, samples->element_heats, samples->element_batteries);
+        const int position = (int)(samples->count++ % MAX_PROBE_SAMPLES);
+        double battery = 0.0, heat = 0.0;
+        for (int i = 0; i < MAX_SHAPES; i++) battery += samples->element_batteries[i], heat += samples->element_heats[i];
+        samples->times[position] = (float)interface->simulation->time;
+        samples->batteries[position] = (float)battery;
+        samples->heats[position] = (float)heat;
+    }
     if (interface->meter_count > 0) {
         MeterSamples* samples = interface->meter_samples;
         const int position = (int)(samples->count++ % MAX_PROBE_SAMPLES);
@@ -765,14 +921,14 @@ static void plotEnd(const PlotFrame* plot) {
 }
 
 // Lines with the values under the mouse. The axis of y goes from zero, or is the same in both directions, up to the highest value.
-static void drawPlot(const char* x_label, const char* y_label, const PlotLine* lines, int line_count, float first_x, float last_x, bool has_negatives) {
+static void drawPlot(const char* x_label, const char* y_label, const PlotLine* lines, int line_count, float first_x, float last_x, bool has_negatives, float height = 100.0f) {
     float range = 0.0f;
     for (int i = 0; i < line_count; i++) {
         for (int j = 0; j < lines[i].count; j++) range = fmaxf(range, fabsf(lines[i].y[j])); // ignores NaN
     }
     if (range == 0.0f || !isfinite(range)) range = 1.0f;
     range *= 1.08f;
-    const PlotFrame plot = plotBegin({x_label, first_x, last_x}, {y_label, has_negatives ? -range : 0.0, range}, 100.0f);
+    const PlotFrame plot = plotBegin({x_label, first_x, last_x}, {y_label, has_negatives ? -range : 0.0, range}, height);
     ImDrawList* draw_list = plot.draw_list;
     for (int i = 0; i < line_count; i++) {
         for (int j = 0; j + 1 < lines[i].count && lines[i].is_filled; j++) {
@@ -1131,6 +1287,20 @@ static void lensSliders(Scene* scene, uint64_t shapes) {
             ImGui::SetItemTooltip("How long it takes to start, smoothly. With 0 it is there at once, and that sends a wave");
         }
     }
+    bool changes_switch = false, changes_start = false, changes_time = false, is_switch = false, starts_closed = true;
+    double switch_time = 0.0;
+    if (lowest[3] > 0.0 && last_lens >= 0) {
+        const Shape* shape = &scene->shapes[last_lens];
+        is_switch = shape->is_switch != 0, starts_closed = shape->starts_open == 0, switch_time = shape->switch_time;
+        changes_switch = ImGui::Checkbox("Switch", &is_switch);
+        ImGui::SetItemTooltip("It can be opened and closed with a click while the simulation runs. Open it doesn't conduct");
+        if (is_switch) {
+            ImGui::SameLine();
+            changes_start = ImGui::Checkbox("Starts closed", &starts_closed);
+            changes_time = numberSlider("Changes at", &switch_time, 0.0, 100.0, 0.0, 1e6, switch_time > 0.0 ? "%.4g" : "never", ImGuiSliderFlags_Logarithmic, 0.0);
+            ImGui::SetItemTooltip("The time when it opens or closes by itself. With 0 it only changes with a click");
+        }
+    }
     // They use the current index of each lens, changing it later only changes the permittivity of the dielectric ones
     const bool is_only_magnetic = ImGui::Button("Magnetic");
     ImGui::SetItemTooltip("Permittivity of 1: only the permeability is different, the square of the index");
@@ -1152,6 +1322,11 @@ static void lensSliders(Scene* scene, uint64_t shapes) {
         if (changes_conductivity) shape->conductivity = values[3];
         if (changes_field) shape->electromotive_field = field;
         if (changes_direction) shape->electromotive_direction = direction;
+        if (changes_switch) shape->is_switch = is_switch;
+        if (changes_start) shape->starts_open = !starts_closed;
+        if (changes_time) shape->switch_time = switch_time;
+        if (shape->conductivity == 0.0) shape->is_switch = 0;
+        if (!shape->is_switch) shape->starts_open = 0, shape->switch_time = 0.0;
         if (changes_wave[0]) shape->electromotive_frequency = wave[0];
         if (changes_wave[1]) shape->electromotive_phase = wave[1];
         if (changes_wave[2]) shape->electromotive_rise_time = wave[2];
@@ -1208,6 +1383,8 @@ void interfaceInitialize(Interface* interface, MemoryArena* arena, GLFWwindow* w
     interface->clipboard = memoryArenaPushArray<Scene>(arena, 1);
     interface->probe_samples = memoryArenaPushArray<ProbeSamples>(arena, 1);
     interface->meter_samples = memoryArenaPushArray<MeterSamples>(arena, 1);
+    interface->power_samples = memoryArenaPushArray<PowerSamples>(arena, 1);
+    interface->compared_meters[0] = interface->compared_meters[1] = -1;
     interface->files = memoryArenaPushArray<SceneFileList>(arena, 1);
     interface->preview = memoryArenaPushArray<Scene>(arena, 1);
     interface->settings.top_down_view = {0.0f, 0.0f, 1.0f};
@@ -1563,6 +1740,24 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             if (status->notice && interface->simulation_device == SIMULATION_DEVICE_GRAPHICS) ImGui::TextWrapped("%s", status->notice);
         }
 
+        if (interface->status.is_valid && interface->simulation->switches != 0) {
+            ImGui::SeparatorText("Switches");
+            const Simulation* simulation = interface->simulation;
+            for (int i = 0; i < interface->scene->shape_count; i++) {
+                if (!(simulation->switches >> i & 1)) continue;
+                char name[8], label[32];
+                elementName(interface->scene, i, name, sizeof(name));
+                bool is_closed = (simulation->closed_switches ^ interface->toggled_switches) >> i & 1;
+                snprintf(label, sizeof(label), "%s %s###%s", name, is_closed ? "closed" : "open", name);
+                if (ImGui::Checkbox(label, &is_closed)) interface->toggled_switches ^= (uint64_t)1 << i;
+                ImGui::SetItemTooltip("Closed it conducts, open it doesn't. In 2D a click on it does the same");
+                if (isfinite(simulation->switch_times[i])) {
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("changes at %.4g", simulation->switch_times[i]);
+                }
+            }
+        }
+
         ImGui::SeparatorText("Resolution");
         char label[32];
         snprintf(label, sizeof(label), "%u x %u", settings->grid_size, settings->grid_size);
@@ -1722,17 +1917,25 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 ImGui::SetItemTooltip(i == MEASURE_PROBE ? "Click a point of the view to plot its magnetic field" : "Drag a line in the view to plot what is shown along it,\nand measure the energy that crosses it");
                 if (is_active) ImGui::PopStyleColor();
             }
-            for (int i = MEASURE_VOLTAGE; i <= MEASURE_CURRENT; i++) {
+            for (int type = 0; type < METER_TYPE_COUNT; type++) {
+                static const char* const NAMES[METER_TYPE_COUNT] = {"Voltage", "Current", "Charge", "Flux"};
+                static const char* const TOOLTIPS[METER_TYPE_COUNT] = {
+                    "Drag a line in the view from a point to another, to measure the voltage between them: the integral of\nthe electric field. While the magnetic field changes it also depends on where the line goes",
+                    "Drag a line in the view to measure all the current that crosses it, like across a wire.\nIt is the one of conductors and of moving charges",
+                    "Drag a rectangle in the view to measure all the charge that it has inside, like a plate of a capacitor.\nIts sides can't cross obstacles",
+                    "Drag a rectangle in the view to measure the magnetic flux through it, like the inside of a circuit.\nWhen it changes there is a voltage around it",
+                };
+                const int i = MEASURE_METER + type;
                 const bool is_active = interface->measure_tool == i;
-                ImGui::SameLine();
+                if (type != METER_CHARGE) ImGui::SameLine();
                 if (is_active) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_HeaderActive));
                 ImGui::BeginDisabled(interface->meter_count == MAX_METERS);
-                if (ImGui::Button(i == MEASURE_VOLTAGE ? "Voltage" : "Current")) interface->measure_tool = is_active ? MEASURE_NONE : (MeasureTool)i;
+                if (ImGui::Button(NAMES[type])) interface->measure_tool = is_active ? MEASURE_NONE : (MeasureTool)i;
                 ImGui::EndDisabled();
-                ImGui::SetItemTooltip(i == MEASURE_VOLTAGE ? "Drag a line in the view from a point to another, to measure the voltage between them: the integral of\nthe electric field. While the magnetic field changes it also depends on where the line goes"
-                                                           : "Drag a line in the view to measure all the current that crosses it, like across a wire.\nIt is the one of conductors and of moving charges");
+                ImGui::SetItemTooltip("%s", TOOLTIPS[type]);
                 if (is_active) ImGui::PopStyleColor();
             }
+            ImGui::SameLine();
             ImGui::BeginDisabled(interface->probe_count == 0 && !interface->has_profile && interface->meter_count == 0);
             if (ImGui::Button("Save data")) saves_data = true;
             ImGui::SetItemTooltip("In text files, in the directory captures");
@@ -1743,8 +1946,13 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 interface->has_profile = false;
                 interface->meter_count = 0;
                 interface->meter_samples->count = 0;
+                interface->compared_meters[0] = interface->compared_meters[1] = -1;
             }
             ImGui::EndDisabled();
+            if (interface->status.is_valid && interface->simulation->has_conductors) {
+                if (ImGui::Checkbox("Power of each element", &interface->powers_are_shown)) interface->power_samples->count = 0;
+                ImGui::SetItemTooltip("What each battery gives and what each conductor turns into heat, with their names in the view");
+            }
         }
         bool has_free_charges = false;
         for (int i = 0; i < interface->scene->pulse_count; i++) has_free_charges = has_free_charges || (interface->scene->pulses[i].is_charge && interface->scene->pulses[i].motion.free_mass > 0.0);
@@ -2811,6 +3019,10 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             }
         }
 
+        const int hovered_switch = view_is_hovered && !interface->is_editing && interface->measure_tool == MEASURE_NONE && interface->drag == DRAG_NONE && interface->status.is_valid && interface->simulation->switches != 0
+            ? switchAt(interface->simulation, mouse, 0.5 * pick_distance) : -1;
+        if (hovered_switch >= 0) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+
         // Start dragging something
         const bool can_place = interface->tool >= TOOL_CIRCLE && (interface->tool >= TOOL_PULSE ? can_add_pulse : interface->tool == TOOL_GRATING ? can_add_grating : can_add_shape);
         if (view_was_clicked) {
@@ -2829,10 +3041,10 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                     interface->drag_point = 1;
                     interface->has_profile = true;
                     interface->profile_ends[0] = interface->profile_ends[1] = mouse;
-                } else if ((interface->measure_tool == MEASURE_VOLTAGE || interface->measure_tool == MEASURE_CURRENT) && interface->meter_count < MAX_METERS) {
+                } else if (interface->measure_tool >= MEASURE_METER && interface->meter_count < MAX_METERS) {
                     interface->drag = DRAG_METER;
                     interface->drag_point = 2 * interface->meter_count + 1;
-                    interface->meters[interface->meter_count++] = {interface->measure_tool == MEASURE_CURRENT, {mouse, mouse}};
+                    interface->meters[interface->meter_count++] = {(MeterType)(interface->measure_tool - MEASURE_METER), {mouse, mouse}};
                 } else {
                     for (int i = 0; i < 2 * interface->meter_count; i++) {
                         const Vector2 end = interface->meters[i / 2].ends[i % 2];
@@ -2849,6 +3061,10 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                         if (hypot(interface->probes[i].x - mouse.x, interface->probes[i].y - mouse.y) > 1.5 * pick_distance) continue;
                         interface->drag = DRAG_PROBE;
                         interface->drag_point = i;
+                    }
+                    if (interface->drag == DRAG_VIEW && hovered_switch >= 0) {
+                        interface->drag = DRAG_NONE;
+                        interface->toggled_switches ^= (uint64_t)1 << hovered_switch;
                     }
                     if (interface->drag == DRAG_VIEW && picked == SELECTION_SHAPE) {
                         Vector2 target_shift;
@@ -2970,6 +3186,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                     memcpy(samples->values[i], samples->values[i + 1], sizeof(samples->values[i]));
                     memcpy(samples->totals[i], samples->totals[i + 1], sizeof(samples->totals[i]));
                 }
+                interface->compared_meters[0] = interface->compared_meters[1] = -1;
             }
         }
         if (!view_is_active) interface->drag = DRAG_NONE;
@@ -3872,10 +4089,16 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 const float x = ends[1].x - ends[0].x, y = ends[1].y - ends[0].y, length = fmaxf(hypotf(x, y), 1e-3f);
                 double total;
                 const double value = meterValue(interface, i, &total);
-                draw_list->AddLine(ends[0], ends[1], outline, 4.5f);
-                draw_list->AddLine(ends[0], ends[1], METER_COLORS[i], 2.5f);
+                if (meter->type == METER_CHARGE || meter->type == METER_FLUX) {
+                    const ImVec2 low = ImVec2(fminf(ends[0].x, ends[1].x), fminf(ends[0].y, ends[1].y)), high = ImVec2(fmaxf(ends[0].x, ends[1].x), fmaxf(ends[0].y, ends[1].y));
+                    draw_list->AddRect(low, high, outline, 0.0f, 4.5f);
+                    draw_list->AddRect(low, high, METER_COLORS[i], 0.0f, 2.5f);
+                } else {
+                    draw_list->AddLine(ends[0], ends[1], outline, 4.5f);
+                    draw_list->AddLine(ends[0], ends[1], METER_COLORS[i], 2.5f);
+                }
                 const ImVec2 middle = ImVec2(0.5f * (ends[0].x + ends[1].x), 0.5f * (ends[0].y + ends[1].y));
-                if (meter->is_current && length > 20.0f && fabs(value) > 0.0) {
+                if (meter->type == METER_CURRENT && length > 20.0f && fabs(value) > 0.0) {
                     // Towards where the current goes
                     const float side = value > 0.0 ? 1.0f : -1.0f;
                     const ImVec2 along = ImVec2(x / length, y / length), across = ImVec2(side * along.y, -side * along.x), tip = ImVec2(middle.x + 13.0f * across.x, middle.y + 13.0f * across.y);
@@ -3886,7 +4109,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 for (int j = 0; j < 2; j++) {
                     draw_list->AddCircleFilled(ends[j], 7.5f, outline);
                     draw_list->AddCircleFilled(ends[j], 6.0f, METER_COLORS[i]);
-                    if (meter->is_current) continue;
+                    if (meter->type != METER_VOLTAGE) continue;
                     draw_list->AddRectFilled(ImVec2(ends[j].x - 3.5f, ends[j].y - 0.75f), ImVec2(ends[j].x + 3.5f, ends[j].y + 0.75f), outline);
                     if (j == 0) draw_list->AddRectFilled(ImVec2(ends[j].x - 0.75f, ends[j].y - 3.5f), ImVec2(ends[j].x + 0.75f, ends[j].y + 3.5f), outline);
                 }
@@ -3894,9 +4117,20 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 meterName(interface, i, name, sizeof(name));
                 snprintf(label, sizeof(label), "%s  %.3g", name, value);
                 // At the right of the highest end, far from the line
-                const ImVec2 text_size = ImGui::CalcTextSize(label), high = ends[0].y < ends[1].y ? ends[0] : ends[1], place = ImVec2(high.x + 12.0f, high.y - text_size.y - 6.0f);
+                const ImVec2 text_size = ImGui::CalcTextSize(label), high = meter->type == METER_CHARGE || meter->type == METER_FLUX ? ImVec2(fmaxf(ends[0].x, ends[1].x), fminf(ends[0].y, ends[1].y)) : ends[0].y < ends[1].y ? ends[0] : ends[1], place = ImVec2(high.x + 12.0f, high.y - text_size.y - 6.0f);
                 draw_list->AddRectFilled(ImVec2(place.x - 5.0f, place.y - 2.0f), ImVec2(place.x + text_size.x + 5.0f, place.y + text_size.y + 2.0f), IM_COL32(20, 22, 28, 215), 4.0f);
                 draw_list->AddText(place, METER_COLORS[i], label);
+            }
+            if (interface->powers_are_shown && interface->status.is_valid && interface->simulation->has_conductors) {
+                for (int i = 0; i < scene->shape_count; i++) {
+                    if (interface->element_cell_counts[i] == 0) continue;
+                    char name[8];
+                    elementName(scene, i, name, sizeof(name));
+                    const ImVec2 text_size = ImGui::CalcTextSize(name), center = ImVec2(origin.x + (float)interface->element_places[i].x * pixels_per_unit, origin.y - (float)interface->element_places[i].y * pixels_per_unit + (name[0] == 'S' ? 20.0f : 0.0f)); // under what shows if it is open
+                    const ImVec2 place = ImVec2(center.x - 0.5f * text_size.x, center.y - 0.5f * text_size.y);
+                    draw_list->AddRectFilled(ImVec2(place.x - 4.0f, place.y - 1.0f), ImVec2(place.x + text_size.x + 4.0f, place.y + text_size.y + 1.0f), IM_COL32(20, 22, 28, 200), 4.0f);
+                    draw_list->AddText(place, IM_COL32(235, 237, 242, 255), name);
+                }
             }
             if (interface->measure_tool != MEASURE_NONE && view_is_hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
         }
@@ -4092,6 +4326,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
 
         ImGui::SetNextWindowPos(ImVec2(view_position.x + 12.0f, view_position.y + view_size.y - 12.0f), ImGuiCond_FirstUseEver, ImVec2(0.0f, 1.0f));
         // It appears while the first measure is being dragged. With the focus it would interrupt it
+        ImGui::SetNextWindowSizeConstraints(ImVec2(0.0f, 0.0f), ImVec2(INFINITY, fmaxf(view_size.y - 24.0f, 100.0f)));
         if (ImGui::Begin("Measures", nullptr, ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoFocusOnAppearing)) {
             ImGui::Dummy(ImVec2(380.0f, 0.0f));
             if (interface->probe_count > 0) {
@@ -4103,38 +4338,139 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 for (int i = 0; i < interface->probe_count; i++) lines[i] = {times + first, values + i * MAX_PROBE_SAMPLES + first, sample_count - first, PROBE_COLORS[i]};
                 drawPlot("time", "Magnetic field", lines, interface->probe_count, first_time, first_time + interface->shown_probe_time, true);
             }
-            for (int kind = 0; kind < 2; kind++) {
-                const float last_time = meter_sample_count > 0 ? meter_times[meter_sample_count - 1] : 0.0f, first_time = fmaxf(last_time - interface->shown_probe_time, 0.0f);
-                int first = 0, line_count = 0;
-                while (first < meter_sample_count && meter_times[first] < first_time) first++;
+            const float last_meter_time = meter_sample_count > 0 ? meter_times[meter_sample_count - 1] : 0.0f, first_meter_time = fmaxf(last_meter_time - interface->shown_probe_time, 0.0f);
+            int first_sample = 0;
+            while (first_sample < meter_sample_count && meter_times[first_sample] < first_meter_time) first_sample++;
+            const int shown_sample_count = meter_sample_count - first_sample;
+            Oscillation oscillations[MAX_METERS];
+            for (int i = 0; i < interface->meter_count; i++) oscillations[i] = findOscillation(meter_times + first_sample, meter_values + i * MAX_PROBE_SAMPLES + first_sample, shown_sample_count);
+            int type_count = 0;
+            for (int type = 0; type < METER_TYPE_COUNT; type++) {
+                bool has_type = false;
+                for (int i = 0; i < interface->meter_count; i++) has_type = has_type || interface->meters[i].type == type;
+                type_count += has_type;
+            }
+            for (int type = 0; type < METER_TYPE_COUNT; type++) {
+                static const char* const AXES[METER_TYPE_COUNT] = {"Voltage", "Current", "Charge", "Flux"};
                 PlotLine lines[MAX_METERS];
+                int line_count = 0;
                 for (int i = 0; i < interface->meter_count; i++) {
-                    if (interface->meters[i].is_current == (kind == 1)) lines[line_count++] = {meter_times + first, meter_values + i * MAX_PROBE_SAMPLES + first, meter_sample_count - first, METER_COLORS[i]};
+                    if (interface->meters[i].type == type) lines[line_count++] = {meter_times + first_sample, meter_values + i * MAX_PROBE_SAMPLES + first_sample, shown_sample_count, METER_COLORS[i]};
                 }
                 if (line_count == 0) continue;
-                ImGui::TextDisabled(kind == 0 ? "Voltage from the + end to the - one, time" : "Current across the lines, time");
-                ImGui::PushID(kind);
-                drawPlot("time", kind == 0 ? "Voltage" : "Current", lines, line_count, first_time, first_time + interface->shown_probe_time, true);
-                ImGui::PopID();
+                ImGui::PushID(type);
+                drawPlot("time", AXES[type], lines, line_count, first_meter_time, first_meter_time + interface->shown_probe_time, true, type_count > 1 ? 60.0f : 100.0f);
                 for (int i = 0; i < interface->meter_count; i++) {
-                    if (interface->meters[i].is_current != (kind == 1)) continue;
+                    Meter* meter = &interface->meters[i];
+                    if (meter->type != type) continue;
                     double total;
                     const double value = meterValue(interface, i, &total);
                     char name[8];
                     meterName(interface, i, name, sizeof(name));
-                    float lowest = INFINITY, highest = -INFINITY; // ignores NaN
-                    for (int j = first; j < meter_sample_count; j++) lowest = fminf(lowest, meter_values[i * MAX_PROBE_SAMPLES + j]), highest = fmaxf(highest, meter_values[i * MAX_PROBE_SAMPLES + j]);
+                    ImGui::PushID(i);
+                    ImGui::AlignTextToFramePadding();
                     ImGui::TextColored(ImColor(METER_COLORS[i]), "%s  %.4g", name, value);
-                    if (kind == 1) {
+                    if (type == METER_CURRENT) {
                         ImGui::SameLine(100.0f);
                         ImGui::Text("total %.4g", total);
                         ImGui::SetItemTooltip("With the displacement current, that is the change of the electric field: it also goes between the plates\nof a capacitor. If the line crosses an obstacle it isn't right");
                     }
+                    float lowest = INFINITY, highest = -INFINITY; // ignores NaN
+                    for (int j = first_sample; j < meter_sample_count; j++) lowest = fminf(lowest, meter_values[i * MAX_PROBE_SAMPLES + j]), highest = fmaxf(highest, meter_values[i * MAX_PROBE_SAMPLES + j]);
                     if (lowest <= highest) {
-                        ImGui::SameLine(210.0f);
-                        ImGui::TextDisabled("from %.3g to %.3g", lowest, highest);
+                        ImGui::SameLine(200.0f);
+                        ImGui::TextDisabled("%.3g to %.3g", lowest, highest);
                         ImGui::SetItemTooltip("The lowest and the highest one of the time shown");
                     }
+                    if (type == METER_VOLTAGE || type == METER_CURRENT) {
+                        ImGui::SameLine(332.0f);
+                        if (ImGui::SmallButton("Turn")) {
+                            const Vector2 end = meter->ends[0];
+                            meter->ends[0] = meter->ends[1], meter->ends[1] = end;
+                            for (int j = 0; j < MAX_PROBE_SAMPLES; j++) interface->meter_samples->values[i][j] *= -1.0f, interface->meter_samples->totals[i][j] *= -1.0f;
+                        }
+                        ImGui::SetItemTooltip("Measures it in the opposite direction");
+                    }
+                    if (oscillations[i].is_periodic) {
+                        ImGui::TextDisabled("     effective %.4g, frequency %.4g rad/s", oscillations[i].effective, oscillations[i].frequency);
+                        ImGui::SetItemTooltip("It alternates. The effective value is the square root of the mean of its square, in whole periods of the time shown:\na constant one like that would give the same power");
+                    }
+                    ImGui::PopID();
+                }
+                ImGui::PopID();
+            }
+            if (interface->meter_count > 1) {
+                // Without a choice, a voltage with a current, or what there is
+                int chosen[2] = {interface->compared_meters[0], interface->compared_meters[1]};
+                if (chosen[0] < 0 || chosen[1] < 0) {
+                    const MeterType pairs[3][2] = {{METER_VOLTAGE, METER_CURRENT}, {METER_CHARGE, METER_VOLTAGE}, {METER_FLUX, METER_CURRENT}};
+                    chosen[0] = 0, chosen[1] = 1;
+                    for (int pair = 2; pair >= 0; pair--) {
+                        int found[2] = {-1, -1};
+                        for (int i = 0; i < 2 * interface->meter_count; i++) if (found[i % 2] < 0 && interface->meters[i / 2].type == pairs[pair][i % 2]) found[i % 2] = i / 2;
+                        if (found[0] >= 0 && found[1] >= 0) chosen[0] = found[0], chosen[1] = found[1];
+                    }
+                }
+                ImGui::TextDisabled("Compare");
+                for (int j = 0; j < 2; j++) {
+                    char name[8];
+                    meterName(interface, chosen[j], name, sizeof(name));
+                    ImGui::SameLine(j == 0 ? 90.0f : 0.0f);
+                    if (j == 1) ImGui::TextUnformatted("with"), ImGui::SameLine();
+                    ImGui::PushID(j);
+                    ImGui::SetNextItemWidth(70.0f);
+                    if (ImGui::BeginCombo("##compared", name)) {
+                        for (int i = 0; i < interface->meter_count; i++) {
+                            meterName(interface, i, name, sizeof(name));
+                            if (ImGui::Selectable(name, i == chosen[j])) chosen[j] = i, interface->compared_meters[0] = chosen[0], interface->compared_meters[1] = chosen[1];
+                        }
+                        ImGui::EndCombo();
+                    }
+                    ImGui::PopID();
+                }
+                MeterType types[2] = {interface->meters[chosen[0]].type, interface->meters[chosen[1]].type};
+                const auto areThese = [&](MeterType first, MeterType second) {
+                    if (types[0] == second && types[1] == first) {
+                        const int other = chosen[0];
+                        chosen[0] = chosen[1], chosen[1] = other;
+                        types[0] = first, types[1] = second;
+                    }
+                    return types[0] == first && types[1] == second;
+                };
+                const bool is_impedance = areThese(METER_VOLTAGE, METER_CURRENT), is_capacitance = areThese(METER_CHARGE, METER_VOLTAGE), is_inductance = areThese(METER_FLUX, METER_CURRENT);
+                double total;
+                const double values[2] = {meterValue(interface, chosen[0], &total), meterValue(interface, chosen[1], &total)};
+                Oscillation waves[2] = {oscillations[chosen[0]], oscillations[chosen[1]]};
+                bool alternates = waves[0].is_periodic && waves[1].is_periodic && fabs(waves[0].frequency - waves[1].frequency) < 0.03 * waves[1].frequency;
+                double real = 0.0, imaginary = 0.0; // of the first one divided by the second one
+                if (alternates) {
+                    // The same periods for both
+                    const double frequency = waves[1].frequency, start = fmax(waves[0].start, waves[1].start), period_count = floor((fmin(waves[0].end, waves[1].end) - start) * frequency / (2.0 * M_PI) + 1e-6);
+                    alternates = period_count >= 1.0;
+                    for (int j = 0; j < 2 && alternates; j++) fitOscillation(meter_times + first_sample, meter_values + chosen[j] * MAX_PROBE_SAMPLES + first_sample, shown_sample_count, start, start + period_count * 2.0 * M_PI / frequency, frequency, &waves[j]);
+                    const double square = waves[1].cosine * waves[1].cosine + waves[1].sine * waves[1].sine;
+                    alternates = alternates && square > 0.0;
+                    if (alternates) real = (waves[0].cosine * waves[1].cosine + waves[0].sine * waves[1].sine) / square, imaginary = (waves[0].cosine * waves[1].sine - waves[0].sine * waves[1].cosine) / square;
+                }
+                const double size = hypot(real, imaginary), degrees = atan2(imaginary, real) * 180.0 / M_PI;
+                if (chosen[0] == chosen[1]) ImGui::TextDisabled("Choose two different ones");
+                else if (is_impedance && alternates) {
+                    ImGui::Text("Impedance %.4g, the voltage is %.3g deg %s", size, fabs(degrees), degrees >= 0.0 ? "ahead" : "behind");
+                    ImGui::SetItemTooltip("The amplitude of the voltage by the one of the current, and the phase between them.\nBehind a coil the current is late, so the voltage is ahead of it. In a capacitor it is behind");
+                    ImGui::Text("Resistance %.4g, reactance %.4g", real, imaginary);
+                    ImGui::SetItemTooltip("The part of the voltage that follows the current, and the one that is a quarter of a period away.\nA negative resistance gives energy, or one of them is measured in the opposite direction: see Turn");
+                    if (imaginary > 0.0) ImGui::Text("Like an inductance of %.4g", imaginary / waves[1].frequency);
+                    else if (imaginary < 0.0) ImGui::Text("Like a capacitance of %.4g", -1.0 / (imaginary * waves[1].frequency));
+                    ImGui::Text("Mean power %.4g", 0.5 * (waves[0].cosine * waves[1].cosine + waves[0].sine * waves[1].sine) + waves[0].mean * waves[1].mean);
+                } else if (is_impedance) {
+                    ImGui::Text("Resistance %.4g, power %.4g", values[0] / values[1], values[0] * values[1]);
+                    ImGui::SetItemTooltip("The voltage by the current, and their product, at this moment");
+                } else {
+                    const char* name = is_capacitance ? "Capacitance" : is_inductance ? "Inductance" : "One by the other";
+                    if (alternates && (is_capacitance || is_inductance)) ImGui::Text("%s %.4g", name, real);
+                    else if (alternates) ImGui::Text("%s %.4g, %.3g deg %s", name, size, fabs(degrees), degrees >= 0.0 ? "ahead" : "behind");
+                    else ImGui::Text("%s %.4g", name, values[0] / values[1]);
+                    ImGui::SetItemTooltip(is_capacitance ? "The charge of a plate by the voltage from it to the other one" : is_inductance ? "The magnetic flux inside of the circuit by its current" : "If both alternate, of their amplitudes, and the phase of the first one with respect to the second one");
                 }
             }
             if (interface->probe_count > 0 || interface->meter_count > 0) {
@@ -4151,6 +4487,13 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                 else ImGui::TextDisabled("Power across the line, only in 2D");
                 ImGui::SetItemTooltip("Energy that crosses it per unit of time, towards the side of the arrow");
             }
+        }
+        {
+            // When it grows it goes up and not out of the view
+            const ImVec2 position = ImGui::GetWindowPos();
+            const float height = ImGui::GetWindowSize().y, lowest = view_position.y + view_size.y - 12.0f;
+            if (height > interface->measures_height && position.y + height > lowest) ImGui::SetWindowPos(ImVec2(position.x, fmaxf(lowest - height, view_position.y + 12.0f)));
+            interface->measures_height = height;
         }
         ImGui::End();
 
@@ -4182,13 +4525,13 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
                         char name[8];
                         meterName(interface, j, name, sizeof(name));
                         fprintf(file, ",%s (%.6g %.6g to %.6g %.6g)", name, meter->ends[0].x, meter->ends[0].y, meter->ends[1].x, meter->ends[1].y);
-                        if (meter->is_current) fprintf(file, ",%s with displacement", name);
+                        if (meter->type == METER_CURRENT) fprintf(file, ",%s with displacement", name);
                     }
                     fprintf(file, "\n");
                     for (int j = 0; j < meter_sample_count; j++) {
                         fprintf(file, "%.7g", meter_times[j]);
                         for (int k = 0; k < 2 * interface->meter_count; k++) {
-                            if (k % 2 && !interface->meters[k / 2].is_current) continue;
+                            if (k % 2 && interface->meters[k / 2].type != METER_CURRENT) continue;
                             const float value = meter_values[(k / 2 + (k % 2 ? MAX_METERS : 0)) * MAX_PROBE_SAMPLES + j];
                             fprintf(file, isnan(value) ? "," : ",%.7g", value);
                         }
@@ -4206,6 +4549,56 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
             }
             snprintf(interface->saved_message, sizeof(interface->saved_message), is_saved ? "Saved %s" : "Could not save %s", path);
         }
+        scratch->used = scratch_start;
+    }
+
+    // Power of each element
+    if (interface->powers_are_shown && !interface->is_editing && interface->settings.view_mode == VIEW_MODE_2D && interface->status.is_valid && interface->simulation->has_conductors) {
+        const size_t scratch_start = scratch->used;
+        const PowerSamples* samples = interface->power_samples;
+        const int sample_count = samples->count < MAX_PROBE_SAMPLES ? (int)samples->count : MAX_PROBE_SAMPLES;
+        float* times = memoryArenaPushArrayUncleared<float>(scratch, 4 * MAX_PROBE_SAMPLES);
+        float *batteries = times + MAX_PROBE_SAMPLES, *heats = batteries + MAX_PROBE_SAMPLES, *others = heats + MAX_PROBE_SAMPLES;
+        for (int i = 0; i < sample_count; i++) {
+            const int position = (int)((samples->count - sample_count + i) % MAX_PROBE_SAMPLES);
+            times[i] = samples->times[position], batteries[i] = samples->batteries[position], heats[i] = samples->heats[position], others[i] = batteries[i] - heats[i];
+        }
+        ImGui::SetNextWindowPos(ImVec2(view_position.x + view_size.x - 90.0f, view_position.y + 12.0f), ImGuiCond_FirstUseEver, ImVec2(1.0f, 0.0f));
+        ImGui::SetNextWindowSizeConstraints(ImVec2(0.0f, 0.0f), ImVec2(INFINITY, fmaxf(view_size.y - 24.0f, 100.0f)));
+        if (ImGui::Begin("Power", &interface->powers_are_shown, ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoFocusOnAppearing)) {
+            ImGui::Dummy(ImVec2(300.0f, 0.0f));
+            const float last_time = sample_count > 0 ? times[sample_count - 1] : 0.0f, first_time = fmaxf(last_time - interface->shown_probe_time, 0.0f);
+            int first = 0;
+            while (first < sample_count && times[first] < first_time) first++;
+            const ImU32 colors[3] = {IM_COL32(235, 90, 80, 255), PROBE_COLORS[1], PROBE_COLORS[3]};
+            const PlotLine lines[3] = {{times + first, batteries + first, sample_count - first, colors[0], false, "Batteries"}, {times + first, heats + first, sample_count - first, colors[1], false, "Heat"}, {times + first, others + first, sample_count - first, colors[2], false, "To the fields"}};
+            drawPlot("time", "power", lines, 3, first_time, first_time + interface->shown_probe_time, true);
+            ImGui::SetItemTooltip("Energy in each unit of time: what the batteries give, what turns into heat, and the rest, that goes to the electric\nand the magnetic fields, and to the waves that leave. If it is negative the fields give it back");
+            for (int i = 0; i < 3 && sample_count > 0; i++) {
+                if (i > 0) ImGui::SameLine();
+                ImGui::TextColored(ImColor(colors[i]), "%s %.3g", lines[i].name, (i == 0 ? batteries : i == 1 ? heats : others)[sample_count - 1]);
+            }
+            if (ImGui::BeginTable("elements", 3, ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchSame)) {
+                ImGui::TableSetupColumn("Element");
+                ImGui::TableSetupColumn("Gives");
+                ImGui::TableSetupColumn("Heat");
+                ImGui::TableHeadersRow();
+                for (int i = 0; i < scene->shape_count; i++) {
+                    if (interface->element_cell_counts[i] == 0) continue;
+                    char name[8];
+                    elementName(scene, i, name, sizeof(name));
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn();
+                    ImGui::TextUnformatted(name);
+                    ImGui::TableNextColumn();
+                    if (scene->shapes[i].electromotive_field > 0.0) ImGui::Text("%.4g", samples->element_batteries[i]);
+                    ImGui::TableNextColumn();
+                    ImGui::Text("%.4g", samples->element_heats[i]);
+                }
+                ImGui::EndTable();
+            }
+        }
+        ImGui::End();
         scratch->used = scratch_start;
     }
 

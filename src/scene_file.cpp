@@ -126,6 +126,9 @@ bool sceneFileLoad(Scene* scene, const char* path, MemoryArena* scratch, char* e
         } else if (strcmp(keyword, "rows") == 0) {
             first_number = 2;
             min_numbers = max_numbers = 3;
+        } else if (strcmp(keyword, "switch") == 0) {
+            first_number = 2;
+            max_numbers = 1;
         } else if (strcmp(keyword, "disorder") == 0) {
             first_number = 1;
             min_numbers = max_numbers = 2;
@@ -214,6 +217,15 @@ bool sceneFileLoad(Scene* scene, const char* path, MemoryArena* scratch, char* e
                 shape->electromotive_frequency = number_count > 2 ? numbers[2] : 0.0;
                 shape->electromotive_phase = number_count > 3 ? numbers[3] : 0.0;
                 shape->electromotive_rise_time = number_count > 4 ? numbers[4] : 0.0;
+            }
+        } else if (strcmp(keyword, "switch") == 0) {
+            if (loaded->shape_count == 0 || loaded->shapes[loaded->shape_count - 1].type != SHAPE_LENS) snprintf(message, sizeof(message), "'switch' must come after a lens");
+            else if (word_count < 2 || (strcmp(words[1], "closed") != 0 && strcmp(words[1], "open") != 0)) snprintf(message, sizeof(message), "'switch' needs how it starts, closed or open");
+            else {
+                Shape* shape = &loaded->shapes[loaded->shape_count - 1];
+                shape->is_switch = 1;
+                shape->starts_open = strcmp(words[1], "open") == 0;
+                shape->switch_time = number_count > 0 ? numbers[0] : 0.0;
             }
         } else if (strcmp(keyword, "rotated") == 0) {
             if (loaded->shape_count == 0) snprintf(message, sizeof(message), "'rotated' must come after a shape");
@@ -483,6 +495,11 @@ bool sceneFileSave(const Scene* scene, const char* path, char* error, size_t err
                     writeNumber(file, shape->electromotive_phase);
                     writeNumber(file, shape->electromotive_rise_time);
                 }
+                fputc('\n', file);
+            }
+            if (shape->is_switch) {
+                fputs(shape->starts_open ? "    switch open" : "    switch closed", file);
+                if (shape->switch_time > 0.0) writeNumber(file, shape->switch_time);
                 fputc('\n', file);
             }
         }
