@@ -14,6 +14,14 @@ struct LineSection {
     int first_row;
     double offset; // added to the sums of its column
     bool is_root;  // its offset doesn't come from other ones
+    int region;
+};
+
+// Sections that the links join. The values of two regions can't be compared, each one has its own origin
+struct LineRegion {
+    double lowest, highest;
+    double wave_sum;
+    int sample_count;
 };
 
 // Between two cells of a row, the second one in column
@@ -36,6 +44,7 @@ void electricLinesInitialize(ElectricLines* lines, MemoryArena* arena, int max_c
     lines->column_first_section = memoryArenaPushArray<int>(arena, max_cells_per_side + 1);
     lines->sections = memoryArenaPushArrayUncleared<LineSection>(arena, MAX_LINE_SECTIONS);
     lines->links = memoryArenaPushArrayUncleared<SectionLink>(arena, MAX_LINE_SECTIONS);
+    lines->regions = memoryArenaPushArrayUncleared<LineRegion>(arena, MAX_LINE_SECTIONS);
     lines->link_order = memoryArenaPushArrayUncleared<int>(arena, MAX_LINE_SECTIONS);
     lines->row_first_link = memoryArenaPushArray<int>(arena, max_cells_per_side + 1);
     lines->charges = memoryArenaPushArrayUncleared<LineCharge>(arena, 4 * MAX_TOTAL_COPIES);
@@ -57,7 +66,7 @@ void electricLinesStart(ElectricLines* lines, MemoryArena* scratch, const Simula
     const size_t scratch_start = scratch->used;
     const int n = simulation->cells_per_side;
     lines->cells_per_side = n;
-    lines->section_count = lines->link_count = 0;
+    lines->section_count = lines->link_count = lines->region_count = 0;
     lines->time = simulation->time;
     lines->spacing = 0.0;
     float *left = memoryArenaPushArrayUncleared<float>(scratch, (size_t)n * n), *bottom = memoryArenaPushArrayUncleared<float>(scratch, (size_t)n * n);
@@ -80,7 +89,7 @@ void electricLinesStart(ElectricLines* lines, MemoryArena* scratch, const Simula
                 }
                 const int section = next_sections[column]++;
                 row_sections[column] = section;
-                if (pass == 1) lines->sections[section] = {row, 0.0, false};
+                if (pass == 1) lines->sections[section] = {row, 0.0, false, 0};
             }
         }
         if (pass == 1) break;
@@ -142,6 +151,7 @@ void electricLinesStart(ElectricLines* lines, MemoryArena* scratch, const Simula
         for (int i = 0; i < lines->section_count; i++) {
             if (is_known[i]) continue;
             lines->sections[i].is_root = true;
+            lines->sections[i].region = lines->region_count++;
             is_known[i] = 1;
             int stack_count = 1;
             stack[0] = i;
@@ -152,6 +162,7 @@ void electricLinesStart(ElectricLines* lines, MemoryArena* scratch, const Simula
                     const int other = link->sections[0] == section ? link->sections[1] : link->sections[0];
                     if (is_known[other]) continue;
                     is_known[other] = 1;
+                    lines->sections[other].region = lines->sections[i].region;
                     // The sign of what is stored says which one is known
                     lines->link_order[order_count++] = other == link->sections[1] ? section_links[j] : ~section_links[j];
                     stack[stack_count++] = other;
@@ -316,12 +327,35 @@ void electricLinesUpdate(ElectricLines* lines, ThreadPool* pool, int thread_coun
     // At any point without charges the stream function changes like the integral of the magnetic field, and where there are currents it also decays
     const double duration = simulation->time - lines->time;
     lines->time = simulation->time;
+    // A battery can keep a magnetic field forever in the region inside of a circuit. Following it the lines would never stop, although the electric field doesn't change.
+    // The origin is free, so there they only follow what the field has more than its mean in the region
+    if (simulation->has_batteries) {
+        for (int i = 0; i < lines->region_count; i++) lines->regions[i].wave_sum = 0.0, lines->regions[i].sample_count = 0;
+        const int step = (n + 255) / 256;
+        int column_sections[MAX_CELLS_PER_SIDE];
+        memcpy(column_sections, lines->column_first_section, n * sizeof(int));
+        for (int row = 0; row < n; row += step) {
+            for (int column = 0; column < n; column += step) {
+                const int cell = simulationCell(simulation, column, row);
+                if (!simulation->has_fluid[cell]) continue;
+                while (column_sections[column] + 1 < lines->column_first_section[column + 1] && lines->sections[column_sections[column] + 1].first_row <= row) column_sections[column]++;
+                LineRegion* region = &lines->regions[lines->sections[column_sections[column]].region];
+                region->wave_sum += (double)simulationWave(simulation)[cell];
+                region->sample_count++;
+            }
+        }
+    }
     for (int column = 0; column < n; column++) {
         for (int i = lines->column_first_section[column]; i < lines->column_first_section[column + 1]; i++) {
             LineSection* section = &lines->sections[i];
             if (!section->is_root) continue;
             const double exponent = simulation->has_conductors ? duration * simulation->conductor_rates[simulation->conductor_cells[(size_t)section->first_row * n + column]] : 0.0;
-            section->offset = exp(-exponent) * section->offset + (exponent > 1e-9 ? -expm1(-exponent) / exponent : 1.0) * duration * (double)simulationWave(simulation)[simulationCell(simulation, column, section->first_row)];
+            double wave = (double)simulationWave(simulation)[simulationCell(simulation, column, section->first_row)];
+            if (simulation->has_batteries && exponent == 0.0) {
+                const LineRegion* region = &lines->regions[section->region];
+                wave = region->sample_count > 0 ? wave - region->wave_sum / region->sample_count : 0.0;
+            }
+            section->offset = exp(-exponent) * section->offset + (exponent > 1e-9 ? -expm1(-exponent) / exponent : 1.0) * duration * wave;
         }
     }
     for (int i = 0; i < lines->link_count; i++) {
@@ -339,7 +373,7 @@ double electricLinesSpacing(ElectricLines* lines, const Simulation* simulation, 
         if (!lines->is_valid) return 1.0;
         // From the highest value to the lowest one there are less than around a charge, because in a wave they are in half of its length
         const int vertices_per_side = lines->vertices_per_side, step = (vertices_per_side + 255) / 256;
-        double lowest = INFINITY, highest = -INFINITY;
+        for (int i = 0; i < lines->region_count; i++) lines->regions[i].lowest = INFINITY, lines->regions[i].highest = -INFINITY;
         for (int thread = 0; thread < lines->thread_count && lines->is_valid; thread++) {
             const double* column_sums = lines->column_sums + (size_t)thread * simulation->cells_per_side;
             const int first_row = vertices_per_side * thread / lines->thread_count, last_row = vertices_per_side * (thread + 1) / lines->thread_count;
@@ -351,12 +385,15 @@ double electricLinesSpacing(ElectricLines* lines, const Simulation* simulation, 
                     while (section + 1 < lines->column_first_section[column + 1] && lines->sections[section + 1].first_row <= cell_row) section++;
                     if (!simulation->has_fluid[simulationCell(simulation, column, cell_row)]) continue;
                     const double value = (double)lines->sums[(size_t)row * vertices_per_side + i] + column_sums[column] + lines->sections[section].offset;
-                    lowest = fmin(lowest, value);
-                    highest = fmax(highest, value);
+                    LineRegion* region = &lines->regions[lines->sections[section].region];
+                    region->lowest = fmin(region->lowest, value);
+                    region->highest = fmax(region->highest, value);
                 }
             }
         }
-        const double wanted = fmax((highest - lowest) * sqrt(simulation->regular_coefficient) * simulation->cell_size / (0.4 * lines_per_charge), 1e-12);
+        double range = 0.0;
+        for (int i = 0; i < lines->region_count; i++) range = fmax(range, lines->regions[i].highest - lines->regions[i].lowest);
+        const double wanted = fmax(range * sqrt(simulation->regular_coefficient) * simulation->cell_size / (0.4 * lines_per_charge), 1e-12);
         if (!(wanted < 1.5 * lines->spacing && wanted > 0.5 * lines->spacing)) lines->spacing = wanted;
         return lines->spacing;
     }

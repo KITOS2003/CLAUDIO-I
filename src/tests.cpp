@@ -3512,6 +3512,33 @@ int main() {
             printf("electric field lines of two charges, %d cells per vertex%s: errors %.1e of their distance, rms %.1e, %.1e with other threads\n", n / vertices_per_side, test == 2 ? ", after some steps" : "", max_error, sqrt(square_sum / count), max_change);
             check(max_error < 0.05 && sqrt(square_sum / count) < 0.01 && max_change < 2e-3, "the lines of the electric field are not where they should");
         }
+        // In a circuit the current ends up being constant, with a magnetic field inside that doesn't go away. Then the lines have to be still, and as close as before
+        {
+            arena.used = lines_start;
+            scratch.used = 0;
+            const int n = max_cells < 128 ? max_cells : 128;
+            if (!sceneFileLoad(scene, "scenes/circuits/battery_and_resistor.scene", &scratch, error, sizeof(error))) fatalError("%s", error);
+            scratch.used = 0;
+            if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+            electricLinesStart(lines, &scratch, simulation);
+            double spacings[2];
+            for (int i = 0; i < 2; i++) {
+                while (simulation->time < (i == 0 ? 35.0 : 45.0)) {
+                    simulationAdvance(simulation, pool, core_count, simulation->time_step, 16, INFINITY);
+                    electricLinesUpdate(lines, pool, core_count, simulation, n);
+                }
+                spacings[i] = electricLinesSpacing(lines, simulation, 16.0);
+                electricLinesWritePhases(lines, pool, core_count, simulation, spacings[i], phases[i], n);
+            }
+            double max_change = 0.0;
+            for (int cell = 0; cell < n * n; cell++) {
+                if (phases[0][2 * cell] == INVALID_PHASE || phases[1][2 * cell] == INVALID_PHASE) continue;
+                const double change = (phases[1][2 * cell] - phases[0][2 * cell]) / 65535.0;
+                max_change = fmax(max_change, fabs(change - round(change)));
+            }
+            printf("electric field lines of a circuit: distance %.3f and %.3f, they move %.1e of it in 10 units of time\n", spacings[0], spacings[1], max_change);
+            check(spacings[0] == spacings[1] && spacings[0] < 0.3 && max_change < 0.05, "the lines of a circuit with a constant current are not still");
+        }
         // Without charges, the integral of the magnetic field
         {
             arena.used = lines_start;

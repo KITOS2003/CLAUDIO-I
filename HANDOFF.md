@@ -502,6 +502,9 @@ voltage and the current across a line.
 - Heat is `J^2 / sigma`. The map of work is `E * J`: negative in a battery that gives energy. The statistics have "Batteries", the opposite of what they gave, so that the total is constant
 - Checked in `tests.cpp`: E = -E0 without a circuit, with any angle; a ring with a battery and a resistor: final current 60.00 (exact 60), the rise `1 - exp(-t R / L)` and the energy (1e-4). The work of each half in the
   map is 1.5% away at 128 cells and 2.7% at 64, from the cells between both
+- The field lines and the equipotential ones disappeared after some time in `battery_and_resistor`, found by the user. What conductors enclose has a stream function of its own, whose origin follows the magnetic field: with a
+  constant current it grew forever, and the distance between lines (of both kinds, without charges) came from it. Now the distance comes from the region (`LineRegion`) with the longest range, and with batteries the origin follows
+  what the magnetic field has more than its mean in the region. So with a constant current the lines are still
 - In 2D wires can't cross, and a loop is a slice of a solenoid: the magnetic field inside is the current for each unit of depth
 - The random scenes of the stability test don't have batteries. They only add constants to a linear system, so they can't make it unstable
 - Scenes in `scenes/circuits`: `battery_and_resistor`, `capacitor` and `oscillator`. The magnetic field inside of the first one is 1.995, 1.896 and 1.897 at 128, 256 and 512 cells

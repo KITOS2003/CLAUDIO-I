@@ -33,10 +33,11 @@ struct ElectricLines {
     bool is_valid; // false if the solids divide the grid in too many parts
     int cells_per_side;
     // The cells of a column without solids in between are a section, the sum goes up along them. Links join each one to another in the next column
-    int section_count, link_count, charge_count;
+    int section_count, link_count, charge_count, region_count;
     int* column_first_section; // the last one is the end
     struct LineSection* sections;
     struct SectionLink* links; // sorted by row
+    struct LineRegion* regions;
     int* row_first_link;
     int* link_order;           // from the sections that are known to the ones that are not
     struct LineCharge* charges;
@@ -60,7 +61,7 @@ void electricLinesStart(ElectricLines* lines, MemoryArena* scratch, const Simula
 void electricLinesUpdate(ElectricLines* lines, ThreadPool* pool, int thread_count, const Simulation* simulation, int vertices_per_side);
 // Flux of D between two lines, that is also the difference between two equipotential lines: then in empty space they make squares. With charges
 // lines_per_charge are the ones of the strongest charge, or more if the others would not have a whole number, or less if there are many charges. Without them it follows
-// the highest and lowest values, not at every moment because all the lines move when it changes
+// the highest and lowest values of the region where they differ the most, not at every moment because all the lines move when it changes
 double electricLinesSpacing(ElectricLines* lines, const Simulation* simulation, double lines_per_charge);
 // The phase of the field lines, in the first one of each pair of numbers, see linePhase. After all the pairs, a LineTile for each square
 void electricLinesWritePhases(const ElectricLines* lines, ThreadPool* pool, int thread_count, const Simulation* simulation, double spacing, uint16_t* phases, int vertices_per_side);
