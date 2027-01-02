@@ -3772,6 +3772,46 @@ int main() {
             check(heat_error < 1e-3, "the map of the heat doesn't add up to it");
         }
         check(errors[1] < 0.02 && errors[1] < 0.5 * errors[0] + 2e-3, "the work is not what the charges gain");
+        // Only the field of the others: the map of a charge alone is almost empty, and with another one that doesn't move it is the work of its Coulomb field. Without waves
+        // from a sudden start the first one would be empty, that is why it is slow. The last one is wider than the periodic domain in its reach, and has to be symmetric
+        for (int test = 0; test < 3; test++) {
+            const int n = max_cells / 2;
+            const double radius = test == 2 ? 0.35 : 0.08, speed = 0.1;
+            arena.used = maps_start;
+            scratch.used = 0;
+            emptyScene(scene, {test == 2 ? BOUNDARY_PERIODIC : BOUNDARY_ABSORBING});
+            Motion motion = {};
+            motion.velocity = {0.8 * speed, 0.6 * speed};
+            sceneAddCharge(scene, {-0.1, -0.05}, radius, 1.0, motion);
+            if (test == 1) sceneAddCharge(scene, {0.1, 0.3}, 0.08, -2.0, {});
+            if (!simulationInitialize(simulation, &arena, &scratch, pool, core_count, scene, n, MAX_THREADS, error, sizeof(error))) fatalError("%s", error);
+            const int step_count = (int)ceil(1.0 / simulation->time_step);
+            simulationAdvance(simulation, pool, core_count, 1.0 / step_count, step_count, INFINITY);
+            simulationWriteQuantity(simulation, pool, core_count, QUANTITY_WORK, maps[0], 1.0f, maps[0], n, 0.0f);
+            simulationElectricField(simulation, pool, core_count, maps[1], n);
+            double highest = 0.0, highest_whole = 0.0, highest_exact = 0.0, max_error = 0.0, sum = 0.0, whole_sum = 0.0;
+            for (int i = 0; i < n * n; i++) {
+                const double x = -1.0 + (i % n + 0.5) * simulation->cell_size, y = -1.0 + (i / n + 0.5) * simulation->cell_size, center_x = -0.1 + motion.velocity.x, center_y = -0.05 + motion.velocity.y;
+                double density = 0.0;
+                for (int image = 0; image < 25; image++) {
+                    const double away_x = x - center_x - 2.0 * (image % 5 - 2), away_y = y - center_y - 2.0 * (image / 5 - 2);
+                    if (test == 2 || image == 12) density += exp(-(away_x * away_x + away_y * away_y) / (radius * radius)) / (M_PI * radius * radius);
+                }
+                const double other_x = x - 0.1, other_y = y - 0.3, square = other_x * other_x + other_y * other_y;
+                const double exact = test == 1 ? -2.0 * density * (motion.velocity.x * other_x + motion.velocity.y * other_y) * (1.0 - exp(-square / (0.08 * 0.08))) / (2.0 * M_PI * square) : 0.0;
+                const double whole = density * (motion.velocity.x * maps[1][2 * i] + motion.velocity.y * maps[1][2 * i + 1]);
+                highest = fmax(highest, fabs(maps[0][i]));
+                highest_whole = fmax(highest_whole, fabs(whole));
+                highest_exact = fmax(highest_exact, fabs(exact));
+                max_error = fmax(max_error, fabs(maps[0][i] - exact));
+                sum += maps[0][i] * simulation->cell_size * simulation->cell_size;
+                whole_sum += whole * simulation->cell_size * simulation->cell_size;
+            }
+            printf("work on a charge %s: highest %.4f of %.4f with its own field, error %.4f of %.4f, sum %.1e and %.1e with it\n", test == 0 ? "alone" : test == 1 ? "next to another" : "as wide as the domain", highest, highest_whole, max_error, highest_exact, sum, whole_sum);
+            if (test == 0) check(highest < (DEBUG_BUILD ? 0.04 : 0.02) * highest_whole, "the work of the own field of a charge is in the map");
+            if (test == 1) check(max_error < 0.02 * highest_whole && max_error < 0.15 * highest_exact, "the work of the field of other charge is not right");
+            check(fabs(sum - whole_sum) < 2e-3 * speed, "the work of the own field of a charge doesn't add up to 0");
+        }
         arena.used = arena_start;
         scratch.used = 0;
     }

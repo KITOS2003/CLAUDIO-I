@@ -1423,7 +1423,7 @@ void interfaceUpdate(Interface* interface, MemoryArena* scratch, GLFWwindow* win
         ImGui::RadioButton("3D", &view_mode, VIEW_MODE_3D);
         settings->view_mode = (ViewMode)view_mode;
         ImGui::Combo("Show", &wanted_quantity, QUANTITY_NAMES, ARRAY_COUNT(QUANTITY_NAMES));
-        ImGui::SetItemTooltip("The magnetic field is out of the plane, and the electric one in it. The amplitude and the average energy\nshow beams, foci and interference without the oscillation. They start when they are chosen.\nThe current is the one of conductors and of moving charges. Work and heat is E * J, what the electric field gives to it: the heat of conductors, and the work on moving charges.\nIt is negative where a charge gives energy to the field. The own field of a charge also counts, and makes its two halves opposite");
+        ImGui::SetItemTooltip("The magnetic field is out of the plane, and the electric one in it. The amplitude and the average energy\nshow beams, foci and interference without the oscillation. They start when they are chosen.\nThe current is the one of conductors and of moving charges. Work and heat is E * J, what the electric field gives to it: the heat of conductors, and the work on moving charges.\nIt is negative where a charge gives energy to the field. The field that each charge carries with it doesn't count");
         if (settings->view_mode == VIEW_MODE_2D) {
             if (ImGui::Checkbox("Energy flow arrows", &interface->flow_arrows_enabled)) interface->field_arrows_enabled = interface->current_arrows_enabled = false;
             ImGui::SetItemTooltip("Where the energy goes, on average, over what is shown.\nTheir length grows like the amplitude of the waves that carry it");

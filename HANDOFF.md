@@ -180,10 +180,12 @@ It is `Shape.conductivity` of a lens (`conductivity` in the files). Branch `ohmi
 - `QUANTITY_CURRENT` is how strong J is, sigma E in the centers that conduct and the one of the moving charges, and "Current arrows" has its direction (`simulationCurrent`). `QUANTITY_WORK` is E * J, with sign
 - The heat has the same sums as `simulationHeatPower`, and the map adds up to it (1e-8). The charges have the current that they give to the slopes, at the instant of the wave (`WORK_MOMENTS`). The work is what
   dynamic charges gain: -0.00583 both, at 128 cells
-- Each charge also has the work of its own field, a positive half and a negative one that cancel out. It is much stronger than the heat around it, as in `resistive_drag`: "Weak fields" makes the rest visible. Without
-  the own field of each charge it would only be the net work, but that is not E * J of the total field
+- The work leaves out the field that each charge carries with it, asked by the user (for a point it diverges, and the energy of assembling charges doesn't have it either). It is the one of a Gaussian that always had that
+  velocity, in the medium of its center (`OwnField`), checked against its Fourier integral. Its work adds up to 0, so the sum of the map doesn't change. Next to another charge the map is 1% away from the exact work of its field
+- What stays of the own field is what the charge radiates and how its field adapts when it starts or turns: that is a real loss. After a sudden start it goes down as radius / time: at 0.9 c it is 20% of the
+  highest value of the own field after 31 radii / c and 11% after 61, at 0.4 c it is 2% after 34. Charges faster than the waves of their medium (`cherenkov`) have all their field, since they carry none. "Electric field" and the energies have it all, as before
 - Not there: the force of `ChargeCores`, that is not a field, the currents of beams and pulses, and the damping
-- ms per frame with 8 threads, at 1024 and 2048: current 2.0 and 6.6, work 2.6 and 7.6 in `plasma`. The electric field has 1.4 and 5.3
+- ms per frame with 8 threads, only while it is shown, at 1024 and 2048: current 1.8 and 6.8, work 3.5 and 13 in `plasma` (168 charges). With 5000 charges current 8 and 21, work 19 and 58. The electric field has 2.3 and 9.6
 
 ## Statistics of the charges (2027-01-01)
 

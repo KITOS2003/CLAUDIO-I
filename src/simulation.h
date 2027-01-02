@@ -273,6 +273,7 @@ struct Simulation {
     size_t charge_value_count; // numbers in charge_values for each instant
     Real* charge_values;       // see computeChargeMoments
     struct ChargeMoment* charge_moments; // of all the charges, for each step of a pass
+    struct OwnField* own_fields;         // of all the charges, only for QUANTITY_WORK
     struct RowCharge* row_charges;       // the ones that touch each row of the grid, see findRowCharges
     size_t max_row_charges;
     struct UpperSide* upper_sides;       // for each thread, of all the charges. See computeForcesOfRow
@@ -351,7 +352,7 @@ enum Quantity {
     QUANTITY_POTENTIAL,         // electric, see potential.h. The functions of the simulation don't have it
     QUANTITY_CURRENT,           // how strong it is, for each unit of length across it: the one of the lenses that conduct and the one of the moving charges
     QUANTITY_WORK,              // E * J, what the electric field gives to the currents for each unit of area and of time: the heat of the lenses that conduct, never negative, and the work on the
-                                // charges. Each one also has the work of its own field, that moves energy from one side of it to the other. Without the force of ChargeCores
+                                // charges. Without the field that each charge carries with it, see OwnField, and without the force of ChargeCores
     QUANTITY_COUNT,
 };
 

@@ -113,7 +113,7 @@ size_t simulationArenaSize(int cells_per_side) {
     const size_t side = cells_per_side + 2 * LAYER_CELLS + 2, cells = side * side;
     // Of the layers, and of the charges at each step of a pass and when they are shown
     const size_t charge_values = (size_t)CHARGE_VALUES_PER_SIDE * side + MAX_CHARGES * CHARGE_EXTRA_VALUES;
-    const size_t charge_buffers = charge_values * (MOMENT_SLOTS * sizeof(Real) + 3 * sizeof(double) / 4 + 2 * sizeof(int)) + (size_t)MAX_CHARGES * (MOMENT_SLOTS * 96 + MAX_THREADS * 32 + 1024 + sizeof(StillCharge))
+    const size_t charge_buffers = charge_values * (MOMENT_SLOTS * sizeof(Real) + 3 * sizeof(double) / 4 + 2 * sizeof(int)) + (size_t)MAX_CHARGES * (MOMENT_SLOTS * 96 + MAX_THREADS * 32 + 1024 + 320 + sizeof(StillCharge))
         + (MAX_PULSES * 20000 + 48 * side) * 8 * sizeof(Real);
     const size_t row_buffers = LAYER_VALUES * (2 * LAYER_CELLS + PACKED_LAYER_COLUMNS) * side * sizeof(Real) + 4 * side * (6 * sizeof(Real) + 16 * sizeof(LayerSource))
         + (size_t)MAX_THREADS * THREAD_ROWS * (side + 16) * sizeof(Real) + charge_buffers;
@@ -587,6 +587,22 @@ struct ChargeMoment {
     struct { Real x, y; } push;         // p in its center, multiplied by the size of a cell. See Charge
     double strength;                    // density in its center
     const Real *column_centers, *column_faces, *row_centers, *row_faces; // the faces before the ones of the centers
+};
+
+// The electric field along its velocity that a charge carries with it, for QUANTITY_WORK. With s along the velocity and t across it, from its center, it
+// is the one of a Gaussian that always had that velocity:
+//
+//     q s / (pi e r^2 (g + 1)) * integral from 0 to 1 of exp(-m (s^2 + t^2 / w^2) / r^2) dz,   w = 1 + (g - 1) z,   m = (1 - z) (g + w) / (g + 1)
+//
+// g is 1 / sqrt(1 - v^2 / c^2), and e the permittivity. Without velocity it is the one of Coulomb, and it disappears towards the speed of the waves. Faster
+// charges carry nothing. Its work on the charge adds up to 0: without it the map has the same sum.
+static const int OWN_FIELD_NODES = 4; // of the integral, Gauss-Legendre. In the work the error is less than 2e-3 of the highest value of a charge, and 1e-4 for slow ones
+struct OwnField {
+    double column, row;                 // of the center, as the indices of the cells of the grid
+    double factor;                      // of its work for each s in cells, divided by the density in the center. 0 if it has none
+    double squares[OWN_FIELD_NODES][3]; // the exponent is -(x^2, 2 x y, y^2) multiplied by these, in cells
+    double weights[OWN_FIELD_NODES], ratio_changes[OWN_FIELD_NODES]; // see subtractOwnWork
+    Vector2 direction;
 };
 
 // A charge that may touch a row, and how many domains away through periodic edges
@@ -3176,6 +3192,7 @@ bool simulationInitialize(Simulation* simulation, MemoryArena* arena, MemoryAren
         simulation->charge_value_count = (simulation->charge_value_count + 15) & ~(size_t)15;
         simulation->charge_values = (Real*)memoryArenaPushUncleared(arena, simulation->charge_value_count * MOMENT_SLOTS * sizeof(Real), 64);
         simulation->charge_moments = memoryArenaPushArray<ChargeMoment>(arena, (size_t)simulation->charge_count * MOMENT_SLOTS);
+        simulation->own_fields = memoryArenaPushArray<OwnField>(arena, simulation->charge_count);
         // In a pass none goes farther than half of its radius in each step, and its columns can touch the domain from three places
         for (int i = 0; i < simulation->charge_count; i++) {
             const double radius = simulation->charges[i].radius / simulation->cell_size, rows_of_pass = 2.0 * ceil(CHARGE_REACH * radius) + 3.0 + 0.5 * MAX_STEPS_PER_PASS * radius + 8.0;
@@ -4116,6 +4133,60 @@ static void computeChargeMoment(const Simulation* simulation, int index, Vector2
     result->column_faces = tables[1];
     result->row_centers = tables[2];
     result->row_faces = tables[3];
+}
+
+static void computeOwnFields(const Simulation* simulation) {
+    static const double NODES[2] = {0.3399810435848563, 0.8611363115940526}, WEIGHTS[2] = {0.6521451548625461, 0.3478548451374538};
+    const int n = simulation->cells_per_side;
+    for (int i = 0; i < simulation->charge_count; i++) {
+        const Charge* charge = &simulation->charges[i];
+        const ChargeMoment* moment = &simulation->charge_moments[(size_t)WORK_MOMENTS * simulation->charge_count + i];
+        OwnField* own = &simulation->own_fields[i];
+        Vector2 velocity;
+        const Vector2 position = simulationChargePosition(simulation, charge, simulation->time, &velocity);
+        const double speed = hypot(velocity.x, velocity.y), radius = charge->radius / simulation->cell_size;
+        own->factor = 0.0;
+        if (speed == 0.0 || moment->strength == 0.0) continue;
+        // As in computeChargeMoment, that has the same whole part
+        const double column = (position.x + 1.0) / simulation->cell_size + 0.5, row = (position.y + 1.0) / simulation->cell_size + 0.5;
+        const int center_column = moment->first_column + (moment->count - 3) / 2, center_row = moment->first_row + (moment->count - 3) / 2;
+        own->column = center_column + (column - floor(column));
+        own->row = center_row + (row - floor(row));
+        // The medium around its center. In a conductor what its currents add is not its own field
+        double coefficient = simulation->regular_coefficient, stiffness = 1.0;
+        {
+            const int cell_column = (int)floor(own->column + 0.5), cell_row = (int)floor(own->row + 0.5);
+            const int domain_column = cell_column - simulation->first_column, domain_row = cell_row - simulation->first_row;
+            if (domain_column >= 1 && domain_column <= n && domain_row >= 1 && domain_row <= n) {
+                const int cell = cell_row * simulation->stride + cell_column;
+                double flux = 0.0;
+                for (int j = simulation->row_first_run[cell_row]; j < simulation->row_end_run[cell_row]; j++) {
+                    const RegularRun* run = &simulation->regular_runs[j];
+                    if (cell >= run->first_cell && cell < run->first_cell + run->cell_count) flux = run->coefficient;
+                }
+                for (int j = simulation->row_first_irregular[cell_row]; j < simulation->row_end_irregular[cell_row]; j++) {
+                    const IrregularCell* irregular = &simulation->irregular_cells[j];
+                    for (int k = 0; k < 4 && irregular->cell == cell; k++) flux = fmax(flux, irregular->neighbor_coefficients[k]);
+                }
+                if (flux > 0.0) coefficient = flux, stiffness = simulation->mass[cell] * flux / simulation->regular_coefficient;
+            }
+        }
+        const double square_ratio = speed * speed / (coefficient * simulation->cell_size * simulation->cell_size);
+        if (square_ratio >= 1.0) continue;
+        const double ratio = 1.0 / sqrt(1.0 - square_ratio);
+        own->direction = {velocity.x / speed, velocity.y / speed};
+        // Its charge is the density in the center multiplied by pi r^2
+        own->factor = moment->strength * stiffness * simulation->cell_size * speed / (ratio + 1.0);
+        const double x = own->direction.x, y = own->direction.y;
+        for (int j = 0; j < OWN_FIELD_NODES; j++) {
+            const double place = 0.5 + (j % 2 ? 0.5 : -0.5) * NODES[j / 2], w = 1.0 + (ratio - 1.0) * place, along = (1.0 - place) * (ratio + w) / ((ratio + 1.0) * radius * radius), across = along / (w * w);
+            own->squares[j][0] = along * x * x + across * y * y;
+            own->squares[j][1] = (along - across) * x * y;
+            own->squares[j][2] = along * y * y + across * x * x;
+            own->weights[j] = 0.5 * WEIGHTS[j / 2];
+            own->ratio_changes[j] = exp(-2.0 * own->squares[j][0]);
+        }
+    }
 }
 
 static void computeChargeMoments(const Simulation* simulation, double time, int slot) {
@@ -5357,6 +5428,34 @@ static void moveShownSlopes(ShownSlopes* slopes, const Simulation* simulation, i
     slopes->top = slopes->values[(row + 1) % 3][1];
 }
 
+// In a row of cells that starts at (x, y) from the center of the charge. Each exponential is the one of the previous cell multiplied by a ratio, that is also
+// multiplied by another one each time
+static inline __attribute__((always_inline)) void subtractOwnWorkOfCells(const OwnField* own, double x, double y, double density, int count, const Real* __restrict centers, const uint8_t* __restrict has_fluid, float* __restrict values) {
+    typedef double Nodes __attribute__((vector_size(OWN_FIELD_NODES * sizeof(double))));
+    Nodes powers, ratios, ratio_changes;
+    for (int i = 0; i < OWN_FIELD_NODES; i++) {
+        const double* squares = own->squares[i];
+        powers[i] = own->weights[i] * exp(-(squares[0] * x * x + 2.0 * squares[1] * x * y + squares[2] * y * y));
+        ratios[i] = exp(-(squares[0] * (2.0 * x + 1.0) + 2.0 * squares[1] * y));
+        ratio_changes[i] = own->ratio_changes[i];
+    }
+    const double first_along = x * own->direction.x + y * own->direction.y;
+    for (int i = 0; i < count; i++) {
+        const double sum = (powers[0] + powers[1]) + (powers[2] + powers[3]);
+        powers *= ratios;
+        ratios *= ratio_changes;
+        if (has_fluid[i]) values[i] -= (float)(density * centers[i] * (first_along + i * own->direction.x) * sum);
+    }
+}
+
+static void subtractOwnWork(const OwnField* own, double x, double y, double density, int count, const Real* centers, const uint8_t* has_fluid, float* values) {
+    subtractOwnWorkOfCells(own, x, y, density, count, centers, has_fluid, values);
+}
+
+__attribute__((target("avx2"))) static void subtractOwnWorkAvx2(const OwnField* own, double x, double y, double density, int count, const Real* centers, const uint8_t* has_fluid, float* values) {
+    subtractOwnWorkOfCells(own, x, y, density, count, centers, has_fluid, values);
+}
+
 static void writeQuantityTask(ThreadPool*, int thread_index, int thread_count, void* data) {
     ShownSlopes slopes;
     WriteQuantityTask* task = (WriteQuantityTask*)data;
@@ -5456,21 +5555,27 @@ static void writeQuantityTask(ThreadPool*, int thread_index, int thread_count, v
             }
             if (is_work_on_charges || is_current) {
                 memset(values, 0, sizeof(values));
-                for (int k = 0; k < 3 * simulation->charge_count; k++) {
-                    const ChargeMoment* charge = &simulation->charge_moments[(size_t)WORK_MOMENTS * simulation->charge_count + k / 3];
-                    const int rows_away = k % 3 - 1, j = grid_row - charge->first_row - rows_away * n;
-                    if ((rows_away != 0 && !simulation->is_periodic[1]) || j < 0 || j >= charge->count) continue;
-                    // Its push is the current turned
-                    const double factor = sqrt(simulation->regular_coefficient) * charge->row_centers[j];
-                    const float current_x = (float)(-factor * charge->push.y), current_y = (float)(factor * charge->push.x);
-                    for (int columns_away = simulation->is_periodic[0] ? -1 : 0; columns_away <= (simulation->is_periodic[0] ? 1 : 0); columns_away++) {
-                        const int start = charge->first_column - first_column + columns_away * n, low = start > 1 ? start : 1, high = start + charge->count - 1 < n ? start + charge->count - 1 : n;
-                        for (int i = low; i <= high && is_current; i++) {
-                            horizontal[i] += (float)charge->column_centers[i - start] * current_x;
-                            vertical[i] += (float)charge->column_centers[i - start] * current_y;
-                        }
-                        for (int i = low; i <= high && is_work_on_charges; i++) {
-                            if (has_fluid[i]) values[i] += (float)charge->column_centers[i - start] * (current_x * horizontal[i] + current_y * vertical[i]);
+                for (int k = 0; k < simulation->charge_count; k++) {
+                    const ChargeMoment* charge = &simulation->charge_moments[(size_t)WORK_MOMENTS * simulation->charge_count + k];
+                    const int last_image = simulation->is_periodic[1] ? 1 : 0;
+                    for (int rows_away = -last_image, j = grid_row - charge->first_row + last_image * n; j >= 0 && rows_away <= last_image; rows_away++, j -= n) {
+                        if (j >= charge->count) continue;
+                        // Its push is the current turned
+                        const double factor = sqrt(simulation->regular_coefficient) * charge->row_centers[j];
+                        const float current_x = (float)(-factor * charge->push.y), current_y = (float)(factor * charge->push.x);
+                        for (int columns_away = simulation->is_periodic[0] ? -1 : 0; columns_away <= (simulation->is_periodic[0] ? 1 : 0); columns_away++) {
+                            const int start = charge->first_column - first_column + columns_away * n, low = start > 1 ? start : 1, high = start + charge->count - 1 < n ? start + charge->count - 1 : n;
+                            for (int i = low; i <= high && is_current; i++) {
+                                horizontal[i] += (float)charge->column_centers[i - start] * current_x;
+                                vertical[i] += (float)charge->column_centers[i - start] * current_y;
+                            }
+                            for (int i = low; i <= high && is_work_on_charges; i++) {
+                                if (has_fluid[i]) values[i] += (float)charge->column_centers[i - start] * (current_x * horizontal[i] + current_y * vertical[i]);
+                            }
+                            const OwnField* own = &simulation->own_fields[k];
+                            if (!is_work_on_charges || own->factor == 0.0 || low > high) continue;
+                            const double x = low + first_column - columns_away * n - own->column, y = grid_row - rows_away * n - own->row, density = charge->strength * charge->row_centers[j] * own->factor;
+                            (simulation->uses_avx2 ? subtractOwnWorkAvx2 : subtractOwnWork)(own, x, y, density, high - low + 1, charge->column_centers + low - start, has_fluid + low, values + low);
                         }
                     }
                 }
@@ -5515,6 +5620,7 @@ float simulationWriteQuantity(const Simulation* simulation, ThreadPool* pool, in
                               float* vertices, int vertices_per_side, float solid_value) {
     if (thread_count > simulation->max_thread_count) thread_count = simulation->max_thread_count;
     if (quantity == QUANTITY_WORK || quantity == QUANTITY_CURRENT) computeChargeMoments(simulation, simulation->time, WORK_MOMENTS);
+    if (quantity == QUANTITY_WORK) computeOwnFields(simulation);
     WriteQuantityTask task = {simulation, quantity, averages, average_weight, vertices, vertices_per_side, solid_value, {}, nullptr, quantity == QUANTITY_WORK && simulation->has_conductors, false};
     threadPoolRun(pool, thread_count, writeQuantityTask, &task);
     if (task.is_heat && simulation->charge_count > 0) {
